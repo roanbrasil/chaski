@@ -12,7 +12,6 @@ authors.workspace = true
 bytes.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true
-chrono.workspace = true
 prost.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

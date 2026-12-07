@@ -1,9 +1,10 @@
 //! `CloudEvents` v1.0.2 agent envelope helpers and storage encoding.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use bytes::Bytes;
 use chaski_log::{LogRecord, StoredRecord};
 use chaski_proto::v1::CloudEventEnvelope;
-use chrono::Utc;
 use prost::Message;
 use uuid::Uuid;
 
@@ -15,7 +16,11 @@ pub const DEFAULT_NAMESPACE: &str = "default";
 /// Returns the current UTC timestamp in nanoseconds since the Unix epoch.
 #[must_use]
 pub fn now_ns() -> i64 {
-    Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
 }
 
 /// Normalizes a namespace string, defaulting empty strings to `"default"`.
