@@ -1,0 +1,66 @@
+//! Error types for the Chaski storage engine.
+
+use thiserror::Error;
+
+/// Result alias for storage operations.
+pub type LogResult<T> = Result<T, LogError>;
+
+/// Errors returned by [`crate::LogStore`] and [`crate::MetaStore`].
+#[derive(Debug, Error)]
+pub enum LogError {
+    /// Underlying filesystem I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// Corrupt segment header or record detected on disk.
+    #[error("corrupt log data: {0}")]
+    Corruption(String),
+
+    /// Stream does not exist.
+    #[error("stream not found: {namespace}/{name}")]
+    StreamNotFound {
+        /// Stream namespace.
+        namespace: String,
+        /// Stream name.
+        name: String,
+    },
+
+    /// Stream already exists.
+    #[error("stream already exists: {namespace}/{name}")]
+    StreamAlreadyExists {
+        /// Stream namespace.
+        namespace: String,
+        /// Stream name.
+        name: String,
+    },
+
+    /// Requested partition is out of range for the stream.
+    #[error("invalid partition {partition} (stream has {partitions} partitions)")]
+    InvalidPartition {
+        /// Requested partition index.
+        partition: u32,
+        /// Configured partition count.
+        partitions: u32,
+    },
+
+    /// Record exceeds maximum allowed frame size.
+    #[error("record size {size} exceeds maximum allowed {max}")]
+    RecordTooLarge {
+        /// Actual record size in bytes.
+        size: usize,
+        /// Maximum allowed size in bytes.
+        max: usize,
+    },
+
+    /// Embedded metadata store (`redb`) error.
+    #[error("metadata store error: {0}")]
+    Meta(String),
+
+    /// Serialization / deserialization error.
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    /// Invalid configuration or input parameter.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+}

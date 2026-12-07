@@ -1,0 +1,48 @@
+//! Error types for `chaski-core`.
+
+use thiserror::Error;
+
+/// Result alias for broker operations.
+pub type BrokerResult<T> = Result<T, BrokerError>;
+
+/// Errors returned by [`crate::Broker`].
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    /// Underlying storage error.
+    #[error("storage error: {0}")]
+    Log(#[from] chaski_log::LogError),
+
+    /// Stream does not exist.
+    #[error("stream not found: {namespace}/{name}")]
+    StreamNotFound {
+        /// Stream namespace.
+        namespace: String,
+        /// Stream name.
+        name: String,
+    },
+
+    /// Stream already exists.
+    #[error("stream already exists: {namespace}/{name}")]
+    StreamAlreadyExists {
+        /// Stream namespace.
+        namespace: String,
+        /// Stream name.
+        name: String,
+    },
+
+    /// In-flight delivery ID was not found (already acked or expired).
+    #[error("delivery not found: {0}")]
+    DeliveryNotFound(String),
+
+    /// Request-reply timed out waiting for a response.
+    #[error("request timed out after {0}ms")]
+    Timeout(u64),
+
+    /// Invalid client argument.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Failed to decode protobuf envelope headers from storage.
+    #[error("envelope decode error: {0}")]
+    Decode(#[from] prost::DecodeError),
+}

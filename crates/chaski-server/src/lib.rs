@@ -1,0 +1,110 @@
+//! Single-binary Chaski broker server library.
+
+pub mod config;
+pub mod grpc;
+pub mod http;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use chaski_core::Broker;
+use chaski_proto::v1::admin_service_server::AdminServiceServer;
+use chaski_proto::v1::broker_service_server::BrokerServiceServer;
+use tokio::net::TcpListener;
+use tonic::transport::Server as TonicServer;
+use tracing::info;
+
+pub use config::ServerConfig;
+use grpc::{GrpcAdminService, GrpcBrokerService};
+
+/// Handle returned by [`spawn_server`] containing bound listener addresses (useful when binding `:0`).
+#[derive(Debug)]
+pub struct RunningServer {
+    /// Bound gRPC address.
+    pub grpc_addr: SocketAddr,
+    /// Bound HTTP/SSE/WS address.
+    pub http_addr: SocketAddr,
+    /// Shared broker instance.
+    pub broker: Arc<Broker>,
+    /// Join handle for the server task.
+    pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+/// Runs both gRPC and HTTP/SSE/WS servers until `shutdown` resolves, then flushes the log.
+///
+/// # Errors
+/// Returns an error if storage cannot be opened or listeners fail to bind.
+pub async fn run_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let running = spawn_server(config, shutdown).await?;
+    running.handle.await?
+}
+
+/// Spawns both gRPC and HTTP/SSE/WS servers in the background, returning their bound addresses.
+///
+/// # Errors
+/// Returns an error if storage cannot be opened or listeners fail to bind.
+pub async fn spawn_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<RunningServer>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let broker = Broker::open(&config.data_dir)?;
+
+    let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
+    let grpc_addr = grpc_listener.local_addr()?;
+
+    let http_listener = TcpListener::bind(config.http_addr).await?;
+    let http_addr = http_listener.local_addr()?;
+
+    info!(
+        grpc = %grpc_addr,
+        http = %http_addr,
+        data_dir = %config.data_dir.display(),
+        "starting Chaski server"
+    );
+
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let mut grpc_shutdown_rx = shutdown_tx.subscribe();
+    let mut http_shutdown_rx = shutdown_tx.subscribe();
+
+    let broker_for_task = Arc::clone(&broker);
+    let handle = tokio::spawn(async move {
+        let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+        let grpc_future = TonicServer::builder()
+            .add_service(BrokerServiceServer::new(GrpcBrokerService::new(
+                Arc::clone(&broker_for_task),
+            )))
+            .add_service(AdminServiceServer::new(GrpcAdminService::new(Arc::clone(
+                &broker_for_task,
+            ))))
+            .serve_with_incoming_shutdown(grpc_incoming, async move {
+                let _ = grpc_shutdown_rx.recv().await;
+            });
+
+        let router = http::build_router(Arc::clone(&broker_for_task));
+        let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
+            let _ = http_shutdown_rx.recv().await;
+        });
+
+        let shutdown_trigger = async move {
+            shutdown.await;
+            let _ = shutdown_tx.send(());
+        };
+
+        let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
+        broker_for_task.flush().await?;
+        grpc_res?;
+        http_res?;
+        Ok(())
+    });
+
+    Ok(RunningServer {
+        grpc_addr,
+        http_addr,
+        broker,
+        handle,
+    })
+}

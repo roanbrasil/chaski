@@ -35,13 +35,13 @@ jobs:
         run: cargo test --workspace --all-targets
 
   msrv:
-    name: MSRV Check (1.88)
+    name: MSRV Check (1.90)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install MSRV toolchain
-        uses: dtolnay/rust-toolchain@1.88
+        uses: dtolnay/rust-toolchain@1.90
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2

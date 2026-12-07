@@ -1,3 +1,18 @@
-//! Durable append-only event log, storage traits, and crash recovery.
-//!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! Durable append-only event log, storage traits, and crash recovery for Chaski.
+
+pub mod embedded;
+pub mod error;
+pub mod meta;
+pub mod segment;
+pub mod store;
+pub mod types;
+
+pub use embedded::EmbeddedLogStore;
+pub use error::{LogError, LogResult};
+pub use meta::MetaStore;
+pub use segment::{PartitionLog, SegmentOptions};
+pub use store::{LocalSequencer, LogStore, Sequencer};
+pub use types::{
+    AppendReceipt, CompactionStats, DelayedRecord, FsyncPolicy, IdempotencyRecord, InFlightRecord,
+    LogRecord, PartitionStats, StoredRecord, StreamConfig, StreamId, StreamMetadata,
+};

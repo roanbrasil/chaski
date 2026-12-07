@@ -1,3 +1,11 @@
-//! Core domain models, `CloudEvents` agent envelope, consumer groups, and interceptors.
-//!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! Core domain models, `CloudEvents` agent envelope, consumer groups, and broker engine.
+
+pub mod broker;
+pub mod envelope;
+pub mod error;
+
+pub use broker::{
+    Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, StreamSummary, SubscriptionOptions,
+};
+pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, now_ns};
+pub use error::{BrokerError, BrokerResult};
