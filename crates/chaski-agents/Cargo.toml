@@ -1,0 +1,12 @@
+[package]
+name = "chaski-agents"
+description = "Agent registry, capability routing, task lifecycle state machine, HITL, and shared state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "chaski-core"
+description = "Core domain models, CloudEvents agent envelope, consumer groups, and interceptors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

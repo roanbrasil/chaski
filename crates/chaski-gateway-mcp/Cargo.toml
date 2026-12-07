@@ -1,0 +1,12 @@
+[package]
+name = "chaski-gateway-mcp"
+description = "Native Model Context Protocol (MCP 2026-07-28) server and proxy gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

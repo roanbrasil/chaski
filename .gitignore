@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Web Console / TypeScript SDK
+node_modules/
+dist/
+.vite/
+.turbo/
+
+# Python SDK
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Local data & secrets
+data/
+*.db
+*.log
+.env
+.env.local
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

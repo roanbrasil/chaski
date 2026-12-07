@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/chaski-proto",
+    "crates/chaski-log",
+    "crates/chaski-core",
+    "crates/chaski-schema",
+    "crates/chaski-agents",
+    "crates/chaski-gateway-ai",
+    "crates/chaski-gateway-a2a",
+    "crates/chaski-gateway-mcp",
+    "crates/chaski-auth",
+    "crates/chaski-server",
+    "crates/chaski-cli",
+    "crates/chaski-client",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/roanbrasil/chaski"
+authors = ["Chaski Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "warn"
+unwrap_used = "deny"
+expect_used = "warn"

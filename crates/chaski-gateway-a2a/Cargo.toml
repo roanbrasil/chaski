@@ -1,0 +1,12 @@
+[package]
+name = "chaski-gateway-a2a"
+description = "Native Agent2Agent (A2A v1.0) server and client gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
