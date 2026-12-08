@@ -104,12 +104,37 @@ pub struct SubscriptionOptions {
 #[derive(Debug, Clone, Copy)]
 struct LiveEvent;
 
+/// Result of broker-side schema validation on publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedSchema {
+    /// Global schema ID that validated the payload.
+    pub schema_id: u32,
+    /// PII field paths declared in the schema contract.
+    pub pii_fields: Vec<String>,
+}
+
+/// Pluggable schema validator invoked by [`Broker::publish`] for non-schemaless streams.
+pub trait SchemaValidator: Send + Sync {
+    /// Validates `payload` against the schema for `(namespace, stream)` (or explicit `schema_id`).
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::SchemaValidation`] if the payload does not conform or no schema exists.
+    fn validate_publish(
+        &self,
+        namespace: &str,
+        stream: &str,
+        schema_id: u32,
+        payload: &[u8],
+    ) -> BrokerResult<ValidatedSchema>;
+}
+
 /// Central Chaski broker engine.
 pub struct Broker {
     log: Arc<EmbeddedLogStore>,
     meta: Arc<MetaStore>,
     rr_counter: AtomicU64,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
+    schema_validator: RwLock<Option<Arc<dyn SchemaValidator>>>,
 }
 
 impl std::fmt::Debug for Broker {
@@ -135,10 +160,17 @@ impl Broker {
             meta,
             rr_counter: AtomicU64::new(0),
             notifiers: RwLock::new(HashMap::new()),
+            schema_validator: RwLock::new(None),
         });
 
         broker.spawn_background_tasks();
         Ok(broker)
+    }
+
+    /// Attaches a pluggable [`SchemaValidator`] for contract-first publish validation.
+    pub async fn set_schema_validator(&self, validator: Arc<dyn SchemaValidator>) {
+        let mut guard = self.schema_validator.write().await;
+        *guard = Some(validator);
     }
 
     /// Flushes all dirty segment buffers to disk (called on graceful shutdown).
@@ -334,6 +366,29 @@ impl Broker {
 
         normalize_envelope(&mut event);
         let message_id = event.id.clone();
+
+        // Contract-first broker-side schema validation (unless stream is explicitly schemaless).
+        if !meta.config.schemaless {
+            let validator = self.schema_validator.read().await.clone();
+            let Some(validator) = validator else {
+                return Err(BrokerError::SchemaValidation(format!(
+                    "stream '{ns}/{stream}' requires schema validation, but no schema registry is attached"
+                )));
+            };
+            let validated =
+                validator.validate_publish(&ns, stream, event.schema_id, &event.payload)?;
+            event.schema_id = validated.schema_id;
+            event.headers.insert(
+                "x-chaski-schema-id".to_owned(),
+                validated.schema_id.to_string(),
+            );
+            if !validated.pii_fields.is_empty() {
+                event.headers.insert(
+                    "x-chaski-pii-fields".to_owned(),
+                    validated.pii_fields.join(","),
+                );
+            }
+        }
 
         // Idempotent publish check.
         if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {

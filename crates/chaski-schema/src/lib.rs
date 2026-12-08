@@ -1,3 +1,20 @@
-//! Pluggable schema registry (JSON Schema, Avro, Protobuf) with compatibility checking.
-//!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! Pluggable contract-first Schema Registry (JSON Schema, Avro, Protobuf) for Chaski.
+
+pub mod avro_format;
+pub mod error;
+pub mod format;
+pub mod json_format;
+pub mod proto_format;
+pub mod registry;
+pub mod types;
+
+pub use avro_format::AvroSchemaFormat;
+pub use error::{SchemaError, SchemaResult};
+pub use format::SchemaFormat;
+pub use json_format::JsonSchemaFormat;
+pub use proto_format::ProtobufSchemaFormat;
+pub use registry::SchemaRegistry;
+pub use types::{
+    CompatibilityMode, CompatibilityReport, ContractMetadata, LintWarning, RegisteredSchema,
+    ResolvedReference, SchemaDiff, SchemaReference, SchemaType,
+};

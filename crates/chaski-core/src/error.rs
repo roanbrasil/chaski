@@ -45,4 +45,8 @@ pub enum BrokerError {
     /// Failed to decode protobuf envelope headers from storage.
     #[error("envelope decode error: {0}")]
     Decode(#[from] prost::DecodeError),
+
+    /// Message payload failed broker-side schema validation.
+    #[error("schema validation failed: {0}")]
+    SchemaValidation(String),
 }

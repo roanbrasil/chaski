@@ -3,6 +3,7 @@
 pub mod config;
 pub mod grpc;
 pub mod http;
+pub mod schema_http;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use chaski_core::Broker;
 use chaski_proto::v1::admin_service_server::AdminServiceServer;
 use chaski_proto::v1::broker_service_server::BrokerServiceServer;
+use chaski_schema::SchemaRegistry;
 use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tracing::info;
@@ -27,6 +29,8 @@ pub struct RunningServer {
     pub http_addr: SocketAddr,
     /// Shared broker instance.
     pub broker: Arc<Broker>,
+    /// Shared schema registry instance.
+    pub schema_registry: Arc<SchemaRegistry>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -52,6 +56,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let broker = Broker::open(&config.data_dir)?;
+    let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+    let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
+    broker.set_schema_validator(validator).await;
 
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let grpc_addr = grpc_listener.local_addr()?;
@@ -71,6 +78,7 @@ where
     let mut http_shutdown_rx = shutdown_tx.subscribe();
 
     let broker_for_task = Arc::clone(&broker);
+    let schema_for_task = Arc::clone(&schema_registry);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -84,7 +92,8 @@ where
                 let _ = grpc_shutdown_rx.recv().await;
             });
 
-        let router = http::build_router(Arc::clone(&broker_for_task));
+        let router = http::build_router(Arc::clone(&broker_for_task))
+            .merge(schema_http::build_schema_router(schema_for_task));
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
         });
@@ -105,6 +114,7 @@ where
         grpc_addr,
         http_addr,
         broker,
+        schema_registry,
         handle,
     })
 }

@@ -1,0 +1,294 @@
+//! Confluent Schema Registry v7-compatible REST API + Chaski contract metadata endpoints.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chaski_schema::{
+    CompatibilityMode, ContractMetadata, SchemaError, SchemaReference, SchemaRegistry, SchemaType,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone)]
+struct SchemaState {
+    registry: Arc<SchemaRegistry>,
+}
+
+/// Builds the Confluent-compatible Schema Registry router.
+pub fn build_schema_router(registry: Arc<SchemaRegistry>) -> Router {
+    let state = SchemaState { registry };
+
+    Router::new()
+        .route("/subjects", get(list_subjects))
+        .route("/subjects/{subject}", axum::routing::delete(delete_subject))
+        .route(
+            "/subjects/{subject}/versions",
+            get(list_versions).post(register_schema),
+        )
+        .route(
+            "/subjects/{subject}/versions/{version}",
+            get(get_version).delete(delete_version),
+        )
+        .route(
+            "/subjects/{subject}/metadata",
+            get(get_metadata).put(put_metadata),
+        )
+        .route("/schemas/ids/{id}", get(get_schema_by_id))
+        .route("/config", get(get_global_config).put(put_global_config))
+        .route(
+            "/config/{subject}",
+            get(get_subject_config).put(put_subject_config),
+        )
+        .route(
+            "/compatibility/subjects/{subject}/versions/{version}",
+            post(check_compatibility),
+        )
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct DeletedQuery {
+    #[serde(default)]
+    deleted: bool,
+    #[serde(default)]
+    permanent: bool,
+}
+
+async fn list_subjects(
+    State(state): State<SchemaState>,
+    Query(q): Query<DeletedQuery>,
+) -> Result<Json<Vec<String>>, SchemaHttpError> {
+    let subjects = state.registry.list_subjects(q.deleted)?;
+    Ok(Json(subjects))
+}
+
+async fn list_versions(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Query(q): Query<DeletedQuery>,
+) -> Result<Json<Vec<u32>>, SchemaHttpError> {
+    let versions = state.registry.list_versions(&subject, q.deleted)?;
+    Ok(Json(versions))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterSchemaBody {
+    schema: String,
+    #[serde(default = "default_avro_or_json")]
+    schema_type: String,
+    #[serde(default)]
+    references: Vec<SchemaReference>,
+    #[serde(default)]
+    metadata: ContractMetadata,
+}
+
+fn default_avro_or_json() -> String {
+    // Confluent default when schemaType is omitted is AVRO.
+    "AVRO".to_owned()
+}
+
+#[derive(Debug, Serialize)]
+struct RegisterSchemaResponse {
+    id: u32,
+}
+
+async fn register_schema(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Json(body): Json<RegisterSchemaBody>,
+) -> Result<Json<RegisterSchemaResponse>, SchemaHttpError> {
+    let schema_type =
+        SchemaType::from_str(&body.schema_type).map_err(SchemaError::InvalidSchema)?;
+    let reg = state.registry.register(
+        &subject,
+        schema_type,
+        &body.schema,
+        body.references,
+        body.metadata,
+    )?;
+    Ok(Json(RegisterSchemaResponse { id: reg.id }))
+}
+
+async fn get_version(
+    State(state): State<SchemaState>,
+    Path((subject, version)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let schema = if version.eq_ignore_ascii_case("latest") {
+        state.registry.get_latest(&subject)?
+    } else {
+        let v: u32 = version
+            .parse()
+            .map_err(|_| SchemaError::InvalidSchema(format!("invalid version '{version}'")))?;
+        state.registry.get_version(&subject, v)?
+    };
+    Ok(Json(serde_json::json!({
+        "subject": schema.subject,
+        "version": schema.version,
+        "id": schema.id,
+        "schemaType": schema.schema_type.to_string(),
+        "schema": schema.schema,
+        "references": schema.references,
+        "metadata": schema.metadata,
+    })))
+}
+
+async fn delete_version(
+    State(state): State<SchemaState>,
+    Path((subject, version)): Path<(String, String)>,
+    Query(q): Query<DeletedQuery>,
+) -> Result<Json<u32>, SchemaHttpError> {
+    let v: u32 = if version.eq_ignore_ascii_case("latest") {
+        state.registry.get_latest(&subject)?.version
+    } else {
+        version
+            .parse()
+            .map_err(|_| SchemaError::InvalidSchema(format!("invalid version '{version}'")))?
+    };
+    let deleted = state.registry.delete_version(&subject, v, q.permanent)?;
+    Ok(Json(deleted))
+}
+
+async fn delete_subject(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Query(q): Query<DeletedQuery>,
+) -> Result<Json<Vec<u32>>, SchemaHttpError> {
+    let deleted = state.registry.delete_subject(&subject, q.permanent)?;
+    Ok(Json(deleted))
+}
+
+async fn get_schema_by_id(
+    State(state): State<SchemaState>,
+    Path(id): Path<u32>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let schema = state.registry.get_by_id(id)?;
+    Ok(Json(serde_json::json!({
+        "schemaType": schema.schema_type.to_string(),
+        "schema": schema.schema,
+        "references": schema.references,
+    })))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ConfigBody {
+    compatibility: CompatibilityMode,
+}
+
+async fn get_global_config(
+    State(state): State<SchemaState>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let mode = state.registry.get_global_config()?;
+    Ok(Json(serde_json::json!({ "compatibilityLevel": mode })))
+}
+
+async fn put_global_config(
+    State(state): State<SchemaState>,
+    Json(body): Json<ConfigBody>,
+) -> Result<Json<ConfigBody>, SchemaHttpError> {
+    state.registry.set_global_config(body.compatibility)?;
+    Ok(Json(body))
+}
+
+async fn get_subject_config(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let mode = state.registry.get_subject_config(&subject)?;
+    Ok(Json(serde_json::json!({ "compatibilityLevel": mode })))
+}
+
+async fn put_subject_config(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Json(body): Json<ConfigBody>,
+) -> Result<Json<ConfigBody>, SchemaHttpError> {
+    state
+        .registry
+        .set_subject_config(&subject, body.compatibility)?;
+    Ok(Json(body))
+}
+
+async fn check_compatibility(
+    State(state): State<SchemaState>,
+    Path((subject, version)): Path<(String, String)>,
+    Json(body): Json<RegisterSchemaBody>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let schema_type =
+        SchemaType::from_str(&body.schema_type).map_err(SchemaError::InvalidSchema)?;
+    let selector = if version.eq_ignore_ascii_case("latest") {
+        None
+    } else {
+        Some(
+            version
+                .parse::<u32>()
+                .map_err(|_| SchemaError::InvalidSchema(format!("invalid version '{version}'")))?,
+        )
+    };
+    let report = state.registry.check_compatibility(
+        &subject,
+        selector,
+        schema_type,
+        &body.schema,
+        &body.references,
+    )?;
+    Ok(Json(serde_json::json!({
+        "is_compatible": report.is_compatible,
+        "messages": report.messages,
+    })))
+}
+
+async fn get_metadata(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+) -> Result<Json<ContractMetadata>, SchemaHttpError> {
+    let latest = state.registry.get_latest(&subject)?;
+    Ok(Json(latest.metadata))
+}
+
+async fn put_metadata(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Json(metadata): Json<ContractMetadata>,
+) -> Result<Json<ContractMetadata>, SchemaHttpError> {
+    let updated = state.registry.update_metadata(&subject, metadata)?;
+    Ok(Json(updated.metadata))
+}
+
+struct SchemaHttpError(SchemaError);
+
+impl From<SchemaError> for SchemaHttpError {
+    fn from(err: SchemaError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for SchemaHttpError {
+    fn into_response(self) -> Response {
+        // Confluent-compatible HTTP status codes + error_code numbers.
+        let (status, error_code) = match self.0 {
+            SchemaError::SubjectNotFound(_) => (StatusCode::NOT_FOUND, 40401),
+            SchemaError::VersionNotFound { .. } => (StatusCode::NOT_FOUND, 40402),
+            SchemaError::SchemaNotFound(_) => (StatusCode::NOT_FOUND, 40403),
+            SchemaError::IncompatibleSchema(_) => (StatusCode::CONFLICT, 409),
+            SchemaError::InvalidSchema(_)
+            | SchemaError::ValidationFailed(_)
+            | SchemaError::ReferenceCycle(_) => (StatusCode::UNPROCESSABLE_ENTITY, 42201),
+            SchemaError::Store(_) | SchemaError::Io(_) | SchemaError::Serialization(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, 50001)
+            }
+        };
+        (
+            status,
+            Json(serde_json::json!({
+                "error_code": error_code,
+                "message": self.0.to_string(),
+            })),
+        )
+            .into_response()
+    }
+}

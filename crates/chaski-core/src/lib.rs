@@ -5,7 +5,8 @@ pub mod envelope;
 pub mod error;
 
 pub use broker::{
-    Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, StreamSummary, SubscriptionOptions,
+    Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, SchemaValidator, StreamSummary,
+    SubscriptionOptions, ValidatedSchema,
 };
 pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, now_ns};
 pub use error::{BrokerError, BrokerResult};
