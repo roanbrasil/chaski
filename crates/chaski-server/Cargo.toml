@@ -14,6 +14,7 @@ axum.workspace = true
 bytes.workspace = true
 chaski-agents.workspace = true
 chaski-core.workspace = true
+chaski-gateway-a2a.workspace = true
 chaski-gateway-ai.workspace = true
 chaski-gateway-mcp.workspace = true
 chaski-log.workspace = true
