@@ -1,8 +1,9 @@
 //! HTTP, SSE, WebSocket, and Admin REST endpoints (`axum`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -15,21 +16,29 @@ use bytes::Bytes;
 use chaski_core::{Broker, BrokerError, SubscriptionOptions};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
+use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 struct AppState {
     broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    started_at: Instant,
 }
 
 /// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
-pub fn build_router(broker: Arc<Broker>) -> Router {
-    let state = AppState { broker };
+pub fn build_router(broker: Arc<Broker>, schema_registry: Arc<SchemaRegistry>) -> Router {
+    let state = AppState {
+        broker,
+        schema_registry,
+        started_at: Instant::now(),
+    };
 
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(healthz))
+        .route("/admin/v1/overview", get(overview))
         .route("/admin/v1/streams", post(create_stream).get(list_streams))
         .route(
             "/admin/v1/streams/{ns}/{name}",
@@ -45,7 +54,7 @@ pub fn build_router(broker: Arc<Broker>) -> Router {
         )
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/events",
-            post(publish_event),
+            get(list_events).post(publish_event),
         )
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/subscribe",
@@ -60,6 +69,33 @@ pub fn build_router(broker: Arc<Broker>) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+async fn overview(State(state): State<AppState>) -> Result<Json<serde_json::Value>, HttpError> {
+    let streams = state.broker.list_streams("").await?;
+    let mut total_messages = 0u64;
+    let mut total_bytes = 0u64;
+    let mut namespaces = BTreeSet::new();
+    for s in &streams {
+        total_messages = total_messages.saturating_add(s.total_messages);
+        total_bytes = total_bytes.saturating_add(s.total_bytes);
+        namespaces.insert(s.meta.config.namespace.clone());
+    }
+    let subjects = state
+        .schema_registry
+        .list_subjects(false)
+        .unwrap_or_default();
+
+    Ok(Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "total_streams": streams.len(),
+        "total_messages": total_messages,
+        "total_bytes": total_bytes,
+        "total_subjects": subjects.len(),
+        "namespaces": namespaces.into_iter().collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,6 +321,35 @@ fn query_to_opts(ns: String, stream: String, q: SubscribeQuery) -> SubscriptionO
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ListEventsQuery {
+    #[serde(default = "default_from_seq")]
+    from_sequence: u64,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+const fn default_from_seq() -> u64 {
+    1
+}
+
+const fn default_limit() -> usize {
+    100
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Query(q): Query<ListEventsQuery>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let deliveries = state
+        .broker
+        .read_events(&ns, &stream, q.from_sequence, q.limit)
+        .await?;
+    let events: Vec<serde_json::Value> = deliveries.iter().map(delivery_to_json).collect();
+    Ok(Json(serde_json::json!({ "events": events })))
+}
+
 fn delivery_to_json(d: &Delivery) -> serde_json::Value {
     let env = d.event.as_ref();
     let payload_val = env.map_or(serde_json::Value::Null, |e| {
@@ -292,6 +357,10 @@ fn delivery_to_json(d: &Delivery) -> serde_json::Value {
             serde_json::Value::String(String::from_utf8_lossy(&e.payload).into_owned())
         })
     });
+    let pii_fields: Vec<&str> = env
+        .and_then(|e| e.headers.get("x-chaski-pii-fields"))
+        .map(|s| s.split(',').filter(|f| !f.is_empty()).collect())
+        .unwrap_or_default();
     serde_json::json!({
         "delivery_id": d.delivery_id,
         "namespace": d.namespace,
@@ -302,7 +371,16 @@ fn delivery_to_json(d: &Delivery) -> serde_json::Value {
         "id": env.map(|e| e.id.as_str()).unwrap_or_default(),
         "type": env.map(|e| e.event_type.as_str()).unwrap_or_default(),
         "source": env.map(|e| e.source.as_str()).unwrap_or_default(),
+        "partition_key": env.map(|e| e.partition_key.as_str()).unwrap_or_default(),
+        "schema_id": env.map_or(0, |e| e.schema_id),
         "task_id": env.map(|e| e.task_id.as_str()).unwrap_or_default(),
+        "correlation_id": env.map(|e| e.correlation_id.as_str()).unwrap_or_default(),
+        "causation_id": env.map(|e| e.causation_id.as_str()).unwrap_or_default(),
+        "capability": env.map(|e| e.capability.as_str()).unwrap_or_default(),
+        "hop_count": env.map_or(0, |e| e.hop_count),
+        "time_ns": env.map_or(0, |e| e.time_ns),
+        "headers": env.map(|e| &e.headers),
+        "pii_fields": pii_fields,
         "payload": payload_val,
     })
 }
