@@ -17,6 +17,7 @@ import {
 import {
   api,
   AgentCard,
+  AiGatewayStats,
   ApprovalRequest,
   ConsumerGroupInfo,
   OverviewData,
@@ -24,9 +25,10 @@ import {
   StreamEvent,
   StreamInfo,
   TaskRecord,
+  VirtualKeyRecord,
 } from "./api";
 
-type Page = "overview" | "streams" | "schemas" | "agents";
+type Page = "overview" | "streams" | "schemas" | "agents" | "ai";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -105,9 +107,10 @@ export default function App() {
           >
             <Users size={16} /> Agents, Tasks &amp; HITL
           </button>
-
-          <div className="nav-section">Coming in Phases 4–8</div>
-          <button disabled style={{ opacity: 0.45, cursor: "not-allowed" }}>
+          <button
+            className={page === "ai" ? "active" : ""}
+            onClick={() => setPage("ai")}
+          >
             <Sparkles size={16} /> AI Gateway &amp; Spend
           </button>
         </nav>
@@ -138,6 +141,7 @@ export default function App() {
           <SchemasView subjects={subjects} onChanged={refreshAll} />
         )}
         {page === "agents" && <AgentsTasksView />}
+        {page === "ai" && <AiGatewayView />}
       </main>
     </div>
   );
@@ -1265,6 +1269,196 @@ function AgentsTasksView() {
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function AiGatewayView() {
+  const [stats, setStats] = useState<AiGatewayStats | null>(null);
+  const [keys, setKeys] = useState<VirtualKeyRecord[]>([]);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [model, setModel] = useState("chaski-echo");
+  const [prompt, setPrompt] = useState("Summarize invoice INV-1001 for alice@acme.com");
+  const [reply, setReply] = useState<string>("");
+  const [newAgentId, setNewAgentId] = useState("billing-agent");
+  const [newBudgetUsd, setNewBudgetUsd] = useState("1.00");
+
+  const load = async () => {
+    try {
+      const [s, k] = await Promise.all([api.aiStats(), api.aiListKeys()]);
+      setStats(s);
+      setKeys(k.keys);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => void load(), 3000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const usd = ((stats?.total_cost_usd_micros ?? 0) / 1_000_000).toFixed(6);
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2>Built-in AI Gateway &amp; LLM Spend</h2>
+          <p>OpenAI-compatible endpoint (/ai/v1/*), circuit breakers, guardrails, virtual keys &amp; _sys.audit.llm</p>
+        </div>
+        <button className="btn" onClick={() => void load()}>
+          <RefreshCw size={14} /> Refresh
+        </button>
+      </div>
+
+      {banner && (
+        <div className={banner.kind === "ok" ? "alert-ok" : "alert-err"}>{banner.text}</div>
+      )}
+
+      <div className="kpi-grid">
+        <div className="card">
+          <div className="kpi-label">Total LLM Calls</div>
+          <div className="kpi-value">{stats?.total_calls ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="kpi-label">Total Tokens</div>
+          <div className="kpi-value">{(stats?.total_tokens ?? 0).toLocaleString()}</div>
+        </div>
+        <div className="card">
+          <div className="kpi-label">Total USD Spend</div>
+          <div className="kpi-value">${usd}</div>
+        </div>
+        <div className="card">
+          <div className="kpi-label">Exact/Semantic Cache Hits</div>
+          <div className="kpi-value">{stats?.cache_hits ?? 0}</div>
+        </div>
+      </div>
+
+      <div className="split" style={{ marginBottom: 16 }}>
+        <div className="card">
+          <strong style={{ display: "block", marginBottom: 10 }}>Providers &amp; Circuit Breakers</strong>
+          {(stats?.providers ?? []).map((p) => (
+            <div key={p.name} className="space-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+              <div>
+                <div className="mono" style={{ fontWeight: 600 }}>{p.name}</div>
+                <small className="muted mono">{p.models.join(", ")}</small>
+              </div>
+              <span className={`badge ${p.circuit === "closed" ? "badge-teal" : "badge-terra"}`}>
+                {p.circuit}
+              </span>
+            </div>
+          ))}
+
+          <strong style={{ display: "block", margin: "16px 0 8px" }}>Issue Virtual Key</strong>
+          <form
+            style={{ display: "grid", gap: 8 }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                const micros = Math.round(Number(newBudgetUsd) * 1_000_000);
+                const res = await api.aiCreateKey({
+                  agent_id: newAgentId,
+                  max_cost_usd_micros: micros,
+                  rpm_limit: 60,
+                });
+                setBanner({ kind: "ok", text: `Issued key for '${newAgentId}': ${res.key}` });
+                await load();
+              } catch (err) {
+                setBanner({ kind: "err", text: String((err as Error).message) });
+              }
+            }}
+          >
+            <input value={newAgentId} onChange={(e) => setNewAgentId(e.target.value)} placeholder="agent_id" />
+            <input value={newBudgetUsd} onChange={(e) => setNewBudgetUsd(e.target.value)} placeholder="Max USD (e.g. 1.00)" />
+            <button type="submit" className="btn btn-primary">
+              <Plus size={13} /> Create Virtual Key
+            </button>
+          </form>
+
+          {keys.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <small className="muted">Active Keys ({keys.length}):</small>
+              {keys.map((k) => (
+                <div key={k.key_prefix} className="space-between mono" style={{ fontSize: 12, paddingTop: 4 }}>
+                  <span>{k.key_prefix}… ({k.agent_id})</span>
+                  <span className="muted">${(k.spent_cost_usd_micros / 1_000_000).toFixed(4)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <strong style={{ display: "block", marginBottom: 10 }}>
+            OpenAI-Compatible Playground (PII Redaction + Injection Guardrail Active)
+          </strong>
+          <form
+            style={{ display: "grid", gap: 10 }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBanner(null);
+              try {
+                const res = await api.aiChat(model, prompt);
+                setReply(res.choices[0]?.message.content ?? "");
+                await load();
+              } catch (err) {
+                setBanner({ kind: "err", text: String((err as Error).message) });
+              }
+            }}
+          >
+            <div className="row">
+              <input value={model} onChange={(e) => setModel(e.target.value)} style={{ maxWidth: 220 }} />
+              <button type="submit" className="btn btn-accent">
+                <Send size={13} /> Send via /ai/v1/chat/completions
+              </button>
+            </div>
+            <textarea className="code" style={{ minHeight: 80 }} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          </form>
+          {reply && (
+            <div style={{ marginTop: 10 }}>
+              <small className="muted">Response (notice automatic email PII redaction!):</small>
+              <pre className="json-view" style={{ marginTop: 4 }}>{reply}</pre>
+            </div>
+          )}
+
+          <strong style={{ display: "block", margin: "18px 0 8px" }}>
+            Recent _sys.audit.llm Calls ({stats?.recent_audits.length ?? 0})
+          </strong>
+          <table>
+            <thead>
+              <tr>
+                <th>Model / Provider</th>
+                <th>Agent</th>
+                <th>Tokens</th>
+                <th>Cache / Guardrails</th>
+                <th>Latency</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(stats?.recent_audits ?? []).map((a) => (
+                <tr key={a.call_id}>
+                  <td className="mono">
+                    {a.model} <span className="muted">({a.provider})</span>
+                  </td>
+                  <td className="mono">{a.agent_id}</td>
+                  <td className="mono">{a.usage.total_tokens}</td>
+                  <td>
+                    <div className="row">
+                      {a.cache_hit && <span className="badge badge-teal">cache-hit</span>}
+                      {a.guardrail_notes.map((n) => (
+                        <span key={n} className="badge badge-amber">{n}</span>
+                      ))}
+                    </div>
+                  </td>
+                  <td className="mono muted">{a.latency_ms}ms</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
   );
 }

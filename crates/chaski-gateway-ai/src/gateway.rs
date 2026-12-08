@@ -1,0 +1,707 @@
+//! Core [`AiGateway`] orchestrating provider routing, fallbacks, circuit breakers,
+//! virtual keys, reserve->settle budgets, exact-match & semantic caching, guardrails,
+//! and `_sys.audit.llm` audit event emission.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_log::StreamConfig;
+use chaski_proto::v1::CloudEventEnvelope;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tokio::sync::RwLock;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::error::{GatewayError, GatewayResult};
+use crate::guardrails::{PostCallGuardrail, PreCallGuardrail};
+use crate::provider::LlmProvider;
+use crate::types::{
+    CallContext, ChatCompletionRequest, ChatCompletionResponse, EmbeddingRequest,
+    EmbeddingResponse, LlmAuditEvent, ModelPricing, VirtualKeyRecord,
+};
+
+/// Optional semantic cache plugin trait.
+#[async_trait]
+pub trait SemanticCache: Send + Sync {
+    /// Looks up a semantically equivalent cached response.
+    async fn lookup(&self, req: &ChatCompletionRequest) -> Option<ChatCompletionResponse>;
+    /// Stores a response in the semantic cache.
+    async fn store(&self, req: &ChatCompletionRequest, resp: &ChatCompletionResponse);
+}
+
+#[derive(Debug, Clone)]
+struct CircuitState {
+    consecutive_failures: u32,
+    opened_at: Option<Instant>,
+}
+
+impl CircuitState {
+    const fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            opened_at: None,
+        }
+    }
+
+    fn is_open(&self, cooldown: Duration) -> bool {
+        self.opened_at.is_some_and(|t| t.elapsed() < cooldown)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.opened_at = None;
+    }
+
+    fn record_failure(&mut self, threshold: u32) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= threshold {
+            self.opened_at = Some(Instant::now());
+        }
+    }
+}
+
+/// Snapshot of AI Gateway telemetry for `/admin/v1/ai/stats` and the Web Console.
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayStats {
+    /// Total chat + embedding calls processed.
+    pub total_calls: u64,
+    /// Total exact/semantic cache hits.
+    pub cache_hits: u64,
+    /// Total prompt + completion tokens.
+    pub total_tokens: u64,
+    /// Total settled USD spend in microdollars.
+    pub total_cost_usd_micros: u64,
+    /// Registered providers and their circuit breaker status.
+    pub providers: Vec<ProviderHealth>,
+    /// Recent LLM audit events (newest first, capped at 50).
+    pub recent_audits: Vec<LlmAuditEvent>,
+}
+
+/// Health status of a registered provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderHealth {
+    /// Provider name.
+    pub name: String,
+    /// Advertised models.
+    pub models: Vec<String>,
+    /// Circuit state: `"closed"` or `"open"`.
+    pub circuit: String,
+    /// Consecutive failure counter.
+    pub consecutive_failures: u32,
+}
+
+/// Built-in Chaski AI Gateway.
+pub struct AiGateway {
+    providers: RwLock<HashMap<String, Arc<dyn LlmProvider>>>,
+    /// Maps model name or alias -> ordered fallback chain of provider names.
+    routes: RwLock<HashMap<String, Vec<String>>>,
+    circuits: RwLock<HashMap<String, CircuitState>>,
+    pricing: RwLock<HashMap<String, ModelPricing>>,
+    keys: RwLock<HashMap<String, VirtualKeyRecord>>,
+    rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
+    exact_cache: RwLock<HashMap<String, ChatCompletionResponse>>,
+    semantic_cache: RwLock<Option<Arc<dyn SemanticCache>>>,
+    pre_guardrails: RwLock<Vec<Arc<dyn PreCallGuardrail>>>,
+    post_guardrails: RwLock<Vec<Arc<dyn PostCallGuardrail>>>,
+    broker: Option<Arc<Broker>>,
+    capture_payloads: bool,
+    circuit_failure_threshold: u32,
+    circuit_cooldown: Duration,
+    stats_calls: RwLock<u64>,
+    stats_cache_hits: RwLock<u64>,
+    stats_tokens: RwLock<u64>,
+    stats_cost_micros: RwLock<u64>,
+    recent_audits: RwLock<Vec<LlmAuditEvent>>,
+}
+
+impl std::fmt::Debug for AiGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiGateway")
+            .field("capture_payloads", &self.capture_payloads)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AiGateway {
+    /// Creates a new [`AiGateway`] optionally attached to a [`Broker`] for `_sys.audit.llm` emission.
+    ///
+    /// `capture_payloads` defaults to `false` (off by default per Chaski security principles).
+    #[must_use]
+    pub fn new(broker: Option<Arc<Broker>>) -> Self {
+        Self {
+            providers: RwLock::new(HashMap::new()),
+            routes: RwLock::new(HashMap::new()),
+            circuits: RwLock::new(HashMap::new()),
+            pricing: RwLock::new(HashMap::new()),
+            keys: RwLock::new(HashMap::new()),
+            rate_windows: RwLock::new(HashMap::new()),
+            exact_cache: RwLock::new(HashMap::new()),
+            semantic_cache: RwLock::new(None),
+            pre_guardrails: RwLock::new(Vec::new()),
+            post_guardrails: RwLock::new(Vec::new()),
+            broker,
+            capture_payloads: false,
+            circuit_failure_threshold: 3,
+            circuit_cooldown: Duration::from_secs(30),
+            stats_calls: RwLock::new(0),
+            stats_cache_hits: RwLock::new(0),
+            stats_tokens: RwLock::new(0),
+            stats_cost_micros: RwLock::new(0),
+            recent_audits: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Registers an [`LlmProvider`] and automatically adds it to routes for its advertised models.
+    pub async fn register_provider(&self, provider: Arc<dyn LlmProvider>) {
+        let name = provider.name().to_owned();
+        let models = provider.models();
+        {
+            let mut map = self.providers.write().await;
+            map.insert(name.clone(), provider);
+        }
+        {
+            let mut circuits = self.circuits.write().await;
+            circuits
+                .entry(name.clone())
+                .or_insert_with(CircuitState::new);
+        }
+        let mut routes = self.routes.write().await;
+        for m in models {
+            let chain = routes.entry(m).or_default();
+            if !chain.contains(&name) {
+                chain.push(name.clone());
+            }
+        }
+    }
+
+    /// Sets an explicit fallback chain of provider names for `model_alias`.
+    pub async fn set_route(&self, model_alias: impl Into<String>, provider_chain: Vec<String>) {
+        let mut routes = self.routes.write().await;
+        routes.insert(model_alias.into(), provider_chain);
+    }
+
+    /// Configures per-model pricing in USD microdollars.
+    pub async fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
+        let mut map = self.pricing.write().await;
+        map.insert(model.into(), pricing);
+    }
+
+    /// Registers a pre-call guardrail.
+    pub async fn add_pre_guardrail(&self, g: Arc<dyn PreCallGuardrail>) {
+        self.pre_guardrails.write().await.push(g);
+    }
+
+    /// Registers a post-call guardrail.
+    pub async fn add_post_guardrail(&self, g: Arc<dyn PostCallGuardrail>) {
+        self.post_guardrails.write().await.push(g);
+    }
+
+    /// Attaches an optional [`SemanticCache`] plugin.
+    pub async fn set_semantic_cache(&self, cache: Arc<dyn SemanticCache>) {
+        *self.semantic_cache.write().await = Some(cache);
+    }
+
+    /// Issues a new virtual key (`chk_<uuid>`) for an agent/team and returns `(raw_key, record)`.
+    pub async fn create_virtual_key(
+        &self,
+        agent_id: impl Into<String>,
+        namespace: impl Into<String>,
+        max_cost_usd_micros: u64,
+        rpm_limit: u32,
+        allowed_models: Vec<String>,
+    ) -> (String, VirtualKeyRecord) {
+        let raw_key = format!("chk_{}", Uuid::now_v7().simple());
+        let key_hash = sha256_hex(raw_key.as_bytes());
+        let key_prefix = raw_key[..12.min(raw_key.len())].to_owned();
+
+        let rec = VirtualKeyRecord {
+            key_hash: key_hash.clone(),
+            key_prefix,
+            agent_id: agent_id.into(),
+            namespace: normalize_namespace(&namespace.into()),
+            max_cost_usd_micros,
+            spent_cost_usd_micros: 0,
+            reserved_cost_usd_micros: 0,
+            rpm_limit,
+            allowed_models,
+            active: true,
+        };
+        self.keys.write().await.insert(key_hash, rec.clone());
+        (raw_key, rec)
+    }
+
+    /// Lists all registered virtual keys (without exposing raw secrets).
+    pub async fn list_virtual_keys(&self) -> Vec<VirtualKeyRecord> {
+        self.keys.read().await.values().cloned().collect()
+    }
+
+    /// Lists all advertised model names/aliases.
+    pub async fn list_models(&self) -> Vec<String> {
+        let mut models: Vec<String> = self.routes.read().await.keys().cloned().collect();
+        models.sort();
+        models
+    }
+
+    /// Returns aggregate telemetry and circuit breaker status.
+    pub async fn stats(&self) -> GatewayStats {
+        let providers_map = self.providers.read().await;
+        let circuits_map = self.circuits.read().await;
+        let mut providers = Vec::with_capacity(providers_map.len());
+        for (name, p) in providers_map.iter() {
+            let cs = circuits_map.get(name);
+            let is_open = cs.is_some_and(|c| c.is_open(self.circuit_cooldown));
+            providers.push(ProviderHealth {
+                name: name.clone(),
+                models: p.models(),
+                circuit: if is_open { "open" } else { "closed" }.to_owned(),
+                consecutive_failures: cs.map_or(0, |c| c.consecutive_failures),
+            });
+        }
+        providers.sort_by(|a, b| a.name.cmp(&b.name));
+
+        GatewayStats {
+            total_calls: *self.stats_calls.read().await,
+            cache_hits: *self.stats_cache_hits.read().await,
+            total_tokens: *self.stats_tokens.read().await,
+            total_cost_usd_micros: *self.stats_cost_micros.read().await,
+            providers,
+            recent_audits: self.recent_audits.read().await.clone(),
+        }
+    }
+
+    /// Executes an OpenAI-compatible chat completion with virtual key auth, rate limiting,
+    /// budget reservation (`reserve -> settle`), guardrails, caching, fallback chains,
+    /// circuit breakers, and `_sys.audit.llm` emission.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError`] on auth, budget, rate limit, guardrail, or upstream failures.
+    #[allow(clippy::too_many_lines)]
+    pub async fn chat_completion(
+        &self,
+        mut ctx: CallContext,
+        mut req: ChatCompletionRequest,
+    ) -> GatewayResult<ChatCompletionResponse> {
+        let started = Instant::now();
+        let estimated_reservation_micros = 500u64; // $0.0005 upfront reservation
+
+        // 1. Virtual key verification + rate limit + upfront budget reservation
+        let reserved_key_hash = self
+            .authorize_and_reserve(&mut ctx, &req.model, estimated_reservation_micros)
+            .await?;
+
+        // 2. Pre-call guardrails
+        let mut guardrail_notes = Vec::new();
+        {
+            let guards = self.pre_guardrails.read().await;
+            for g in guards.iter() {
+                match g.check(&mut req) {
+                    Ok(Some(note)) => guardrail_notes.push(format!("{}:{note}", g.name())),
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.release_reservation(
+                            reserved_key_hash.as_deref(),
+                            estimated_reservation_micros,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // 3. Exact-match cache (when temperature == Some(0.0)) + optional semantic cache
+        let cache_key = if req.temperature == Some(0.0) {
+            Some(compute_cache_key(&req))
+        } else {
+            None
+        };
+
+        if let Some(ck) = &cache_key
+            && let Some(cached) = self.exact_cache.read().await.get(ck).cloned()
+        {
+            self.settle_reservation(
+                reserved_key_hash.as_deref(),
+                estimated_reservation_micros,
+                0,
+            )
+            .await;
+            self.record_audit(
+                &ctx,
+                &req,
+                &cached,
+                "cache:exact",
+                started.elapsed(),
+                0,
+                true,
+                guardrail_notes,
+            )
+            .await;
+            return Ok(cached);
+        }
+
+        if let Some(sc) = self.semantic_cache.read().await.clone()
+            && let Some(cached) = sc.lookup(&req).await
+        {
+            self.settle_reservation(
+                reserved_key_hash.as_deref(),
+                estimated_reservation_micros,
+                0,
+            )
+            .await;
+            self.record_audit(
+                &ctx,
+                &req,
+                &cached,
+                "cache:semantic",
+                started.elapsed(),
+                0,
+                true,
+                guardrail_notes,
+            )
+            .await;
+            return Ok(cached);
+        }
+
+        // 4. Resolve provider fallback chain & execute with circuit breakers
+        let chain = self.resolve_chain(&req.model).await?;
+        let mut last_error = String::new();
+        let mut chosen_provider = String::new();
+        let mut response: Option<ChatCompletionResponse> = None;
+
+        for provider_name in &chain {
+            let is_open = {
+                let circuits = self.circuits.read().await;
+                circuits
+                    .get(provider_name)
+                    .is_some_and(|c| c.is_open(self.circuit_cooldown))
+            };
+            if is_open {
+                last_error = format!("circuit open for '{provider_name}'");
+                continue;
+            }
+
+            let provider = {
+                let map = self.providers.read().await;
+                map.get(provider_name).cloned()
+            };
+            let Some(provider) = provider else {
+                continue;
+            };
+
+            match provider.chat_completion(&req).await {
+                Ok(resp) => {
+                    if let Some(c) = self.circuits.write().await.get_mut(provider_name) {
+                        c.record_success();
+                    }
+                    chosen_provider = provider_name.clone();
+                    response = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    if let Some(c) = self.circuits.write().await.get_mut(provider_name) {
+                        c.record_failure(self.circuit_failure_threshold);
+                    }
+                    warn!(provider = %provider_name, error = %err, "LLM provider call failed; trying fallback");
+                    last_error = err.to_string();
+                }
+            }
+        }
+
+        let Some(mut resp) = response else {
+            self.release_reservation(reserved_key_hash.as_deref(), estimated_reservation_micros)
+                .await;
+            return Err(GatewayError::AllProvidersFailed {
+                model: req.model,
+                last_error,
+            });
+        };
+
+        // 5. Post-call guardrails
+        {
+            let guards = self.post_guardrails.read().await;
+            for g in guards.iter() {
+                match g.check(&req, &mut resp) {
+                    Ok(Some(note)) => guardrail_notes.push(format!("{}:{note}", g.name())),
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.release_reservation(
+                            reserved_key_hash.as_deref(),
+                            estimated_reservation_micros,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // 6. Settle actual token/USD cost against reservation
+        let pricing = self
+            .pricing
+            .read()
+            .await
+            .get(&req.model)
+            .copied()
+            .unwrap_or_default();
+        let cost_micros = pricing.cost_usd_micros(resp.usage);
+        self.settle_reservation(
+            reserved_key_hash.as_deref(),
+            estimated_reservation_micros,
+            cost_micros,
+        )
+        .await;
+
+        // 7. Populate caches
+        if let Some(ck) = cache_key {
+            self.exact_cache.write().await.insert(ck, resp.clone());
+        }
+        if let Some(sc) = self.semantic_cache.read().await.clone() {
+            sc.store(&req, &resp).await;
+        }
+
+        // 8. Emit audit event to `_sys.audit.llm`
+        self.record_audit(
+            &ctx,
+            &req,
+            &resp,
+            &chosen_provider,
+            started.elapsed(),
+            cost_micros,
+            false,
+            guardrail_notes,
+        )
+        .await;
+
+        Ok(resp)
+    }
+
+    /// Executes an OpenAI-compatible embeddings request.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError`] on routing or upstream errors.
+    pub async fn embeddings(
+        &self,
+        mut ctx: CallContext,
+        req: EmbeddingRequest,
+    ) -> GatewayResult<EmbeddingResponse> {
+        let reserved = self
+            .authorize_and_reserve(&mut ctx, &req.model, 100)
+            .await?;
+        let chain = self.resolve_chain(&req.model).await?;
+        let mut last_error = String::new();
+
+        for provider_name in &chain {
+            let provider = self.providers.read().await.get(provider_name).cloned();
+            let Some(provider) = provider else {
+                continue;
+            };
+            match provider.embeddings(&req).await {
+                Ok(resp) => {
+                    self.settle_reservation(reserved.as_deref(), 100, 10).await;
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    last_error = err.to_string();
+                }
+            }
+        }
+
+        self.release_reservation(reserved.as_deref(), 100).await;
+        Err(GatewayError::AllProvidersFailed {
+            model: req.model,
+            last_error,
+        })
+    }
+
+    async fn resolve_chain(&self, model: &str) -> GatewayResult<Vec<String>> {
+        let routes = self.routes.read().await;
+        if let Some(chain) = routes.get(model)
+            && !chain.is_empty()
+        {
+            return Ok(chain.clone());
+        }
+        if let Some(default_chain) = routes.get("*")
+            && !default_chain.is_empty()
+        {
+            return Ok(default_chain.clone());
+        }
+        Err(GatewayError::ProviderNotFound(model.to_owned()))
+    }
+
+    async fn authorize_and_reserve(
+        &self,
+        ctx: &mut CallContext,
+        model: &str,
+        reserve_micros: u64,
+    ) -> GatewayResult<Option<String>> {
+        let Some(raw_key) = ctx.virtual_key.as_deref() else {
+            return Ok(None);
+        };
+        let hash = sha256_hex(raw_key.as_bytes());
+        let mut keys = self.keys.write().await;
+        let rec = keys.get_mut(&hash).ok_or(GatewayError::UnauthorizedKey)?;
+        if !rec.active {
+            return Err(GatewayError::UnauthorizedKey);
+        }
+        if !rec.allowed_models.is_empty() && !rec.allowed_models.iter().any(|m| m == model) {
+            return Err(GatewayError::UnauthorizedKey);
+        }
+
+        // Per-minute RPM quota
+        if rec.rpm_limit > 0 {
+            let mut windows = self.rate_windows.write().await;
+            let entry = windows.entry(hash.clone()).or_insert((Instant::now(), 0));
+            if entry.0.elapsed() >= Duration::from_secs(60) {
+                *entry = (Instant::now(), 1);
+            } else if entry.1 >= rec.rpm_limit {
+                return Err(GatewayError::RateLimited(rec.agent_id.clone()));
+            } else {
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+
+        // Reserve -> Settle budget check
+        if rec.max_cost_usd_micros > 0 {
+            let projected = rec
+                .spent_cost_usd_micros
+                .saturating_add(rec.reserved_cost_usd_micros)
+                .saturating_add(reserve_micros);
+            if projected > rec.max_cost_usd_micros {
+                return Err(GatewayError::BudgetExceeded(format!(
+                    "agent '{}' budget {} micros exceeded (spent={}, reserved={})",
+                    rec.agent_id,
+                    rec.max_cost_usd_micros,
+                    rec.spent_cost_usd_micros,
+                    rec.reserved_cost_usd_micros
+                )));
+            }
+            rec.reserved_cost_usd_micros =
+                rec.reserved_cost_usd_micros.saturating_add(reserve_micros);
+        }
+
+        ctx.agent_id.clone_from(&rec.agent_id);
+        ctx.namespace.clone_from(&rec.namespace);
+        Ok(Some(hash))
+    }
+
+    async fn settle_reservation(&self, key_hash: Option<&str>, reserved: u64, actual: u64) {
+        let Some(hash) = key_hash else { return };
+        if let Some(rec) = self.keys.write().await.get_mut(hash) {
+            rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
+            rec.spent_cost_usd_micros = rec.spent_cost_usd_micros.saturating_add(actual);
+        }
+    }
+
+    async fn release_reservation(&self, key_hash: Option<&str>, reserved: u64) {
+        let Some(hash) = key_hash else { return };
+        if let Some(rec) = self.keys.write().await.get_mut(hash) {
+            rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_audit(
+        &self,
+        ctx: &CallContext,
+        req: &ChatCompletionRequest,
+        resp: &ChatCompletionResponse,
+        provider: &str,
+        elapsed: Duration,
+        cost_usd_micros: u64,
+        cache_hit: bool,
+        guardrail_notes: Vec<String>,
+    ) {
+        *self.stats_calls.write().await += 1;
+        if cache_hit {
+            *self.stats_cache_hits.write().await += 1;
+        }
+        *self.stats_tokens.write().await += resp.usage.total_tokens;
+        *self.stats_cost_micros.write().await += cost_usd_micros;
+
+        let audit = LlmAuditEvent {
+            call_id: resp.id.clone(),
+            namespace: normalize_namespace(&ctx.namespace),
+            agent_id: if ctx.agent_id.is_empty() {
+                "anonymous".to_owned()
+            } else {
+                ctx.agent_id.clone()
+            },
+            task_id: ctx.task_id.clone(),
+            model: req.model.clone(),
+            provider: provider.to_owned(),
+            latency_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            usage: resp.usage,
+            cost_usd_micros,
+            cache_hit,
+            guardrail_notes,
+            traceparent: ctx.traceparent.clone(),
+            captured_payload: if self.capture_payloads {
+                Some(serde_json::json!({ "request": req, "response": resp }))
+            } else {
+                None
+            },
+        };
+
+        {
+            let mut recent = self.recent_audits.write().await;
+            recent.insert(0, audit.clone());
+            if recent.len() > 50 {
+                recent.truncate(50);
+            }
+        }
+
+        // Append metadata audit event to `_sys.audit.llm` stream on the broker!
+        if let Some(broker) = &self.broker {
+            let stream_name = "_sys.audit.llm";
+            if broker
+                .get_stream(&audit.namespace, stream_name)
+                .await
+                .is_err()
+            {
+                let mut cfg = StreamConfig::new(&audit.namespace, stream_name);
+                cfg.schemaless = true;
+                let _ = broker.create_stream(cfg);
+            }
+            if let Ok(payload) = serde_json::to_vec(&audit) {
+                let env = CloudEventEnvelope {
+                    id: Uuid::now_v7().to_string(),
+                    source: "chaski://ai-gateway".to_owned(),
+                    event_type: "chaski.llm.call.audited".to_owned(),
+                    datacontenttype: "application/json".to_owned(),
+                    partition_key: if audit.task_id.is_empty() {
+                        audit.agent_id.clone()
+                    } else {
+                        audit.task_id.clone()
+                    },
+                    task_id: audit.task_id.clone(),
+                    sender: audit.agent_id.clone(),
+                    traceparent: audit.traceparent.clone(),
+                    time_ns: now_ns(),
+                    payload: Bytes::from(payload),
+                    ..Default::default()
+                };
+                let _ = broker.publish(&audit.namespace, stream_name, env).await;
+            }
+        }
+    }
+}
+
+fn compute_cache_key(req: &ChatCompletionRequest) -> String {
+    let raw = serde_json::to_vec(&(&req.model, &req.messages)).unwrap_or_default();
+    sha256_hex(&raw)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
