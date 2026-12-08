@@ -1,0 +1,224 @@
+//! Security, AuthN/AuthZ, Live Policy-as-Events, and Tamper-Evident Audit Admin API (`/admin/v1/auth/*`).
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chaski_auth::{
+    AclRule, Action, AuthError, AuthzRequest, Principal, PrincipalKind, SecurityManager,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Clone)]
+struct AuthState {
+    security: Arc<SecurityManager>,
+}
+
+/// Builds the `/admin/v1/auth/*` Axum router.
+pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
+    let state = AuthState { security };
+
+    Router::new()
+        .route("/admin/v1/auth/keys", get(list_keys).post(create_key))
+        .route("/admin/v1/auth/keys/{id}", delete(revoke_key))
+        .route(
+            "/admin/v1/auth/policies",
+            get(list_policies).post(upsert_policy),
+        )
+        .route("/admin/v1/auth/policies/{id}", delete(delete_policy))
+        .route("/admin/v1/auth/audit", get(read_audit))
+        .route("/admin/v1/auth/audit/verify", get(verify_audit))
+        .route("/admin/v1/auth/enforce", post(set_enforce))
+        .route("/admin/v1/auth/check", post(check_authz))
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateKeyBody {
+    subject: String,
+    #[serde(default = "default_kind")]
+    kind: PrincipalKind,
+    #[serde(default = "default_ns")]
+    namespaces: Vec<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    expires_at_ns: i64,
+    #[serde(default = "default_actor")]
+    actor: String,
+}
+
+const fn default_kind() -> PrincipalKind {
+    PrincipalKind::Agent
+}
+
+fn default_ns() -> Vec<String> {
+    vec!["default".to_owned()]
+}
+
+fn default_actor() -> String {
+    "admin:cli".to_owned()
+}
+
+async fn create_key(
+    State(state): State<AuthState>,
+    Json(body): Json<CreateKeyBody>,
+) -> (StatusCode, Json<Value>) {
+    let principal = Principal {
+        subject: body.subject,
+        kind: body.kind,
+        namespaces: body.namespaces,
+        roles: body.roles,
+        auth_method: "api_key".to_owned(),
+    };
+    let (token, record) = state
+        .security
+        .create_api_key(principal, body.expires_at_ns, &body.actor)
+        .await;
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token": token,
+            "record": record
+        })),
+    )
+}
+
+async fn list_keys(State(state): State<AuthState>) -> Json<Value> {
+    let keys = state.security.list_api_keys().await;
+    Json(json!({ "keys": keys }))
+}
+
+async fn revoke_key(State(state): State<AuthState>, Path(id): Path<String>) -> StatusCode {
+    if state.security.revoke_api_key(&id, "admin:api").await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn list_policies(State(state): State<AuthState>) -> Json<Value> {
+    let policies = state.security.list_policies().await;
+    Json(json!({ "policies": policies }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertPolicyBody {
+    rule: AclRule,
+    #[serde(default = "default_actor")]
+    actor: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn upsert_policy(
+    State(state): State<AuthState>,
+    Json(body): Json<UpsertPolicyBody>,
+) -> Result<(StatusCode, Json<Value>), AuthHttpError> {
+    let ev = state
+        .security
+        .upsert_policy(body.rule, &body.actor, &body.reason)
+        .await?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::to_value(ev).unwrap_or_default()),
+    ))
+}
+
+async fn delete_policy(State(state): State<AuthState>, Path(id): Path<String>) -> StatusCode {
+    if state
+        .security
+        .delete_policy(&id, "admin:api", "deleted via admin API")
+        .await
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+const fn default_limit() -> usize {
+    100
+}
+
+async fn read_audit(
+    State(state): State<AuthState>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<Value>, AuthHttpError> {
+    let entries = state.security.read_audit_entries(q.limit).await?;
+    Ok(Json(json!({ "entries": entries })))
+}
+
+async fn verify_audit(State(state): State<AuthState>) -> Result<Json<Value>, AuthHttpError> {
+    let report = state.security.verify_audit_chain().await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct EnforceBody {
+    enforce: bool,
+}
+
+async fn set_enforce(State(state): State<AuthState>, Json(body): Json<EnforceBody>) -> Json<Value> {
+    state.security.set_enforce_mode(body.enforce);
+    Json(json!({ "enforce_mode": state.security.is_enforcing() }))
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckAuthzBody {
+    principal: Principal,
+    action: Action,
+    namespace: String,
+    stream: String,
+    #[serde(default)]
+    event_type: String,
+}
+
+async fn check_authz(
+    State(state): State<AuthState>,
+    Json(body): Json<CheckAuthzBody>,
+) -> Json<Value> {
+    let req = AuthzRequest {
+        action: body.action,
+        namespace: &body.namespace,
+        stream: &body.stream,
+        event_type: &body.event_type,
+    };
+    match state.security.authorize(&body.principal, &req).await {
+        Ok(()) => Json(json!({ "allowed": true })),
+        Err(e) => Json(json!({ "allowed": false, "reason": e.to_string() })),
+    }
+}
+
+struct AuthHttpError(AuthError);
+
+impl From<AuthError> for AuthHttpError {
+    fn from(value: AuthError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for AuthHttpError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            AuthError::Unauthenticated(_)
+            | AuthError::InvalidCredential(_)
+            | AuthError::Expired(_) => StatusCode::UNAUTHORIZED,
+            AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
+            AuthError::InvalidPolicy(_) => StatusCode::BAD_REQUEST,
+            AuthError::AuditTampered { .. } => StatusCode::CONFLICT,
+            AuthError::Broker(_) | AuthError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}

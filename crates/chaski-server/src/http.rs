@@ -7,12 +7,13 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
 use chaski_core::{Broker, BrokerError, SubscriptionOptions};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -24,14 +25,20 @@ use serde::{Deserialize, Serialize};
 struct AppState {
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
+    security: Arc<SecurityManager>,
     started_at: Instant,
 }
 
 /// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
-pub fn build_router(broker: Arc<Broker>, schema_registry: Arc<SchemaRegistry>) -> Router {
+pub fn build_router(
+    broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    security: Arc<SecurityManager>,
+) -> Router {
     let state = AppState {
         broker,
         schema_registry,
+        security,
         started_at: Instant::now(),
     };
 
@@ -241,7 +248,7 @@ struct PublishEventBody {
     id: String,
     #[serde(default)]
     source: String,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", alias = "event_type")]
     event_type: String,
     #[serde(default)]
     partition_key: String,
@@ -259,12 +266,30 @@ struct PublishEventBody {
 async fn publish_event(
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<PublishEventBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
-    let payload_bytes = serde_json::to_vec(&body.payload)
-        .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())))?;
+) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let mtls_hdr = headers
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
 
-    let env = CloudEventEnvelope {
+    let principal = state
+        .security
+        .authenticate(auth_hdr, mtls_hdr)
+        .await
+        .map_err(|e| auth_err_to_response(&e))?;
+
+    state
+        .security
+        .authorize_publish(&principal, &ns, &stream, &body.event_type)
+        .await
+        .map_err(|e| auth_err_to_response(&e))?;
+
+    let payload_bytes = serde_json::to_vec(&body.payload)
+        .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())).into_response())?;
+
+    let mut env = CloudEventEnvelope {
         id: body.id,
         source: body.source,
         event_type: body.event_type,
@@ -278,7 +303,15 @@ async fn publish_event(
         ..Default::default()
     };
 
-    let out = state.broker.publish(&ns, &stream, env).await?;
+    if principal.auth_method != "anonymous" {
+        stamp_verified_sender(&mut env, &principal);
+    }
+
+    let out = state
+        .broker
+        .publish(&ns, &stream, env)
+        .await
+        .map_err(|e| HttpError(e).into_response())?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -289,6 +322,21 @@ async fn publish_event(
             "deduplicated": out.deduplicated,
         })),
     ))
+}
+
+fn auth_err_to_response(err: &AuthError) -> Response {
+    let status = match err {
+        AuthError::Unauthenticated(_) | AuthError::InvalidCredential(_) | AuthError::Expired(_) => {
+            StatusCode::UNAUTHORIZED
+        }
+        AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": err.to_string() })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

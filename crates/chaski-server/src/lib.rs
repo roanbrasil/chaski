@@ -3,6 +3,7 @@
 pub mod a2a_http;
 pub mod agents_http;
 pub mod ai_http;
+pub mod auth_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
+use chaski_auth::SecurityManager;
 use chaski_core::{Broker, now_ns};
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
@@ -54,6 +56,8 @@ pub struct RunningServer {
     pub mcp_gateway: Arc<McpGateway>,
     /// Built-in A2A `v1.0` Server & Client Federation Gateway.
     pub a2a_gateway: Arc<A2aGateway>,
+    /// Central Security, RBAC/ACL, and Tamper-Evident Audit manager.
+    pub security: Arc<SecurityManager>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -101,6 +105,7 @@ where
         Arc::clone(&agent_registry),
         Arc::clone(&task_manager),
     ));
+    let security = Arc::new(SecurityManager::new(Arc::clone(&broker), false));
 
     spawn_timeout_watcher(&task_manager);
 
@@ -128,6 +133,7 @@ where
     let ai_for_task = Arc::clone(&ai_gateway);
     let mcp_for_task = Arc::clone(&mcp_gateway);
     let a2a_for_task = Arc::clone(&a2a_gateway);
+    let sec_for_task = Arc::clone(&security);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -141,18 +147,23 @@ where
                 let _ = grpc_shutdown_rx.recv().await;
             });
 
-        let router = http::build_router(Arc::clone(&broker_for_task), Arc::clone(&schema_for_task))
-            .merge(schema_http::build_schema_router(schema_for_task))
-            .merge(agents_http::build_agents_router(
-                agents_for_task,
-                tasks_for_task,
-                kv_store,
-                object_store,
-            ))
-            .merge(ai_http::build_ai_router(ai_for_task))
-            .merge(mcp_http::build_mcp_router(mcp_for_task))
-            .merge(a2a_http::build_a2a_router(a2a_for_task))
-            .merge(ui::build_ui_router());
+        let router = http::build_router(
+            Arc::clone(&broker_for_task),
+            Arc::clone(&schema_for_task),
+            Arc::clone(&sec_for_task),
+        )
+        .merge(schema_http::build_schema_router(schema_for_task))
+        .merge(agents_http::build_agents_router(
+            agents_for_task,
+            tasks_for_task,
+            kv_store,
+            object_store,
+        ))
+        .merge(ai_http::build_ai_router(ai_for_task))
+        .merge(mcp_http::build_mcp_router(mcp_for_task))
+        .merge(a2a_http::build_a2a_router(a2a_for_task))
+        .merge(auth_http::build_auth_router(sec_for_task))
+        .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
         });
@@ -179,6 +190,7 @@ where
         ai_gateway,
         mcp_gateway,
         a2a_gateway,
+        security,
         handle,
     })
 }

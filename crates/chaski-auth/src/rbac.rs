@@ -1,0 +1,327 @@
+//! RBAC, namespace isolation, per-event-type publish ACLs, and wildcard subscription filtering.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::error::{AuthError, AuthResult};
+use crate::identity::{Principal, PrincipalKind};
+
+/// Broker action subject to RBAC/ACL evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Publish an event to a stream (evaluated with `event_type`).
+    Publish,
+    /// Subscribe to a stream.
+    Subscribe,
+    /// Create a stream.
+    CreateStream,
+    /// Delete a stream.
+    DeleteStream,
+    /// Register or evolve a schema contract.
+    RegisterSchema,
+    /// Register/manage agents or tasks.
+    ManageAgents,
+    /// Approve or deny a Human-in-the-Loop (HITL) request.
+    ApproveHitl,
+    /// Modify live ACL policies (`_sys.policies`).
+    ManagePolicies,
+    /// Full administrative privileges.
+    Admin,
+}
+
+/// Effect of an [`AclRule`]. Explicit `Deny` always overrides `Allow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Permit matching requests.
+    Allow,
+    /// Deny matching requests (overrides any `Allow`).
+    Deny,
+}
+
+/// Declarative RBAC/ACL rule supporting glob matching across subjects, namespaces, streams,
+/// and per-event-type publish permissions (e.g. blocking `agent:*` from `approval.decided`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AclRule {
+    /// Unique rule identifier.
+    pub id: String,
+    /// `allow` or `deny`.
+    pub effect: Effect,
+    /// Subject or role globs (e.g. `"agent:*"`, `"human:*"`, `"role:approver"`, `"*"`).
+    pub subjects: Vec<String>,
+    /// Matched actions.
+    pub actions: Vec<Action>,
+    /// Namespace globs (e.g. `"default"`, `"prod-*"`, `"*"`).
+    #[serde(default = "wildcard_vec")]
+    pub namespaces: Vec<String>,
+    /// Stream name globs (e.g. `"orders"`, `"_sys.*"`, `"*"`).
+    #[serde(default = "wildcard_vec")]
+    pub streams: Vec<String>,
+    /// `CloudEvents` `event_type` globs (e.g. `"approval.decided"`, `"order.*"`, `"*"`).
+    #[serde(default = "wildcard_vec")]
+    pub event_types: Vec<String>,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: String,
+}
+
+fn wildcard_vec() -> Vec<String> {
+    vec!["*".to_owned()]
+}
+
+/// Context for an authorization check.
+#[derive(Debug, Clone)]
+pub struct AuthzRequest<'a> {
+    /// Action being performed.
+    pub action: Action,
+    /// Target tenant namespace.
+    pub namespace: &'a str,
+    /// Target stream or resource name.
+    pub stream: &'a str,
+    /// `CloudEvents` `event_type` (relevant for `Publish` and `Subscribe`).
+    pub event_type: &'a str,
+}
+
+/// Thread-safe RBAC & per-event-type ACL engine with live hot-reload support.
+#[derive(Debug)]
+pub struct RbacEngine {
+    rules: RwLock<BTreeMap<String, AclRule>>,
+}
+
+impl Default for RbacEngine {
+    fn default() -> Self {
+        Self::with_default_rules()
+    }
+}
+
+impl RbacEngine {
+    /// Creates an [`RbacEngine`] pre-populated with Chaski's Zero-Trust default safety rules:
+    /// 1. `deny-agent-approval-decided`: LLM/autonomous agents (`agent:*`) CANNOT publish `approval.decided`.
+    /// 2. `deny-agent-sys-streams`: `agent:*` CANNOT publish directly to `_sys.*` streams.
+    /// 3. `allow-approver-hitl`: `human:*` and `role:approver` can approve HITL & publish `approval.decided`.
+    /// 4. `allow-agent-standard`: `agent:*` can publish/subscribe non-system streams & manage agents.
+    /// 5. `allow-admin-all`: `role:admin` has full access.
+    #[must_use]
+    pub fn with_default_rules() -> Self {
+        let mut map = BTreeMap::new();
+        let defaults = vec![
+            AclRule {
+                id: "deny-agent-approval-decided".to_owned(),
+                effect: Effect::Deny,
+                subjects: vec!["agent:*".to_owned(), "spiffe://*".to_owned()],
+                actions: vec![Action::Publish, Action::ApproveHitl],
+                namespaces: vec!["*".to_owned()],
+                streams: vec!["*".to_owned()],
+                event_types: vec!["approval.decided".to_owned(), "hitl.decision.*".to_owned()],
+                description:
+                    "Prevent autonomous agents from forging human HITL approval decisions."
+                        .to_owned(),
+            },
+            AclRule {
+                id: "deny-agent-sys-streams".to_owned(),
+                effect: Effect::Deny,
+                subjects: vec!["agent:*".to_owned(), "spiffe://*".to_owned()],
+                actions: vec![Action::Publish, Action::DeleteStream],
+                namespaces: vec!["*".to_owned()],
+                streams: vec!["_sys.*".to_owned()],
+                event_types: vec!["*".to_owned()],
+                description:
+                    "Protect internal _sys.* audit and policy streams from direct agent writes."
+                        .to_owned(),
+            },
+            AclRule {
+                id: "allow-approver-hitl".to_owned(),
+                effect: Effect::Allow,
+                subjects: vec!["human:*".to_owned(), "role:approver".to_owned()],
+                actions: vec![Action::ApproveHitl, Action::Publish, Action::Subscribe],
+                namespaces: vec!["*".to_owned()],
+                streams: vec!["*".to_owned()],
+                event_types: vec!["approval.decided".to_owned(), "hitl.*".to_owned()],
+                description: "Allow human operators and approvers to resolve HITL approvals."
+                    .to_owned(),
+            },
+            AclRule {
+                id: "allow-agent-standard".to_owned(),
+                effect: Effect::Allow,
+                subjects: vec![
+                    "agent:*".to_owned(),
+                    "spiffe://*".to_owned(),
+                    "role:agent".to_owned(),
+                ],
+                actions: vec![Action::Publish, Action::Subscribe, Action::ManageAgents],
+                namespaces: vec!["*".to_owned()],
+                streams: vec!["*".to_owned()],
+                event_types: vec!["*".to_owned()],
+                description:
+                    "Default agent pub/sub and registration permissions within own namespace."
+                        .to_owned(),
+            },
+            AclRule {
+                id: "allow-admin-all".to_owned(),
+                effect: Effect::Allow,
+                subjects: vec!["role:admin".to_owned(), "admin:*".to_owned()],
+                actions: vec![
+                    Action::Publish,
+                    Action::Subscribe,
+                    Action::CreateStream,
+                    Action::DeleteStream,
+                    Action::RegisterSchema,
+                    Action::ManageAgents,
+                    Action::ApproveHitl,
+                    Action::ManagePolicies,
+                    Action::Admin,
+                ],
+                namespaces: vec!["*".to_owned()],
+                streams: vec!["*".to_owned()],
+                event_types: vec!["*".to_owned()],
+                description: "Full administrative privileges.".to_owned(),
+            },
+        ];
+        for r in defaults {
+            map.insert(r.id.clone(), r);
+        }
+        Self {
+            rules: RwLock::new(map),
+        }
+    }
+
+    /// Inserts or updates an [`AclRule`] live (zero restart).
+    pub async fn upsert_rule(&self, rule: AclRule) {
+        self.rules.write().await.insert(rule.id.clone(), rule);
+    }
+
+    /// Deletes an [`AclRule`] by `id`. Returns `true` if removed.
+    pub async fn delete_rule(&self, id: &str) -> bool {
+        self.rules.write().await.remove(id).is_some()
+    }
+
+    /// Lists all active [`AclRule`]s sorted by ID.
+    pub async fn list_rules(&self) -> Vec<AclRule> {
+        self.rules.read().await.values().cloned().collect()
+    }
+
+    /// Evaluates whether `principal` is authorized to execute `req`.
+    ///
+    /// Order of evaluation:
+    /// 1. Namespace isolation check (`principal.allows_namespace(req.namespace)`).
+    /// 2. Explicit `Deny` rules (always win, even over `Allow`).
+    /// 3. Explicit `Allow` rules (or `PrincipalKind::Admin`).
+    /// 4. Default deny.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::NamespaceViolation`] or [`AuthError::Forbidden`].
+    pub async fn authorize(&self, principal: &Principal, req: &AuthzRequest<'_>) -> AuthResult<()> {
+        if !principal.allows_namespace(req.namespace) {
+            return Err(AuthError::NamespaceViolation {
+                subject: principal.subject.clone(),
+                namespace: req.namespace.to_owned(),
+            });
+        }
+
+        let rules = self.rules.read().await;
+        let mut allowed = principal.kind == PrincipalKind::Admin;
+
+        for rule in rules.values() {
+            if !rule_matches(rule, principal, req) {
+                continue;
+            }
+            match rule.effect {
+                Effect::Deny => {
+                    return Err(AuthError::Forbidden(format!(
+                        "denied by policy '{}' for subject '{}' (action={:?}, stream='{}', event_type='{}')",
+                        rule.id, principal.subject, req.action, req.stream, req.event_type
+                    )));
+                }
+                Effect::Allow => {
+                    allowed = true;
+                }
+            }
+        }
+
+        if allowed {
+            Ok(())
+        } else {
+            Err(AuthError::Forbidden(format!(
+                "no allow rule matched subject '{}' for action {:?} on {}/{} ({})",
+                principal.subject, req.action, req.namespace, req.stream, req.event_type
+            )))
+        }
+    }
+}
+
+fn rule_matches(rule: &AclRule, principal: &Principal, req: &AuthzRequest<'_>) -> bool {
+    if !rule.actions.contains(&req.action) {
+        return false;
+    }
+    let subject_ok = rule.subjects.iter().any(|pat| {
+        if let Some(role_pat) = pat.strip_prefix("role:") {
+            principal.roles.iter().any(|r| matches_glob(role_pat, r))
+        } else {
+            matches_glob(pat, &principal.subject)
+        }
+    });
+    if !subject_ok {
+        return false;
+    }
+    if !rule
+        .namespaces
+        .iter()
+        .any(|p| matches_glob(p, req.namespace))
+    {
+        return false;
+    }
+    if !rule.streams.iter().any(|p| matches_glob(p, req.stream)) {
+        return false;
+    }
+    if !rule
+        .event_types
+        .iter()
+        .any(|p| matches_glob(p, req.event_type))
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluates whether a subscriber's wildcard event-type patterns match `event_type`.
+/// Empty pattern slice matches all event types.
+#[must_use]
+pub fn filter_event_type(patterns: &[String], event_type: &str) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns.iter().any(|p| matches_glob(p, event_type))
+}
+
+/// Simple glob matcher supporting `*` (zero or more chars) and `?` (single char).
+#[must_use]
+pub fn matches_glob(pattern: &str, value: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = vi;
+            pi += 1;
+        } else if let Some(s) = star_idx {
+            pi = s + 1;
+            match_idx += 1;
+            vi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}

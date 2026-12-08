@@ -457,6 +457,20 @@ dependencies = [
 [[package]]
 name = "chaski-auth"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chaski-core",
+ "chaski-log",
+ "chaski-proto",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "chaski-cli"
@@ -625,6 +639,7 @@ dependencies = [
  "axum",
  "bytes",
  "chaski-agents",
+ "chaski-auth",
  "chaski-client",
  "chaski-core",
  "chaski-gateway-a2a",
