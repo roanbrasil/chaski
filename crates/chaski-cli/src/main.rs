@@ -90,6 +90,17 @@ enum Commands {
         #[command(subcommand)]
         action: SchemaAction,
     },
+    /// Verify tamper-evident security audit logs.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditAction {
+    /// Cryptographically verify the `_sys.audit.security` hash chain.
+    Verify,
 }
 
 #[derive(Debug, Subcommand)]
@@ -346,6 +357,23 @@ async fn main() -> anyhow::Result<()> {
         Commands::Schema { action } => {
             handle_schema_action(&cli.http_endpoint, action).await?;
         }
+
+        Commands::Audit { action } => match action {
+            AuditAction::Verify => {
+                let base = cli.http_endpoint.trim_end_matches('/');
+                let client = reqwest::Client::new();
+                let resp = client
+                    .get(format!("{base}/admin/v1/auth/audit/verify"))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&body)?);
+                if !status.is_success() {
+                    anyhow::bail!("audit verification failed with HTTP {status}");
+                }
+            }
+        },
     }
 
     Ok(())

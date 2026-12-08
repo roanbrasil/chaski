@@ -1,3 +1,36 @@
-//! Authentication (mTLS, JWT/OIDC, API keys), RBAC/ACL, namespaces, and tamper-evident audit.
+//! Chaski Security, Authentication, RBAC/ACL, Tamper-Evident Audit, and Live Policy-as-Events.
 //!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! - **`AuthN`:** Salted API keys (`chk_ak_*`), HS256 JWT verification/minting, and mTLS/SPIFFE
+//!   identity extraction with broker-verified `sender` stamping.
+//! - **`AuthZ`:** Namespace isolation, RBAC, **per-event-type publish ACLs** (preventing autonomous
+//!   agents from forging `approval.decided` or writing to `_sys.*`), and wildcard event-type
+//!   subscription filtering.
+//! - **Tamper-Evident Audit:** Hash-chained `_sys.audit.security` stream + cryptographic
+//!   verification (`verify_audit_chain`).
+//! - **Event-Driven Governance:** `_sys.metadata.changes` catalog stream and zero-restart
+//!   **Live Policy-as-Events** (`_sys.policies`).
+
+pub mod audit;
+pub mod error;
+pub mod governance;
+pub mod identity;
+pub mod manager;
+pub mod rbac;
+
+pub use audit::{
+    AuditChain, AuditEntry, AuditVerifyReport, GENESIS_HASH, SECURITY_AUDIT_STREAM,
+    verify_audit_chain,
+};
+pub use error::{AuthError, AuthResult};
+pub use governance::{
+    METADATA_CHANGES_STREAM, MetadataChangeEvent, POLICIES_STREAM, PolicyChangeKind, PolicyEvent,
+    metadata_change, publish_metadata_change, publish_policy_event,
+};
+pub use identity::{
+    ApiKeyRecord, ApiKeyStore, JwtClaims, JwtVerifier, Principal, PrincipalKind,
+    principal_from_mtls_subject, stamp_verified_sender,
+};
+pub use manager::SecurityManager;
+pub use rbac::{
+    AclRule, Action, AuthzRequest, Effect, RbacEngine, filter_event_type, matches_glob,
+};

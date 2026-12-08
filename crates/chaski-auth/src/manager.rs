@@ -1,0 +1,335 @@
+//! Unified [`SecurityManager`] facade combining `AuthN`, RBAC/ACL, tamper-evident audit,
+//! `_sys.metadata.changes`, and live Policy-as-Events (`_sys.policies`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chaski_core::{Broker, now_ns};
+use serde_json::json;
+use tokio::sync::RwLock;
+
+use crate::audit::{AuditChain, AuditEntry, AuditVerifyReport};
+use crate::error::{AuthError, AuthResult};
+use crate::governance::{
+    PolicyChangeKind, PolicyEvent, metadata_change, publish_metadata_change, publish_policy_event,
+};
+use crate::identity::{
+    ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, principal_from_mtls_subject,
+};
+use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
+
+/// Central security & governance controller for a Chaski broker node.
+#[derive(Debug)]
+pub struct SecurityManager {
+    broker: Arc<Broker>,
+    api_keys: ApiKeyStore,
+    jwt_verifier: RwLock<Option<JwtVerifier>>,
+    rbac: RbacEngine,
+    audit: AuditChain,
+    enforce_mode: AtomicBool,
+}
+
+impl SecurityManager {
+    /// Creates a new [`SecurityManager`] with Zero-Trust default ACL rules.
+    ///
+    /// `enforce_mode` defaults to `false` for frictionless local development and can be
+    /// toggled at runtime via [`Self::set_enforce_mode`].
+    #[must_use]
+    pub fn new(broker: Arc<Broker>, enforce_mode: bool) -> Self {
+        let audit = AuditChain::new(Arc::clone(&broker));
+        Self {
+            broker,
+            api_keys: ApiKeyStore::new(),
+            jwt_verifier: RwLock::new(None),
+            rbac: RbacEngine::with_default_rules(),
+            audit,
+            enforce_mode: AtomicBool::new(enforce_mode),
+        }
+    }
+
+    /// Returns whether strict authentication & RBAC enforcement is currently active.
+    #[must_use]
+    pub fn is_enforcing(&self) -> bool {
+        self.enforce_mode.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables strict enforcement mode.
+    pub fn set_enforce_mode(&self, enforce: bool) {
+        self.enforce_mode.store(enforce, Ordering::Relaxed);
+    }
+
+    /// Configures the HS256 JWT verifier.
+    pub async fn set_jwt_verifier(&self, verifier: JwtVerifier) {
+        *self.jwt_verifier.write().await = Some(verifier);
+    }
+
+    /// Issues a new API key, audits creation, and emits a `_sys.metadata.changes` event.
+    pub async fn create_api_key(
+        &self,
+        principal: Principal,
+        expires_at_ns: i64,
+        actor: &str,
+    ) -> (String, ApiKeyRecord) {
+        let (token, record) = self.api_keys.create_key(principal, expires_at_ns).await;
+        self.audit
+            .append(
+                actor,
+                "key.create",
+                "default",
+                &record.key_id,
+                "",
+                "applied",
+                &format!("subject={}", record.principal.subject),
+            )
+            .await;
+        publish_metadata_change(
+            &self.broker,
+            &metadata_change(
+                "api_key",
+                &record.key_id,
+                "created",
+                "default",
+                actor,
+                json!({ "subject": record.principal.subject }),
+            ),
+        )
+        .await;
+        (token, record)
+    }
+
+    /// Revokes an API key by `key_id`.
+    pub async fn revoke_api_key(&self, key_id: &str, actor: &str) -> bool {
+        let revoked = self.api_keys.revoke_key(key_id).await;
+        if revoked {
+            self.audit
+                .append(actor, "key.revoke", "default", key_id, "", "applied", "")
+                .await;
+            publish_metadata_change(
+                &self.broker,
+                &metadata_change("api_key", key_id, "revoked", "default", actor, json!({})),
+            )
+            .await;
+        }
+        revoked
+    }
+
+    /// Lists all API key metadata records (secrets are never stored).
+    pub async fn list_api_keys(&self) -> Vec<ApiKeyRecord> {
+        self.api_keys.list_keys().await
+    }
+
+    /// Authenticates a caller from `Authorization` bearer token (API key `chk_ak_*` or JWT)
+    /// or mTLS client certificate subject (`X-Client-Cert-Subject` / SPIFFE URI).
+    ///
+    /// When `enforce_mode == false` and no credentials are supplied, returns [`Principal::anonymous`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthenticated`], [`AuthError::InvalidCredential`], or [`AuthError::Expired`].
+    pub async fn authenticate(
+        &self,
+        authorization_header: Option<&str>,
+        mtls_subject: Option<&str>,
+    ) -> AuthResult<Principal> {
+        if let Some(auth) = authorization_header {
+            let token = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
+                .unwrap_or(auth)
+                .trim();
+
+            if token.starts_with("chk_ak_") {
+                return self.api_keys.verify_key(token).await;
+            }
+            if token.contains('.') {
+                let guard = self.jwt_verifier.read().await;
+                let verifier = guard.as_ref().ok_or_else(|| {
+                    AuthError::InvalidCredential("JWT verifier not configured".to_owned())
+                })?;
+                return verifier.verify(token);
+            }
+            return Err(AuthError::InvalidCredential(
+                "unrecognized Authorization credential format".to_owned(),
+            ));
+        }
+
+        if let Some(subj) = mtls_subject
+            && let Some(p) = principal_from_mtls_subject(subj)
+        {
+            return Ok(p);
+        }
+
+        if !self.is_enforcing() {
+            return Ok(Principal::anonymous());
+        }
+
+        Err(AuthError::Unauthenticated(
+            "missing Authorization bearer token or mTLS client identity".to_owned(),
+        ))
+    }
+
+    /// Authorizes `principal` for `req` and appends a tamper-evident entry to `_sys.audit.security`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::NamespaceViolation`] or [`AuthError::Forbidden`].
+    pub async fn authorize(&self, principal: &Principal, req: &AuthzRequest<'_>) -> AuthResult<()> {
+        if !self.is_enforcing() && principal.auth_method == "anonymous" {
+            return Ok(());
+        }
+        let res = self.rbac.authorize(principal, req).await;
+        let (outcome, reason) = match &res {
+            Ok(()) => ("allow", String::new()),
+            Err(e) => ("deny", e.to_string()),
+        };
+        let action_str = format!("{:?}", req.action).to_ascii_lowercase();
+        self.audit
+            .append(
+                &principal.subject,
+                &action_str,
+                req.namespace,
+                req.stream,
+                req.event_type,
+                outcome,
+                &reason,
+            )
+            .await;
+        res
+    }
+
+    /// Live Policy-as-Events: upserts an [`AclRule`] in-place (zero restart), publishes to
+    /// `_sys.policies`, emits `_sys.metadata.changes`, and appends to `_sys.audit.security`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidPolicy`] if `rule.id` is empty.
+    pub async fn upsert_policy(
+        &self,
+        rule: AclRule,
+        actor: &str,
+        reason: &str,
+    ) -> AuthResult<PolicyEvent> {
+        if rule.id.trim().is_empty() {
+            return Err(AuthError::InvalidPolicy(
+                "policy rule id cannot be empty".to_owned(),
+            ));
+        }
+        let policy_id = rule.id.clone();
+        self.rbac.upsert_rule(rule.clone()).await;
+
+        let ev = PolicyEvent {
+            policy_id: policy_id.clone(),
+            kind: PolicyChangeKind::Upsert,
+            rule: Some(rule),
+            actor: actor.to_owned(),
+            reason: reason.to_owned(),
+            timestamp_ns: now_ns(),
+        };
+        publish_policy_event(&self.broker, &ev).await;
+        publish_metadata_change(
+            &self.broker,
+            &metadata_change(
+                "policy",
+                &policy_id,
+                "updated",
+                "default",
+                actor,
+                json!({ "reason": reason }),
+            ),
+        )
+        .await;
+        self.audit
+            .append(
+                actor,
+                "policy.upsert",
+                "default",
+                &policy_id,
+                "",
+                "applied",
+                reason,
+            )
+            .await;
+        Ok(ev)
+    }
+
+    /// Live Policy-as-Events: deletes an [`AclRule`] live and emits `_sys.policies` + audit events.
+    pub async fn delete_policy(&self, policy_id: &str, actor: &str, reason: &str) -> bool {
+        let removed = self.rbac.delete_rule(policy_id).await;
+        if removed {
+            let ev = PolicyEvent {
+                policy_id: policy_id.to_owned(),
+                kind: PolicyChangeKind::Delete,
+                rule: None,
+                actor: actor.to_owned(),
+                reason: reason.to_owned(),
+                timestamp_ns: now_ns(),
+            };
+            publish_policy_event(&self.broker, &ev).await;
+            publish_metadata_change(
+                &self.broker,
+                &metadata_change(
+                    "policy",
+                    policy_id,
+                    "deleted",
+                    "default",
+                    actor,
+                    json!({ "reason": reason }),
+                ),
+            )
+            .await;
+            self.audit
+                .append(
+                    actor,
+                    "policy.delete",
+                    "default",
+                    policy_id,
+                    "",
+                    "applied",
+                    reason,
+                )
+                .await;
+        }
+        removed
+    }
+
+    /// Lists all active RBAC/ACL rules.
+    pub async fn list_policies(&self) -> Vec<AclRule> {
+        self.rbac.list_rules().await
+    }
+
+    /// Reads recent tamper-evident security audit entries.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] on storage/decoding failure.
+    pub async fn read_audit_entries(&self, limit: usize) -> AuthResult<Vec<AuditEntry>> {
+        self.audit.read_entries(limit).await
+    }
+
+    /// Verifies the cryptographic hash chain of `_sys.audit.security`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::AuditTampered`] if any entry was modified or missing.
+    pub async fn verify_audit_chain(&self) -> AuthResult<AuditVerifyReport> {
+        self.audit.verify_stored_chain().await
+    }
+
+    /// Convenience helper for checking `Publish` permission on `(namespace, stream, event_type)`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError`] if denied.
+    pub async fn authorize_publish(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        stream: &str,
+        event_type: &str,
+    ) -> AuthResult<()> {
+        self.authorize(
+            principal,
+            &AuthzRequest {
+                action: Action::Publish,
+                namespace,
+                stream,
+                event_type,
+            },
+        )
+        .await
+    }
+}
