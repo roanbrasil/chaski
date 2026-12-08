@@ -105,6 +105,36 @@ export interface ApprovalRequest {
   late_decisions: string[];
 }
 
+export interface AiGatewayStats {
+  total_calls: number;
+  cache_hits: number;
+  total_tokens: number;
+  total_cost_usd_micros: number;
+  providers: { name: string; models: string[]; circuit: string; consecutive_failures: number }[];
+  recent_audits: {
+    call_id: string;
+    agent_id: string;
+    task_id: string;
+    model: string;
+    provider: string;
+    latency_ms: number;
+    usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    cost_usd_micros: number;
+    cache_hit: boolean;
+    guardrail_notes: string[];
+  }[];
+}
+
+export interface VirtualKeyRecord {
+  key_prefix: string;
+  agent_id: string;
+  namespace: string;
+  max_cost_usd_micros: number;
+  spent_cost_usd_micros: number;
+  rpm_limit: number;
+  active: boolean;
+}
+
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const data = await res.json().catch(() => ({}));
@@ -248,4 +278,31 @@ export const api = {
         expected_args_sha256,
       }),
     }),
+  aiStats: () => reqJson<AiGatewayStats>("/admin/v1/ai/stats"),
+  aiListKeys: () => reqJson<{ keys: VirtualKeyRecord[] }>("/admin/v1/ai/keys"),
+  aiCreateKey: (body: { agent_id: string; max_cost_usd_micros: number; rpm_limit: number }) =>
+    reqJson<{ key: string; record: VirtualKeyRecord }>("/admin/v1/ai/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  aiChat: (model: string, prompt: string, virtualKey?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Chaski-Agent-Id": "web-playground",
+    };
+    if (virtualKey) headers["Authorization"] = `Bearer ${virtualKey}`;
+    return reqJson<{ choices: { message: { content: string } }[]; usage: { total_tokens: number } }>(
+      "/ai/v1/chat/completions",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model,
+          temperature: 0.0,
+          messages: [{ role: "user", content: prompt }],
+        }),
+      }
+    );
+  },
 };

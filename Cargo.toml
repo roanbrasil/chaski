@@ -61,6 +61,7 @@ chaski-log = { version = "0.1.0", path = "crates/chaski-log" }
 chaski-core = { version = "0.1.0", path = "crates/chaski-core" }
 chaski-schema = { version = "0.1.0", path = "crates/chaski-schema" }
 chaski-agents = { version = "0.1.0", path = "crates/chaski-agents" }
+chaski-gateway-ai = { version = "0.1.0", path = "crates/chaski-gateway-ai" }
 chaski-server = { version = "0.1.0", path = "crates/chaski-server" }
 chaski-client = { version = "0.1.0", path = "crates/chaski-client" }
 

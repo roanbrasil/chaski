@@ -1,3 +1,22 @@
-//! Built-in OpenAI-compatible AI Gateway with multi-provider routing, budgets, and guardrails.
-//!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! Built-in OpenAI-compatible AI Gateway for Chaski.
+
+pub mod error;
+pub mod gateway;
+pub mod guardrails;
+pub mod provider;
+pub mod types;
+
+pub use error::{GatewayError, GatewayResult};
+pub use gateway::{AiGateway, GatewayStats, ProviderHealth, SemanticCache};
+pub use guardrails::{
+    JsonOutputGuardrail, PiiRedactionGuardrail, PostCallGuardrail, PreCallGuardrail,
+    PromptInjectionGuardrail,
+};
+pub use provider::{
+    AnthropicProvider, LlmProvider, MockEchoProvider, OllamaProvider, OpenAiCompatProvider,
+};
+pub use types::{
+    CallContext, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    EmbeddingItem, EmbeddingRequest, EmbeddingResponse, LlmAuditEvent, ModelPricing, Usage,
+    VirtualKeyRecord,
+};

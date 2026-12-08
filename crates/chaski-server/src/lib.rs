@@ -1,6 +1,7 @@
 //! Single-binary Chaski broker server library.
 
 pub mod agents_http;
+pub mod ai_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
@@ -14,6 +15,10 @@ use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
 use chaski_core::{Broker, now_ns};
+use chaski_gateway_ai::{
+    AiGateway, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
+    PromptInjectionGuardrail,
+};
 use chaski_proto::v1::admin_service_server::AdminServiceServer;
 use chaski_proto::v1::broker_service_server::BrokerServiceServer;
 use chaski_schema::SchemaRegistry;
@@ -39,6 +44,8 @@ pub struct RunningServer {
     pub agent_registry: Arc<AgentRegistry>,
     /// Shared task & HITL manager.
     pub task_manager: Arc<TaskManager>,
+    /// Built-in AI Gateway.
+    pub ai_gateway: Arc<AiGateway>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -72,6 +79,23 @@ where
     let task_manager = Arc::new(TaskManager::new());
     let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
+
+    let ai_gateway = Arc::new(AiGateway::new(Some(Arc::clone(&broker))));
+    ai_gateway
+        .register_provider(Arc::new(MockEchoProvider::new(
+            "local-echo",
+            vec!["chaski-echo".to_owned(), "gpt-4o-mini".to_owned()],
+        )))
+        .await;
+    ai_gateway
+        .add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
+        .await;
+    ai_gateway
+        .add_pre_guardrail(Arc::new(PiiRedactionGuardrail))
+        .await;
+    ai_gateway
+        .add_post_guardrail(Arc::new(JsonOutputGuardrail))
+        .await;
 
     // Background Timeout Watcher sweeping overdue HITL approvals & task deadlines every 1s.
     let weak_tasks = Arc::downgrade(&task_manager);
@@ -107,6 +131,7 @@ where
     let schema_for_task = Arc::clone(&schema_registry);
     let agents_for_task = Arc::clone(&agent_registry);
     let tasks_for_task = Arc::clone(&task_manager);
+    let ai_for_task = Arc::clone(&ai_gateway);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -128,6 +153,7 @@ where
                 kv_store,
                 object_store,
             ))
+            .merge(ai_http::build_ai_router(ai_for_task))
             .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
@@ -152,6 +178,7 @@ where
         schema_registry,
         agent_registry,
         task_manager,
+        ai_gateway,
         handle,
     })
 }
