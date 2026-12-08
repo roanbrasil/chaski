@@ -12,6 +12,7 @@ authors.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
+chaski-agents.workspace = true
 chaski-core.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true

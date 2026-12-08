@@ -65,6 +65,46 @@ export interface SchemaVersionDetail {
   };
 }
 
+export interface AgentCard {
+  agent_id: string;
+  namespace: string;
+  name: string;
+  version: string;
+  model: string;
+  capabilities: { name: string; description: string }[];
+  max_concurrency: number;
+  in_flight: number;
+  healthy?: boolean;
+}
+
+export interface TaskRecord {
+  task_id: string;
+  parent_task_id?: string | null;
+  namespace: string;
+  capability: string;
+  assigned_agent_id?: string | null;
+  state: string;
+  input: unknown;
+  result?: unknown;
+  error?: string | null;
+  children: string[];
+  steering_signals: { signal_id: string; kind: string; payload: unknown; sender: string }[];
+}
+
+export interface ApprovalRequest {
+  approval_id: string;
+  task_id: string;
+  namespace: string;
+  action: string;
+  args_sha256: string;
+  reason: string;
+  args: unknown;
+  status: string;
+  decided_by?: string | null;
+  comment?: string | null;
+  late_decisions: string[];
+}
+
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const data = await res.json().catch(() => ({}));
@@ -165,4 +205,47 @@ export const api = {
         body: JSON.stringify({ schemaType, schema }),
       }
     ),
+  listAgents: () => reqJson<{ agents: AgentCard[] }>("/admin/v1/agents"),
+  registerAgent: (card: Partial<AgentCard>) =>
+    reqJson<AgentCard>("/admin/v1/agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(card),
+    }),
+  listTasks: () => reqJson<{ tasks: TaskRecord[] }>("/admin/v1/tasks"),
+  submitTask: (body: { namespace: string; capability: string; input: unknown }) =>
+    reqJson<TaskRecord>("/admin/v1/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  cancelTask: (taskId: string, reason = "canceled from Web Console") =>
+    reqJson<{ canceled_tasks: string[] }>(`/admin/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reason }),
+    }),
+  steerTask: (taskId: string, kind: string, payload: unknown) =>
+    reqJson<unknown>(`/admin/v1/tasks/${encodeURIComponent(taskId)}/steer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, payload, sender: "web-console" }),
+    }),
+  listApprovals: () => reqJson<{ approvals: ApprovalRequest[] }>("/admin/v1/approvals"),
+  resolveApproval: (
+    approvalId: string,
+    granted: boolean,
+    expected_args_sha256: string,
+    comment = ""
+  ) =>
+    reqJson<ApprovalRequest>(`/admin/v1/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        granted,
+        decided_by: "web-operator",
+        comment,
+        expected_args_sha256,
+      }),
+    }),
 };

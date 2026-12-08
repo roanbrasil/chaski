@@ -16,14 +16,17 @@ import {
 } from "lucide-react";
 import {
   api,
+  AgentCard,
+  ApprovalRequest,
   ConsumerGroupInfo,
   OverviewData,
   SchemaVersionDetail,
   StreamEvent,
   StreamInfo,
+  TaskRecord,
 } from "./api";
 
-type Page = "overview" | "streams" | "schemas";
+type Page = "overview" | "streams" | "schemas" | "agents";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -96,11 +99,14 @@ export default function App() {
           >
             <FileCode2 size={16} /> Schema Registry
           </button>
-
-          <div className="nav-section">Coming in Phases 3–8</div>
-          <button disabled style={{ opacity: 0.45, cursor: "not-allowed" }}>
-            <Users size={16} /> Agents &amp; Tasks
+          <button
+            className={page === "agents" ? "active" : ""}
+            onClick={() => setPage("agents")}
+          >
+            <Users size={16} /> Agents, Tasks &amp; HITL
           </button>
+
+          <div className="nav-section">Coming in Phases 4–8</div>
           <button disabled style={{ opacity: 0.45, cursor: "not-allowed" }}>
             <Sparkles size={16} /> AI Gateway &amp; Spend
           </button>
@@ -131,6 +137,7 @@ export default function App() {
         {page === "schemas" && (
           <SchemasView subjects={subjects} onChanged={refreshAll} />
         )}
+        {page === "agents" && <AgentsTasksView />}
       </main>
     </div>
   );
@@ -971,6 +978,293 @@ function SchemasView({
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+function AgentsTasksView() {
+  const [agents, setAgents] = useState<AgentCard[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [subTab, setSubTab] = useState<"approvals" | "tasks" | "agents">("approvals");
+  const [capInput, setCapInput] = useState("billing.refund");
+  const [taskPayload, setTaskPayload] = useState('{"case_id":"c-demo","amount":480}');
+
+  const load = async () => {
+    try {
+      const [a, t, ap] = await Promise.all([
+        api.listAgents(),
+        api.listTasks(),
+        api.listApprovals(),
+      ]);
+      setAgents(a.agents);
+      setTasks(t.tasks);
+      setApprovals(ap.approvals);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  useEffect(() => {
+    void load();
+    const timer = setInterval(() => void load(), 3000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const pendingCount = approvals.filter((a) => a.status === "PENDING").length;
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2>Agents, Task Lifecycle &amp; HITL Approvals</h2>
+          <p>Capability-routed agents, A2A-aligned Task FSM, live steering, and action-bound approvals</p>
+        </div>
+        <button className="btn" onClick={() => void load()}>
+          <RefreshCw size={14} /> Refresh
+        </button>
+      </div>
+
+      {banner && (
+        <div className={banner.kind === "ok" ? "alert-ok" : "alert-err"}>{banner.text}</div>
+      )}
+
+      <div className="tabs">
+        <button
+          className={subTab === "approvals" ? "active" : ""}
+          onClick={() => setSubTab("approvals")}
+        >
+          HITL Approval Queue ({pendingCount} pending)
+        </button>
+        <button
+          className={subTab === "tasks" ? "active" : ""}
+          onClick={() => setSubTab("tasks")}
+        >
+          Tasks ({tasks.length})
+        </button>
+        <button
+          className={subTab === "agents" ? "active" : ""}
+          onClick={() => setSubTab("agents")}
+        >
+          Agent Registry ({agents.length})
+        </button>
+      </div>
+
+      {subTab === "approvals" && (
+        <div className="card">
+          {approvals.length === 0 ? (
+            <p className="muted">
+              No approval requests yet. Run <code>./examples/seed_demo.sh</code> to seed a sample pending refund approval!
+            </p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Action / Task</th>
+                  <th>Reason &amp; Args</th>
+                  <th>Args SHA-256</th>
+                  <th>Status</th>
+                  <th>Decision</th>
+                </tr>
+              </thead>
+              <tbody>
+                {approvals.map((ap) => (
+                  <tr key={ap.approval_id}>
+                    <td>
+                      <div className="mono" style={{ fontWeight: 600 }}>{ap.action}</div>
+                      <small className="mono muted">{ap.task_id.slice(0, 12)}…</small>
+                    </td>
+                    <td>
+                      <div>{ap.reason}</div>
+                      <small className="mono muted">{JSON.stringify(ap.args)}</small>
+                    </td>
+                    <td className="mono muted">{ap.args_sha256.slice(0, 12)}…</td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          ap.status === "PENDING"
+                            ? "badge-amber"
+                            : ap.status === "GRANTED"
+                            ? "badge-teal"
+                            : "badge-terra"
+                        }`}
+                      >
+                        {ap.status}
+                      </span>
+                    </td>
+                    <td>
+                      {ap.status === "PENDING" ? (
+                        <div className="row">
+                          <button
+                            className="btn btn-primary"
+                            onClick={async () => {
+                              await api.resolveApproval(ap.approval_id, true, ap.args_sha256, "Approved in UI");
+                              setBanner({ kind: "ok", text: `Granted ${ap.action} for task ${ap.task_id}` });
+                              await load();
+                            }}
+                          >
+                            Approve
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            onClick={async () => {
+                              await api.resolveApproval(ap.approval_id, false, ap.args_sha256, "Denied in UI");
+                              setBanner({ kind: "ok", text: `Denied ${ap.action} for task ${ap.task_id}` });
+                              await load();
+                            }}
+                          >
+                            Deny
+                          </button>
+                        </div>
+                      ) : (
+                        <span className="muted mono">by {ap.decided_by ?? "—"}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {subTab === "tasks" && (
+        <div style={{ display: "grid", gap: 14 }}>
+          <form
+            className="card row"
+            style={{ alignItems: "flex-end" }}
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                const t = await api.submitTask({
+                  namespace: "default",
+                  capability: capInput,
+                  input: JSON.parse(taskPayload),
+                });
+                setBanner({ kind: "ok", text: `Submitted task ${t.task_id} -> agent=${t.assigned_agent_id ?? "unassigned"}` });
+                await load();
+              } catch (err) {
+                setBanner({ kind: "err", text: String((err as Error).message) });
+              }
+            }}
+          >
+            <div style={{ flex: 1 }}>
+              <label className="muted">Target Capability</label>
+              <input value={capInput} onChange={(e) => setCapInput(e.target.value)} />
+            </div>
+            <div style={{ flex: 2 }}>
+              <label className="muted">Task Input JSON</label>
+              <input value={taskPayload} onChange={(e) => setTaskPayload(e.target.value)} />
+            </div>
+            <button type="submit" className="btn btn-primary">
+              <Send size={13} /> Submit Task
+            </button>
+          </form>
+
+          <div className="card">
+            {tasks.length === 0 ? (
+              <p className="muted">No tasks submitted yet.</p>
+            ) : (
+              <table>
+                <thead>
+                  <tr>
+                    <th>Task ID</th>
+                    <th>Capability / Agent</th>
+                    <th>State</th>
+                    <th>Signals</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tasks.map((t) => (
+                    <tr key={t.task_id}>
+                      <td className="mono">{t.task_id.slice(0, 14)}…</td>
+                      <td>
+                        <div className="mono">{t.capability}</div>
+                        <small className="muted mono">{t.assigned_agent_id ?? "unassigned"}</small>
+                      </td>
+                      <td>
+                        <span className="badge badge-teal">{t.state}</span>
+                      </td>
+                      <td className="mono muted">{t.steering_signals.length}</td>
+                      <td>
+                        <div className="row">
+                          <button
+                            className="btn"
+                            onClick={async () => {
+                              await api.steerTask(t.task_id, "hint", { note: "prioritize accuracy" });
+                              setBanner({ kind: "ok", text: `Sent steering hint to ${t.task_id}` });
+                              await load();
+                            }}
+                          >
+                            Steer
+                          </button>
+                          <button
+                            className="btn btn-danger"
+                            onClick={async () => {
+                              const r = await api.cancelTask(t.task_id);
+                              setBanner({ kind: "ok", text: `Canceled ${r.canceled_tasks.length} task(s)` });
+                              await load();
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {subTab === "agents" && (
+        <div className="card">
+          {agents.length === 0 ? (
+            <p className="muted">No agents registered yet.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Model / Version</th>
+                  <th>Capabilities</th>
+                  <th>Concurrency</th>
+                  <th>Health</th>
+                </tr>
+              </thead>
+              <tbody>
+                {agents.map((a) => (
+                  <tr key={`${a.namespace}/${a.agent_id}`}>
+                    <td>
+                      <div className="mono" style={{ fontWeight: 600 }}>{a.agent_id}</div>
+                      <small className="muted">{a.name}</small>
+                    </td>
+                    <td className="mono muted">{a.model || "—"} · v{a.version}</td>
+                    <td>
+                      <div className="row">
+                        {a.capabilities.map((c) => (
+                          <span key={c.name} className="badge badge-teal">{c.name}</span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="mono">
+                      {a.in_flight} / {a.max_concurrency}
+                    </td>
+                    <td>
+                      <span className={`dot ${a.healthy ? "ok" : "err"}`} />
+                      {a.healthy ? "Healthy" : "Stale"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
     </div>
   );
 }
