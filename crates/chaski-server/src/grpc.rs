@@ -509,7 +509,9 @@ fn map_broker_err(err: BrokerError) -> Status {
             Status::not_found(err.to_string())
         }
         BrokerError::StreamAlreadyExists { .. } => Status::already_exists(err.to_string()),
-        BrokerError::InvalidArgument(_) => Status::invalid_argument(err.to_string()),
+        BrokerError::InvalidArgument(_) | BrokerError::SchemaValidation(_) => {
+            Status::invalid_argument(err.to_string())
+        }
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
         BrokerError::Log(_) | BrokerError::Decode(_) => Status::internal(err.to_string()),
     }

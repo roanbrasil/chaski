@@ -15,6 +15,7 @@ bytes.workspace = true
 chaski-core.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true
+chaski-schema.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,6 +27,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+chaski-client.workspace = true
+reqwest.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -359,6 +359,7 @@ impl IntoResponse for HttpError {
             }
             BrokerError::StreamAlreadyExists { .. } => StatusCode::CONFLICT,
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             BrokerError::Log(_) | BrokerError::Decode(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

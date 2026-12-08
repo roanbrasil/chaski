@@ -25,6 +25,7 @@ authors = ["Chaski Contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
+apache-avro = "0.23"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 bytes = "1.12"
@@ -32,10 +33,13 @@ clap = { version = "4.6", features = ["derive", "env"] }
 crc32fast = "1.5"
 criterion = { version = "0.8", features = ["async_tokio"] }
 futures = "0.3"
+jsonschema = "0.65"
 proptest = "1.12"
 prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
 redb = "5.0"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
@@ -54,6 +58,7 @@ uuid = { version = "1.29", features = ["v7", "serde"] }
 chaski-proto = { version = "0.1.0", path = "crates/chaski-proto" }
 chaski-log = { version = "0.1.0", path = "crates/chaski-log" }
 chaski-core = { version = "0.1.0", path = "crates/chaski-core" }
+chaski-schema = { version = "0.1.0", path = "crates/chaski-schema" }
 chaski-server = { version = "0.1.0", path = "crates/chaski-server" }
 chaski-client = { version = "0.1.0", path = "crates/chaski-client" }
 

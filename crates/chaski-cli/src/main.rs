@@ -2,10 +2,14 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use bytes::Bytes;
 use chaski_client::ChaskiClient;
 use chaski_proto::v1::StartPosition;
+use chaski_schema::{
+    AvroSchemaFormat, JsonSchemaFormat, ProtobufSchemaFormat, SchemaFormat, SchemaType,
+};
 use chaski_server::{ServerConfig, run_server};
 use clap::{Parser, Subcommand};
 use tokio_stream::StreamExt;
@@ -22,6 +26,15 @@ struct Cli {
         global = true
     )]
     endpoint: String,
+
+    /// HTTP / Schema Registry endpoint of the Chaski broker.
+    #[arg(
+        long,
+        env = "CHASKI_HTTP_ENDPOINT",
+        default_value = "http://127.0.0.1:8080",
+        global = true
+    )]
+    http_endpoint: String,
 
     /// Target namespace.
     #[arg(
@@ -71,6 +84,52 @@ enum Commands {
         /// Start from earliest recorded event instead of latest.
         #[arg(long)]
         from_beginning: bool,
+    },
+    /// Manage schemas and run CI compatibility/lint checks.
+    Schema {
+        #[command(subcommand)]
+        action: SchemaAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SchemaAction {
+    /// Register a schema file under a subject.
+    Register {
+        subject: String,
+        file: PathBuf,
+        #[arg(short = 't', long, default_value = "JSON")]
+        schema_type: String,
+        #[arg(long, default_value = "")]
+        owner: String,
+    },
+    /// List registered subjects.
+    List,
+    /// Fetch a schema version (default: latest).
+    Get {
+        subject: String,
+        #[arg(default_value = "latest")]
+        version: String,
+    },
+    /// Check compatibility of a candidate schema file against a subject.
+    CheckCompat {
+        subject: String,
+        file: PathBuf,
+        #[arg(short = 't', long, default_value = "JSON")]
+        schema_type: String,
+    },
+    /// Diff two local schema files.
+    Diff {
+        old_file: PathBuf,
+        new_file: PathBuf,
+        #[arg(short = 't', long, default_value = "JSON")]
+        schema_type: String,
+    },
+    /// Lint a local schema file for contract hygiene.
+    Lint {
+        file: PathBuf,
+        #[arg(short = 't', long, default_value = "JSON")]
+        schema_type: String,
     },
 }
 
@@ -283,7 +342,111 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+
+        Commands::Schema { action } => {
+            handle_schema_action(&cli.http_endpoint, action).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn handle_schema_action(http_endpoint: &str, action: SchemaAction) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    match action {
+        SchemaAction::Register {
+            subject,
+            file,
+            schema_type,
+            owner,
+        } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let client = reqwest::Client::new();
+            let resp = client
+                .post(format!("{base}/subjects/{subject}/versions"))
+                .json(&serde_json::json!({
+                    "schema": raw,
+                    "schemaType": schema_type.to_uppercase(),
+                    "metadata": { "owner": owner }
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            let body: serde_json::Value = resp.json().await?;
+            if !status.is_success() {
+                anyhow::bail!("register failed ({status}): {body}");
+            }
+            println!("Registered subject='{subject}' id={}", body["id"]);
+        }
+        SchemaAction::List => {
+            let body: serde_json::Value = reqwest::get(format!("{base}/subjects"))
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        SchemaAction::Get { subject, version } => {
+            let body: serde_json::Value =
+                reqwest::get(format!("{base}/subjects/{subject}/versions/{version}"))
+                    .await?
+                    .json()
+                    .await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+        SchemaAction::CheckCompat {
+            subject,
+            file,
+            schema_type,
+        } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let client = reqwest::Client::new();
+            let resp = client
+                .post(format!(
+                    "{base}/compatibility/subjects/{subject}/versions/latest"
+                ))
+                .json(&serde_json::json!({
+                    "schema": raw,
+                    "schemaType": schema_type.to_uppercase()
+                }))
+                .send()
+                .await?;
+            let body: serde_json::Value = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            if body["is_compatible"] != serde_json::Value::Bool(true) {
+                anyhow::bail!("schema is NOT compatible with subject '{subject}'");
+            }
+        }
+        SchemaAction::Diff {
+            old_file,
+            new_file,
+            schema_type,
+        } => {
+            let old_raw = std::fs::read_to_string(&old_file)?;
+            let new_raw = std::fs::read_to_string(&new_file)?;
+            let st = SchemaType::from_str(&schema_type).map_err(|e| anyhow::anyhow!(e))?;
+            let diff = match st {
+                SchemaType::Json => JsonSchemaFormat.diff(&old_raw, &new_raw)?,
+                SchemaType::Avro => AvroSchemaFormat.diff(&old_raw, &new_raw)?,
+                SchemaType::Protobuf => ProtobufSchemaFormat.diff(&old_raw, &new_raw)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&diff)?);
+        }
+        SchemaAction::Lint { file, schema_type } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let st = SchemaType::from_str(&schema_type).map_err(|e| anyhow::anyhow!(e))?;
+            let warnings = match st {
+                SchemaType::Json => JsonSchemaFormat.lint(&raw)?,
+                SchemaType::Avro => AvroSchemaFormat.lint(&raw)?,
+                SchemaType::Protobuf => ProtobufSchemaFormat.lint(&raw)?,
+            };
+            if warnings.is_empty() {
+                println!("No lint warnings.");
+            } else {
+                for w in &warnings {
+                    println!("[{}] {}", w.code, w.message);
+                }
+            }
+        }
+    }
     Ok(())
 }
