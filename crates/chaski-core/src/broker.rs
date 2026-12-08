@@ -523,6 +523,68 @@ impl Broker {
         }
     }
 
+    /// Reads up to `limit` historical events from `(namespace, stream)` starting at `from_sequence`
+    /// across all partitions, sorted by `(timestamp_ns, sequence)`.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
+    pub async fn read_events(
+        &self,
+        namespace: &str,
+        stream: &str,
+        from_sequence: u64,
+        limit: usize,
+    ) -> BrokerResult<Vec<Delivery>> {
+        let ns = normalize_namespace(namespace);
+        let id = StreamId::new(&ns, stream);
+        let meta = self
+            .meta
+            .get_stream(&id)?
+            .ok_or_else(|| BrokerError::StreamNotFound {
+                namespace: ns.clone(),
+                name: stream.to_owned(),
+            })?;
+
+        let cap = limit.clamp(1, 500);
+        let current_ns = now_ns();
+        let mut out = Vec::new();
+
+        for p in 0..meta.config.partitions {
+            let records = self
+                .log
+                .read(&id, p, from_sequence.max(1), cap, 8 * 1024 * 1024)
+                .await?;
+            for rec in records {
+                if rec.is_expired(current_ns) {
+                    continue;
+                }
+                if let Ok(env) = stored_record_to_envelope(&rec) {
+                    out.push(Delivery {
+                        delivery_id: format!("hist-{p}-{}", rec.sequence),
+                        namespace: ns.clone(),
+                        stream: stream.to_owned(),
+                        partition: p,
+                        sequence: rec.sequence,
+                        delivery_attempt: 1,
+                        event: Some(env),
+                    });
+                }
+            }
+        }
+
+        out.sort_by_key(|d| {
+            (
+                d.event.as_ref().map_or(0, |e| e.time_ns),
+                d.partition,
+                d.sequence,
+            )
+        });
+        if out.len() > cap {
+            out.truncate(cap);
+        }
+        Ok(out)
+    }
+
     // --- Subscribe (Ephemeral & Durable Consumer Groups) ---
 
     /// Starts a subscription (ephemeral tail/replay or durable consumer group) returning

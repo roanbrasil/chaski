@@ -4,6 +4,7 @@ pub mod config;
 pub mod grpc;
 pub mod http;
 pub mod schema_http;
+pub mod ui;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -92,8 +93,9 @@ where
                 let _ = grpc_shutdown_rx.recv().await;
             });
 
-        let router = http::build_router(Arc::clone(&broker_for_task))
-            .merge(schema_http::build_schema_router(schema_for_task));
+        let router = http::build_router(Arc::clone(&broker_for_task), Arc::clone(&schema_for_task))
+            .merge(schema_http::build_schema_router(schema_for_task))
+            .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
         });
