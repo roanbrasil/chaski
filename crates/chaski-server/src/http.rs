@@ -1,0 +1,371 @@
+//! HTTP, SSE, WebSocket, and Admin REST endpoints (`axum`).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use chaski_core::{Broker, BrokerError, SubscriptionOptions};
+use chaski_log::StreamConfig;
+use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
+use futures::Stream;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone)]
+struct AppState {
+    broker: Arc<Broker>,
+}
+
+/// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
+pub fn build_router(broker: Arc<Broker>) -> Router {
+    let state = AppState { broker };
+
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(healthz))
+        .route("/admin/v1/streams", post(create_stream).get(list_streams))
+        .route(
+            "/admin/v1/streams/{ns}/{name}",
+            get(get_stream).delete(delete_stream),
+        )
+        .route(
+            "/admin/v1/streams/{ns}/{name}/compact",
+            post(compact_stream),
+        )
+        .route(
+            "/admin/v1/streams/{ns}/{name}/consumers",
+            get(list_consumer_groups),
+        )
+        .route(
+            "/v1/namespaces/{ns}/streams/{stream}/events",
+            post(publish_event),
+        )
+        .route(
+            "/v1/namespaces/{ns}/streams/{stream}/subscribe",
+            get(subscribe_sse),
+        )
+        .route(
+            "/ws/v1/namespaces/{ns}/streams/{stream}/subscribe",
+            get(subscribe_ws),
+        )
+        .with_state(state)
+}
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateStreamBody {
+    #[serde(default)]
+    namespace: String,
+    name: String,
+    #[serde(default = "default_partitions")]
+    partitions: u32,
+    #[serde(default = "default_true")]
+    schemaless: bool,
+    #[serde(default)]
+    compaction_enabled: bool,
+}
+
+const fn default_partitions() -> u32 {
+    1
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+struct StreamInfoJson {
+    namespace: String,
+    name: String,
+    partitions: u32,
+    schemaless: bool,
+    total_messages: u64,
+    total_bytes: u64,
+    created_at_ns: i64,
+}
+
+async fn create_stream(
+    State(state): State<AppState>,
+    Json(body): Json<CreateStreamBody>,
+) -> Result<(StatusCode, Json<StreamInfoJson>), HttpError> {
+    let mut cfg = StreamConfig::new(body.namespace, body.name);
+    cfg.partitions = body.partitions;
+    cfg.schemaless = body.schemaless;
+    cfg.compaction_enabled = body.compaction_enabled;
+
+    let summary = state.broker.create_stream(cfg)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(StreamInfoJson {
+            namespace: summary.meta.config.namespace,
+            name: summary.meta.config.name,
+            partitions: summary.meta.config.partitions,
+            schemaless: summary.meta.config.schemaless,
+            total_messages: summary.total_messages,
+            total_bytes: summary.total_bytes,
+            created_at_ns: summary.meta.created_at_ns,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct NamespaceQuery {
+    #[serde(default)]
+    namespace: String,
+}
+
+async fn list_streams(
+    State(state): State<AppState>,
+    Query(q): Query<NamespaceQuery>,
+) -> Result<Json<Vec<StreamInfoJson>>, HttpError> {
+    let streams = state.broker.list_streams(&q.namespace).await?;
+    let out = streams
+        .into_iter()
+        .map(|s| StreamInfoJson {
+            namespace: s.meta.config.namespace,
+            name: s.meta.config.name,
+            partitions: s.meta.config.partitions,
+            schemaless: s.meta.config.schemaless,
+            total_messages: s.total_messages,
+            total_bytes: s.total_bytes,
+            created_at_ns: s.meta.created_at_ns,
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+async fn get_stream(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Result<Json<StreamInfoJson>, HttpError> {
+    let s = state.broker.get_stream(&ns, &name).await?;
+    Ok(Json(StreamInfoJson {
+        namespace: s.meta.config.namespace,
+        name: s.meta.config.name,
+        partitions: s.meta.config.partitions,
+        schemaless: s.meta.config.schemaless,
+        total_messages: s.total_messages,
+        total_bytes: s.total_bytes,
+        created_at_ns: s.meta.created_at_ns,
+    }))
+}
+
+async fn delete_stream(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let deleted = state.broker.delete_stream(&ns, &name).await?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn compact_stream(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let compaction = state.broker.compact_stream(&ns, &name).await?;
+    Ok(Json(serde_json::json!({
+        "records_removed": compaction.records_removed,
+        "bytes_reclaimed": compaction.bytes_reclaimed,
+    })))
+}
+
+async fn list_consumer_groups(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let groups = state.broker.list_consumer_groups(&ns, &name)?;
+    let json_groups: Vec<serde_json::Value> = groups
+        .into_iter()
+        .map(|g| {
+            serde_json::json!({
+                "namespace": g.namespace,
+                "stream": g.stream,
+                "group": g.group,
+                "committed_offsets": g.committed_offsets,
+                "in_flight_count": g.in_flight_count,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "groups": json_groups })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishEventBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default, rename = "type")]
+    event_type: String,
+    #[serde(default)]
+    partition_key: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    correlation_id: String,
+    #[serde(default)]
+    causation_id: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    payload: serde_json::Value,
+}
+
+async fn publish_event(
+    State(state): State<AppState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Json(body): Json<PublishEventBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), HttpError> {
+    let payload_bytes = serde_json::to_vec(&body.payload)
+        .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())))?;
+
+    let env = CloudEventEnvelope {
+        id: body.id,
+        source: body.source,
+        event_type: body.event_type,
+        datacontenttype: "application/json".to_owned(),
+        partition_key: body.partition_key,
+        task_id: body.task_id,
+        correlation_id: body.correlation_id,
+        causation_id: body.causation_id,
+        headers: body.headers,
+        payload: Bytes::from(payload_bytes),
+        ..Default::default()
+    };
+
+    let out = state.broker.publish(&ns, &stream, env).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "message_id": out.message_id,
+            "partition": out.partition,
+            "sequence": out.sequence,
+            "timestamp_ns": out.timestamp_ns,
+            "deduplicated": out.deduplicated,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SubscribeQuery {
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    sequence: u64,
+}
+
+fn query_to_opts(ns: String, stream: String, q: SubscribeQuery) -> SubscriptionOptions {
+    let start_position = match q.from.as_str() {
+        "latest" => StartPosition::Latest,
+        "sequence" => StartPosition::Sequence,
+        _ => StartPosition::Earliest,
+    };
+    SubscriptionOptions {
+        namespace: ns,
+        stream,
+        consumer_group: q.group,
+        consumer_id: String::new(),
+        start_position,
+        start_sequence: q.sequence,
+        start_timestamp_ns: 0,
+        max_in_flight: 64,
+        visibility_timeout_ms: 0,
+        max_deliveries: 0,
+    }
+}
+
+fn delivery_to_json(d: &Delivery) -> serde_json::Value {
+    let env = d.event.as_ref();
+    let payload_val = env.map_or(serde_json::Value::Null, |e| {
+        serde_json::from_slice::<serde_json::Value>(&e.payload).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&e.payload).into_owned())
+        })
+    });
+    serde_json::json!({
+        "delivery_id": d.delivery_id,
+        "namespace": d.namespace,
+        "stream": d.stream,
+        "partition": d.partition,
+        "sequence": d.sequence,
+        "delivery_attempt": d.delivery_attempt,
+        "id": env.map(|e| e.id.as_str()).unwrap_or_default(),
+        "type": env.map(|e| e.event_type.as_str()).unwrap_or_default(),
+        "source": env.map(|e| e.source.as_str()).unwrap_or_default(),
+        "task_id": env.map(|e| e.task_id.as_str()).unwrap_or_default(),
+        "payload": payload_val,
+    })
+}
+
+async fn subscribe_sse(
+    State(state): State<AppState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Query(q): Query<SubscribeQuery>,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, HttpError> {
+    use futures::StreamExt;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let rx = state.broker.subscribe(query_to_opts(ns, stream, q)).await?;
+    let stream = ReceiverStream::new(rx).map(|delivery| {
+        let data = delivery_to_json(&delivery).to_string();
+        Ok(SseEvent::default().event("message").data(data))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn subscribe_ws(
+    State(state): State<AppState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Query(q): Query<SubscribeQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, HttpError> {
+    let rx = state.broker.subscribe(query_to_opts(ns, stream, q)).await?;
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx)))
+}
+
+async fn handle_ws(mut socket: WebSocket, mut rx: tokio::sync::mpsc::Receiver<Delivery>) {
+    while let Some(delivery) = rx.recv().await {
+        let text = delivery_to_json(&delivery).to_string();
+        if socket.send(WsMessage::Text(text.into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+struct HttpError(BrokerError);
+
+impl From<BrokerError> for HttpError {
+    fn from(value: BrokerError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        let status = match self.0 {
+            BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
+                StatusCode::NOT_FOUND
+            }
+            BrokerError::StreamAlreadyExists { .. } => StatusCode::CONFLICT,
+            BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            BrokerError::Log(_) | BrokerError::Decode(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (
+            status,
+            Json(serde_json::json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
+    }
+}

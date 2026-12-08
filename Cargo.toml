@@ -16,12 +16,46 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-dev"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/roanbrasil/chaski"
 authors = ["Chaski Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1.12"
+clap = { version = "4.6", features = ["derive", "env"] }
+crc32fast = "1.5"
+criterion = { version = "0.8", features = ["async_tokio"] }
+futures = "0.3"
+proptest = "1.12"
+prost = "0.14"
+protox = "0.10"
+redb = "5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1.2"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+twox-hash = { version = "2.1", features = ["xxhash3_64"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+
+chaski-proto = { version = "0.1.0", path = "crates/chaski-proto" }
+chaski-log = { version = "0.1.0", path = "crates/chaski-log" }
+chaski-core = { version = "0.1.0", path = "crates/chaski-core" }
+chaski-server = { version = "0.1.0", path = "crates/chaski-server" }
+chaski-client = { version = "0.1.0", path = "crates/chaski-client" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

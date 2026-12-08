@@ -11,8 +11,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="MSRV: 1.88+" />
-  <img src="https://img.shields.io/badge/status-Phase%200%20Design-yellow.svg" alt="Status: Phase 0 Design" />
+  <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
+  <img src="https://img.shields.io/badge/version-0.1.0-green.svg" alt="Version: 0.1.0" />
 </p>
 
 ---
@@ -41,6 +41,28 @@
 
 - [Architecture & System Design](docs/design/00-architecture.md)
 - [Implementation Roadmap](docs/design/01-roadmap.md)
+- [Phase 1 Benchmarks](docs/benchmarks/phase-1.md)
+
+## Quick Start (v0.1.0)
+
+```bash
+# Install the CLI + single-binary server from crates.io
+cargo install chaski-cli
+
+# Start the broker (gRPC on :50051, HTTP/SSE/WS on :8080)
+chaski server --data-dir ./data
+
+# In another terminal: create a stream, publish, and tail
+chaski streams create tasks --partitions 2
+chaski streams publish tasks '{"goal":"analyze Q4 metrics"}' --key task-1
+chaski tail tasks --from-beginning
+```
+
+Or run the self-contained Rust pub/sub + request-reply example:
+
+```bash
+cargo run -p chaski-client --example pubsub_reqrep
+```
 
 ## Workspace Layout
 

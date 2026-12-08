@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package chaski.v1;
+
+// Budget carried in the CloudEvents agent envelope.
+message Budget {
+  uint64 max_input_tokens = 1;
+  uint64 max_output_tokens = 2;
+  uint64 max_cost_usd_micros = 3;
+  uint64 spent_input_tokens = 4;
+  uint64 spent_output_tokens = 5;
+  uint64 spent_cost_usd_micros = 6;
+}
+
+// CloudEvents v1.0.2 envelope with Chaski agent extensions.
+message CloudEventEnvelope {
+  // Core CloudEvents attributes
+  string specversion = 1;
+  string id = 2;
+  string source = 3;
+  string event_type = 4;
+  int64 time_ns = 5;
+  string datacontenttype = 6;
+  string subject = 7;
+
+  // Routing & contract attributes
+  string partition_key = 8;
+  uint32 schema_id = 9;
+  uint64 ttl_ms = 10;
+  int64 deliver_at_ns = 11;
+
+  // Chaski agent extensions
+  string task_id = 12;
+  string parent_task_id = 13;
+  string correlation_id = 14;
+  string causation_id = 15;
+  string sender = 16;
+  string capability = 17;
+  uint32 hop_count = 18;
+  int64 deadline_ns = 19;
+  Budget budget = 20;
+  string traceparent = 21;
+  string reply_to = 22;
+
+  // Additional arbitrary string headers
+  map<string, string> headers = 23;
+
+  // Opaque message payload (never parsed by broker control flow)
+  bytes payload = 24;
+}
+
+message PublishRequest {
+  string namespace = 1;
+  string stream = 2;
+  CloudEventEnvelope event = 3;
+}
+
+message PublishResponse {
+  string message_id = 1;
+  uint32 partition = 2;
+  uint64 sequence = 3;
+  int64 timestamp_ns = 4;
+  bool deduplicated = 5;
+}
+
+enum StartPosition {
+  START_POSITION_UNSPECIFIED = 0;
+  START_POSITION_EARLIEST = 1;
+  START_POSITION_LATEST = 2;
+  START_POSITION_SEQUENCE = 3;
+  START_POSITION_TIMESTAMP = 4;
+}
+
+message SubscribeRequest {
+  string namespace = 1;
+  string stream = 2;
+  // Empty consumer_group means ephemeral tail/replay subscription.
+  string consumer_group = 3;
+  string consumer_id = 4;
+  StartPosition start_position = 5;
+  uint64 start_sequence = 6;
+  int64 start_timestamp_ns = 7;
+  uint32 max_in_flight = 8;
+  uint64 visibility_timeout_ms = 9;
+  uint32 max_deliveries = 10;
+}
+
+message Delivery {
+  string delivery_id = 1;
+  string namespace = 2;
+  string stream = 3;
+  uint32 partition = 4;
+  uint64 sequence = 5;
+  uint32 delivery_attempt = 6;
+  CloudEventEnvelope event = 7;
+}
+
+message AckRequest {
+  string namespace = 1;
+  string stream = 2;
+  string consumer_group = 3;
+  string delivery_id = 4;
+}
+
+message AckResponse {
+  bool acknowledged = 1;
+}
+
+message NackRequest {
+  string namespace = 1;
+  string stream = 2;
+  string consumer_group = 3;
+  string delivery_id = 4;
+  string reason = 5;
+  uint64 retry_delay_ms = 6;
+}
+
+message NackResponse {
+  bool requeued = 1;
+  bool dead_lettered = 2;
+}
+
+message ClientControl {
+  oneof control {
+    SubscribeRequest subscribe = 1;
+    AckRequest ack = 2;
+    NackRequest nack = 3;
+  }
+}
+
+message RequestMessage {
+  string namespace = 1;
+  string stream = 2;
+  CloudEventEnvelope event = 3;
+  uint64 timeout_ms = 4;
+}
+
+message ResponseMessage {
+  CloudEventEnvelope event = 1;
+  bool is_final = 2;
+}
+
+service BrokerService {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc PublishStream(stream PublishRequest) returns (stream PublishResponse);
+  rpc Subscribe(SubscribeRequest) returns (stream Delivery);
+  rpc SubscribeBidi(stream ClientControl) returns (stream Delivery);
+  rpc Ack(AckRequest) returns (AckResponse);
+  rpc Nack(NackRequest) returns (NackResponse);
+  rpc Request(RequestMessage) returns (ResponseMessage);
+  rpc RequestStream(RequestMessage) returns (stream ResponseMessage);
+}
+
+// --- Admin Service ---
+
+enum FsyncPolicy {
+  FSYNC_POLICY_UNSPECIFIED = 0;
+  FSYNC_POLICY_ALWAYS = 1;
+  FSYNC_POLICY_INTERVAL = 2;
+  FSYNC_POLICY_OS = 3;
+}
+
+message StreamConfig {
+  string namespace = 1;
+  string name = 2;
+  uint32 partitions = 3;
+  FsyncPolicy fsync_policy = 4;
+  uint64 fsync_interval_ms = 5;
+  uint64 retention_max_age_ms = 6;
+  uint64 retention_max_bytes = 7;
+  bool schemaless = 8;
+  bool compaction_enabled = 9;
+  uint32 max_deliveries = 10;
+  uint64 visibility_timeout_ms = 11;
+}
+
+message StreamInfo {
+  StreamConfig config = 1;
+  uint64 total_messages = 2;
+  uint64 total_bytes = 3;
+  int64 created_at_ns = 4;
+}
+
+message CreateStreamRequest {
+  StreamConfig config = 1;
+}
+
+message GetStreamRequest {
+  string namespace = 1;
+  string name = 2;
+}
+
+message ListStreamsRequest {
+  string namespace = 1;
+}
+
+message ListStreamsResponse {
+  repeated StreamInfo streams = 1;
+}
+
+message DeleteStreamRequest {
+  string namespace = 1;
+  string name = 2;
+}
+
+message DeleteStreamResponse {
+  bool deleted = 1;
+}
+
+message CompactStreamRequest {
+  string namespace = 1;
+  string name = 2;
+}
+
+message CompactStreamResponse {
+  uint64 records_removed = 1;
+  uint64 bytes_reclaimed = 2;
+}
+
+message ConsumerGroupInfo {
+  string namespace = 1;
+  string stream = 2;
+  string group = 3;
+  map<uint32, uint64> committed_offsets = 4;
+  uint64 in_flight_count = 5;
+}
+
+message GetConsumerGroupRequest {
+  string namespace = 1;
+  string stream = 2;
+  string group = 3;
+}
+
+message ListConsumerGroupsRequest {
+  string namespace = 1;
+  string stream = 2;
+}
+
+message ListConsumerGroupsResponse {
+  repeated ConsumerGroupInfo groups = 1;
+}
+
+message ResetCursorRequest {
+  string namespace = 1;
+  string stream = 2;
+  string group = 3;
+  uint32 partition = 4;
+  uint64 sequence = 5;
+}
+
+message ResetCursorResponse {
+  bool reset = 1;
+}
+
+service AdminService {
+  rpc CreateStream(CreateStreamRequest) returns (StreamInfo);
+  rpc GetStream(GetStreamRequest) returns (StreamInfo);
+  rpc ListStreams(ListStreamsRequest) returns (ListStreamsResponse);
+  rpc DeleteStream(DeleteStreamRequest) returns (DeleteStreamResponse);
+  rpc CompactStream(CompactStreamRequest) returns (CompactStreamResponse);
+  rpc GetConsumerGroup(GetConsumerGroupRequest) returns (ConsumerGroupInfo);
+  rpc ListConsumerGroups(ListConsumerGroupsRequest) returns (ListConsumerGroupsResponse);
+  rpc ResetCursor(ResetCursorRequest) returns (ResetCursorResponse);
+}

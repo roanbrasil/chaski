@@ -8,5 +8,25 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "log_bench"
+harness = false
+
 [lints]
 workspace = true

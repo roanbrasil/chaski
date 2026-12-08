@@ -8,5 +8,17 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[dependencies]
+bytes.workspace = true
+chaski-proto.workspace = true
+thiserror.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+chaski-server.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
 [lints]
 workspace = true
