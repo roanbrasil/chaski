@@ -1,0 +1,9 @@
+# Chaski Runnable Samples
+
+| Sample | Command | What it demonstrates |
+| :--- | :--- | :--- |
+| **Pub/Sub + Request-Reply** | `cargo run -p chaski-client --example pubsub_reqrep` | Embedded server, partitioned streams, consumer group ack, and synchronous request-reply over gRPC. |
+| **Schema Evolution & PII** | `cargo run -p chaski-schema --example schema_evolution` | JSON Schema registration, `BACKWARD_TRANSITIVE` compatibility enforcement, diffing, and automatic PII extraction. |
+| **Orchestrator + Action-Bound HITL** | `cargo run -p chaski-agents --example orchestrator_hitl` | Agent registry, capability routing, Task FSM (`SUBMITTED -> WORKING -> INPUT_REQUIRED -> COMPLETED`), cryptographic `args_sha256` HITL approval, and artifacts. |
+| **Blackboard Pattern (CAS KV + Object Store)** | `cargo run -p chaski-agents --example blackboard_kv` | Multi-agent Blackboard coordination using optimistic CAS (`expected_version`) and content-addressed SHA-256 artifacts. |
+| **Live Web Console Demo Seeder** | `cargo run -p chaski-cli -- server` then `bash examples/seed_demo.sh` | Seeds streams, contract-enforced JSON Schema with PII markers, live events, agents, tasks, and a pending HITL approval to explore live at `http://127.0.0.1:8080/ui`. |

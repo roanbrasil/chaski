@@ -1,0 +1,446 @@
+//! HTTP REST API for Agent Registry, Capability Routing, Task FSM, Action-Bound HITL,
+//! Live Steering, and Shared KV/Object State.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chaski_agents::{
+    AgentCard, AgentError, AgentRegistry, KvStore, ObjectStore, RoutingStrategy, TaskManager,
+    TaskState,
+};
+use chaski_core::now_ns;
+use serde::Deserialize;
+
+#[derive(Clone)]
+struct AgentsState {
+    registry: Arc<AgentRegistry>,
+    tasks: Arc<TaskManager>,
+    kv: Arc<KvStore>,
+    objects: Arc<ObjectStore>,
+}
+
+/// Builds the `/admin/v1/{agents,tasks,approvals,kv,objects}` REST router.
+pub fn build_agents_router(
+    registry: Arc<AgentRegistry>,
+    tasks: Arc<TaskManager>,
+    kv: Arc<KvStore>,
+    objects: Arc<ObjectStore>,
+) -> Router {
+    let state = AgentsState {
+        registry,
+        tasks,
+        kv,
+        objects,
+    };
+
+    Router::new()
+        .route("/admin/v1/agents", get(list_agents).post(register_agent))
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}",
+            axum::routing::delete(deregister_agent),
+        )
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}/heartbeat",
+            post(agent_heartbeat),
+        )
+        .route("/admin/v1/agents/route", post(route_capability))
+        .route("/admin/v1/tasks", get(list_tasks).post(submit_task))
+        .route("/admin/v1/tasks/{task_id}", get(get_task))
+        .route(
+            "/admin/v1/tasks/{task_id}/transition",
+            post(transition_task),
+        )
+        .route("/admin/v1/tasks/{task_id}/cancel", post(cancel_task))
+        .route("/admin/v1/tasks/{task_id}/steer", post(steer_task))
+        .route(
+            "/admin/v1/tasks/{task_id}/approvals",
+            post(request_approval),
+        )
+        .route("/admin/v1/approvals", get(list_approvals))
+        .route(
+            "/admin/v1/approvals/{approval_id}/resolve",
+            post(resolve_approval),
+        )
+        .route(
+            "/admin/v1/kv/{ns}/{key}",
+            get(kv_get).put(kv_put).delete(kv_delete),
+        )
+        .route("/admin/v1/objects", post(put_object))
+        .route("/admin/v1/objects/{hash}", get(get_object))
+        .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct NsQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    pending: bool,
+}
+
+async fn list_agents(
+    State(state): State<AgentsState>,
+    Query(q): Query<NsQuery>,
+) -> Json<serde_json::Value> {
+    let current = now_ns();
+    let agents: Vec<serde_json::Value> = state
+        .registry
+        .list(&q.namespace)
+        .await
+        .into_iter()
+        .map(|a| {
+            let healthy = a.is_healthy(current);
+            let mut val = serde_json::to_value(&a).unwrap_or_default();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("healthy".to_owned(), serde_json::Value::Bool(healthy));
+            }
+            val
+        })
+        .collect();
+    Json(serde_json::json!({ "agents": agents }))
+}
+
+async fn register_agent(
+    State(state): State<AgentsState>,
+    Json(card): Json<AgentCard>,
+) -> (StatusCode, Json<AgentCard>) {
+    let saved = state.registry.register(card).await;
+    (StatusCode::CREATED, Json(saved))
+}
+
+async fn deregister_agent(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+) -> Json<serde_json::Value> {
+    let removed = state.registry.deregister(&ns, &agent_id).await;
+    Json(serde_json::json!({ "deleted": removed }))
+}
+
+#[derive(Debug, Deserialize)]
+struct HeartbeatBody {
+    in_flight: Option<u32>,
+}
+
+async fn agent_heartbeat(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+    Json(body): Json<HeartbeatBody>,
+) -> Result<Json<AgentCard>, AgentHttpError> {
+    let card = state
+        .registry
+        .heartbeat(&ns, &agent_id, body.in_flight)
+        .await?;
+    Ok(Json(card))
+}
+
+#[derive(Debug, Deserialize)]
+struct RouteBody {
+    #[serde(default)]
+    namespace: String,
+    capability: String,
+    task_id: Option<String>,
+    #[serde(default)]
+    strategy: RoutingStrategy,
+}
+
+async fn route_capability(
+    State(state): State<AgentsState>,
+    Json(body): Json<RouteBody>,
+) -> Result<Json<AgentCard>, AgentHttpError> {
+    let card = state
+        .registry
+        .route_capability(
+            &body.namespace,
+            &body.capability,
+            body.task_id.as_deref(),
+            body.strategy,
+        )
+        .await?;
+    Ok(Json(card))
+}
+
+// --- Tasks & HITL ---
+
+async fn list_tasks(
+    State(state): State<AgentsState>,
+    Query(q): Query<NsQuery>,
+) -> Json<serde_json::Value> {
+    let tasks = state.tasks.list_tasks(&q.namespace).await;
+    Json(serde_json::json!({ "tasks": tasks }))
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitTaskBody {
+    #[serde(default)]
+    namespace: String,
+    capability: String,
+    parent_task_id: Option<String>,
+    #[serde(default)]
+    input: serde_json::Value,
+    #[serde(default)]
+    deadline_ns: i64,
+}
+
+async fn submit_task(
+    State(state): State<AgentsState>,
+    Json(body): Json<SubmitTaskBody>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let routed = state
+        .registry
+        .route_capability(
+            &body.namespace,
+            &body.capability,
+            None,
+            RoutingStrategy::LeastLoaded,
+        )
+        .await
+        .ok()
+        .map(|c| c.agent_id);
+    let task = state
+        .tasks
+        .submit_task(
+            &body.namespace,
+            body.capability,
+            routed,
+            body.parent_task_id,
+            body.input,
+            body.deadline_ns,
+        )
+        .await;
+    (
+        StatusCode::CREATED,
+        Json(serde_json::to_value(task).unwrap_or_default()),
+    )
+}
+
+async fn get_task(
+    State(state): State<AgentsState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let task = state
+        .tasks
+        .get_task(&task_id)
+        .await
+        .ok_or(AgentError::TaskNotFound(task_id))?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct TransitionBody {
+    state: TaskState,
+    result: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+async fn transition_task(
+    State(state): State<AgentsState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<TransitionBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let task = state
+        .tasks
+        .transition(&task_id, body.state, body.result, body.error)
+        .await?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelBody {
+    #[serde(default = "default_cancel_reason")]
+    reason: String,
+}
+
+fn default_cancel_reason() -> String {
+    "canceled by operator".to_owned()
+}
+
+async fn cancel_task(
+    State(state): State<AgentsState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<CancelBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let canceled = state.tasks.cancel_task(&task_id, &body.reason).await?;
+    Ok(Json(serde_json::json!({ "canceled_tasks": canceled })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SteerBody {
+    kind: String,
+    payload: serde_json::Value,
+    #[serde(default = "default_operator")]
+    sender: String,
+}
+
+fn default_operator() -> String {
+    "operator".to_owned()
+}
+
+async fn steer_task(
+    State(state): State<AgentsState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<SteerBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let sig = state
+        .tasks
+        .steer_task(&task_id, body.kind, body.payload, body.sender)
+        .await?;
+    Ok(Json(serde_json::to_value(sig).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalRequestBody {
+    action: String,
+    args: serde_json::Value,
+    reason: String,
+    #[serde(default)]
+    deadline_ns: i64,
+}
+
+async fn request_approval(
+    State(state): State<AgentsState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<ApprovalRequestBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), AgentHttpError> {
+    let req = state
+        .tasks
+        .request_approval(
+            &task_id,
+            body.action,
+            body.args,
+            body.reason,
+            body.deadline_ns,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(req).unwrap_or_default()),
+    ))
+}
+
+async fn list_approvals(
+    State(state): State<AgentsState>,
+    Query(q): Query<NsQuery>,
+) -> Json<serde_json::Value> {
+    let approvals = state.tasks.list_approvals(&q.namespace, q.pending).await;
+    Json(serde_json::json!({ "approvals": approvals }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveApprovalBody {
+    granted: bool,
+    #[serde(default = "default_operator")]
+    decided_by: String,
+    comment: Option<String>,
+    expected_args_sha256: Option<String>,
+}
+
+async fn resolve_approval(
+    State(state): State<AgentsState>,
+    Path(approval_id): Path<String>,
+    Json(body): Json<ResolveApprovalBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let res = state
+        .tasks
+        .resolve_approval(
+            &approval_id,
+            body.granted,
+            body.decided_by,
+            body.comment,
+            body.expected_args_sha256.as_deref(),
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+}
+
+// --- Shared State: Versioned KV & Object Store ---
+
+async fn kv_get(
+    State(state): State<AgentsState>,
+    Path((ns, key)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let entry = state.kv.get(&ns, &key)?;
+    match entry {
+        Some(e) => Ok(Json(serde_json::to_value(e).unwrap_or_default())),
+        None => Err(AgentHttpError(AgentError::ObjectNotFound(format!(
+            "{ns}/{key}"
+        )))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KvPutBody {
+    value: serde_json::Value,
+    expected_version: Option<u64>,
+}
+
+async fn kv_put(
+    State(state): State<AgentsState>,
+    Path((ns, key)): Path<(String, String)>,
+    Json(body): Json<KvPutBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let entry = state.kv.put(&ns, &key, body.value, body.expected_version)?;
+    Ok(Json(serde_json::to_value(entry).unwrap_or_default()))
+}
+
+async fn kv_delete(
+    State(state): State<AgentsState>,
+    Path((ns, key)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let deleted = state.kv.delete(&ns, &key)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn put_object(
+    State(state): State<AgentsState>,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<serde_json::Value>), AgentHttpError> {
+    let hash = state.objects.put(&body)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({ "sha256": hash, "bytes": body.len() })),
+    ))
+}
+
+async fn get_object(
+    State(state): State<AgentsState>,
+    Path(hash): Path<String>,
+) -> Result<axum::body::Bytes, AgentHttpError> {
+    let data = state.objects.get(&hash)?;
+    Ok(data)
+}
+
+struct AgentHttpError(AgentError);
+
+impl From<AgentError> for AgentHttpError {
+    fn from(err: AgentError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for AgentHttpError {
+    fn into_response(self) -> Response {
+        let status = match self.0 {
+            AgentError::AgentNotFound(_)
+            | AgentError::TaskNotFound(_)
+            | AgentError::ApprovalNotFound(_)
+            | AgentError::ObjectNotFound(_) => StatusCode::NOT_FOUND,
+            AgentError::NoHealthyAgent(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AgentError::InvalidTransition { .. }
+            | AgentError::CasConflict { .. }
+            | AgentError::ApprovalArgsMismatch { .. } => StatusCode::CONFLICT,
+            AgentError::InterceptorRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            AgentError::Store(_) | AgentError::Io(_) | AgentError::Serialization(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (
+            status,
+            Json(serde_json::json!({ "error": self.0.to_string() })),
+        )
+            .into_response()
+    }
+}

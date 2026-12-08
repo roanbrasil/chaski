@@ -1,5 +1,6 @@
 //! Single-binary Chaski broker server library.
 
+pub mod agents_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
@@ -9,8 +10,10 @@ pub mod ui;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use chaski_core::Broker;
+use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
+use chaski_core::{Broker, now_ns};
 use chaski_proto::v1::admin_service_server::AdminServiceServer;
 use chaski_proto::v1::broker_service_server::BrokerServiceServer;
 use chaski_schema::SchemaRegistry;
@@ -32,6 +35,10 @@ pub struct RunningServer {
     pub broker: Arc<Broker>,
     /// Shared schema registry instance.
     pub schema_registry: Arc<SchemaRegistry>,
+    /// Shared agent registry.
+    pub agent_registry: Arc<AgentRegistry>,
+    /// Shared task & HITL manager.
+    pub task_manager: Arc<TaskManager>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -61,6 +68,24 @@ where
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
+    let agent_registry = Arc::new(AgentRegistry::new());
+    let task_manager = Arc::new(TaskManager::new());
+    let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
+    let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
+
+    // Background Timeout Watcher sweeping overdue HITL approvals & task deadlines every 1s.
+    let weak_tasks = Arc::downgrade(&task_manager);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let Some(tm) = weak_tasks.upgrade() else {
+                break;
+            };
+            let _ = tm.sweep_timeouts(now_ns()).await;
+        }
+    });
+
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let grpc_addr = grpc_listener.local_addr()?;
 
@@ -80,6 +105,8 @@ where
 
     let broker_for_task = Arc::clone(&broker);
     let schema_for_task = Arc::clone(&schema_registry);
+    let agents_for_task = Arc::clone(&agent_registry);
+    let tasks_for_task = Arc::clone(&task_manager);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -95,6 +122,12 @@ where
 
         let router = http::build_router(Arc::clone(&broker_for_task), Arc::clone(&schema_for_task))
             .merge(schema_http::build_schema_router(schema_for_task))
+            .merge(agents_http::build_agents_router(
+                agents_for_task,
+                tasks_for_task,
+                kv_store,
+                object_store,
+            ))
             .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
@@ -117,6 +150,8 @@ where
         http_addr,
         broker,
         schema_registry,
+        agent_registry,
+        task_manager,
         handle,
     })
 }

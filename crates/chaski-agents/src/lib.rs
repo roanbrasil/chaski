@@ -1,3 +1,20 @@
-//! Agent registry, capability routing, task lifecycle state machine, HITL, and shared state.
-//!
-//! Phase 0 workspace skeleton; implementation begins in subsequent phases.
+//! Agent registry, capability routing, A2A-aligned Task FSM, interceptors,
+//! action-bound HITL approvals, and shared KV/Object state for Chaski.
+
+pub mod error;
+pub mod interceptors;
+pub mod registry;
+pub mod state;
+pub mod tasks;
+
+pub use error::{AgentError, AgentResult};
+pub use interceptors::{
+    BudgetInterceptor, DeadlineInterceptor, Interceptor, InterceptorChain, InterceptorContext,
+    LoopDetectionInterceptor, PiiAction, PiiPolicyInterceptor, RateLimitInterceptor,
+};
+pub use registry::{AgentCard, AgentRegistry, CapabilitySpec, RoutingStrategy, SemanticRouter};
+pub use state::{KvEntry, KvStore, ObjectStore};
+pub use tasks::{
+    ApprovalRequest, ApprovalStatus, SteeringSignal, TaskArtifact, TaskManager, TaskRecord,
+    TaskState, hash_json_args,
+};
