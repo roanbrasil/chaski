@@ -1,5 +1,6 @@
 //! Single-binary Chaski broker server library.
 
+pub mod a2a_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod config;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
 use chaski_core::{Broker, now_ns};
+use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
     AiGateway, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
     PromptInjectionGuardrail,
@@ -50,6 +52,8 @@ pub struct RunningServer {
     pub ai_gateway: Arc<AiGateway>,
     /// Built-in MCP `2026-07-28` Server & Proxy Gateway.
     pub mcp_gateway: Arc<McpGateway>,
+    /// Built-in A2A `v1.0` Server & Client Federation Gateway.
+    pub a2a_gateway: Arc<A2aGateway>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -92,19 +96,13 @@ where
         Arc::clone(&agent_registry),
         Arc::clone(&task_manager),
     ));
+    let a2a_gateway = Arc::new(A2aGateway::new(
+        Arc::clone(&broker),
+        Arc::clone(&agent_registry),
+        Arc::clone(&task_manager),
+    ));
 
-    // Background Timeout Watcher sweeping overdue HITL approvals & task deadlines every 1s.
-    let weak_tasks = Arc::downgrade(&task_manager);
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            tick.tick().await;
-            let Some(tm) = weak_tasks.upgrade() else {
-                break;
-            };
-            let _ = tm.sweep_timeouts(now_ns()).await;
-        }
-    });
+    spawn_timeout_watcher(&task_manager);
 
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let grpc_addr = grpc_listener.local_addr()?;
@@ -129,6 +127,7 @@ where
     let tasks_for_task = Arc::clone(&task_manager);
     let ai_for_task = Arc::clone(&ai_gateway);
     let mcp_for_task = Arc::clone(&mcp_gateway);
+    let a2a_for_task = Arc::clone(&a2a_gateway);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -152,6 +151,7 @@ where
             ))
             .merge(ai_http::build_ai_router(ai_for_task))
             .merge(mcp_http::build_mcp_router(mcp_for_task))
+            .merge(a2a_http::build_a2a_router(a2a_for_task))
             .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
@@ -178,8 +178,23 @@ where
         task_manager,
         ai_gateway,
         mcp_gateway,
+        a2a_gateway,
         handle,
     })
+}
+
+fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>) {
+    let weak_tasks = Arc::downgrade(task_manager);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tick.tick().await;
+            let Some(tm) = weak_tasks.upgrade() else {
+                break;
+            };
+            let _ = tm.sweep_timeouts(now_ns()).await;
+        }
+    });
 }
 
 async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
