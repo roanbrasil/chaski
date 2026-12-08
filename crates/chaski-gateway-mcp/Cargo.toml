@@ -8,5 +8,26 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+chaski-agents.workspace = true
+chaski-core.workspace = true
+chaski-log.workspace = true
+chaski-proto.workspace = true
+chaski-schema.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true
