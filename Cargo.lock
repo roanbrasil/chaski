@@ -533,6 +533,25 @@ dependencies = [
 [[package]]
 name = "chaski-gateway-mcp"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "chaski-agents",
+ "chaski-core",
+ "chaski-log",
+ "chaski-proto",
+ "chaski-schema",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "chaski-log"
@@ -592,6 +611,7 @@ dependencies = [
  "chaski-client",
  "chaski-core",
  "chaski-gateway-ai",
+ "chaski-gateway-mcp",
  "chaski-log",
  "chaski-proto",
  "chaski-schema",

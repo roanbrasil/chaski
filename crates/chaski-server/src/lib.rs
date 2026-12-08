@@ -5,6 +5,7 @@ pub mod ai_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
+pub mod mcp_http;
 pub mod schema_http;
 pub mod ui;
 
@@ -19,6 +20,7 @@ use chaski_gateway_ai::{
     AiGateway, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
     PromptInjectionGuardrail,
 };
+use chaski_gateway_mcp::McpGateway;
 use chaski_proto::v1::admin_service_server::AdminServiceServer;
 use chaski_proto::v1::broker_service_server::BrokerServiceServer;
 use chaski_schema::SchemaRegistry;
@@ -46,6 +48,8 @@ pub struct RunningServer {
     pub task_manager: Arc<TaskManager>,
     /// Built-in AI Gateway.
     pub ai_gateway: Arc<AiGateway>,
+    /// Built-in MCP `2026-07-28` Server & Proxy Gateway.
+    pub mcp_gateway: Arc<McpGateway>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -80,22 +84,14 @@ where
     let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
-    let ai_gateway = Arc::new(AiGateway::new(Some(Arc::clone(&broker))));
-    ai_gateway
-        .register_provider(Arc::new(MockEchoProvider::new(
-            "local-echo",
-            vec!["chaski-echo".to_owned(), "gpt-4o-mini".to_owned()],
-        )))
-        .await;
-    ai_gateway
-        .add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
-        .await;
-    ai_gateway
-        .add_pre_guardrail(Arc::new(PiiRedactionGuardrail))
-        .await;
-    ai_gateway
-        .add_post_guardrail(Arc::new(JsonOutputGuardrail))
-        .await;
+    let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
+
+    let mcp_gateway = Arc::new(McpGateway::new(
+        Arc::clone(&broker),
+        Arc::clone(&schema_registry),
+        Arc::clone(&agent_registry),
+        Arc::clone(&task_manager),
+    ));
 
     // Background Timeout Watcher sweeping overdue HITL approvals & task deadlines every 1s.
     let weak_tasks = Arc::downgrade(&task_manager);
@@ -132,6 +128,7 @@ where
     let agents_for_task = Arc::clone(&agent_registry);
     let tasks_for_task = Arc::clone(&task_manager);
     let ai_for_task = Arc::clone(&ai_gateway);
+    let mcp_for_task = Arc::clone(&mcp_gateway);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -154,6 +151,7 @@ where
                 object_store,
             ))
             .merge(ai_http::build_ai_router(ai_for_task))
+            .merge(mcp_http::build_mcp_router(mcp_for_task))
             .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
@@ -179,6 +177,27 @@ where
         agent_registry,
         task_manager,
         ai_gateway,
+        mcp_gateway,
         handle,
     })
+}
+
+async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
+    let ai_gateway = Arc::new(AiGateway::new(Some(broker)));
+    ai_gateway
+        .register_provider(Arc::new(MockEchoProvider::new(
+            "local-echo",
+            vec!["chaski-echo".to_owned(), "gpt-4o-mini".to_owned()],
+        )))
+        .await;
+    ai_gateway
+        .add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
+        .await;
+    ai_gateway
+        .add_pre_guardrail(Arc::new(PiiRedactionGuardrail))
+        .await;
+    ai_gateway
+        .add_post_guardrail(Arc::new(JsonOutputGuardrail))
+        .await;
+    ai_gateway
 }

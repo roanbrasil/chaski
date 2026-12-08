@@ -1,0 +1,793 @@
+//! Unified MCP `2026-07-28` Server & Proxy Gateway engine.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use chaski_agents::{AgentRegistry, TaskManager};
+use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_log::StreamConfig;
+use chaski_proto::v1::CloudEventEnvelope;
+use chaski_schema::SchemaRegistry;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::error::{McpError, McpResult};
+use crate::protocol::{
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MCP_AUDIT_STREAM,
+    MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpAuditRecord, McpResource, McpTool,
+    RequestContext, ResourceContent, ServerDiscoverResult, ServerInfo, ToolCallParams,
+    ToolCallResult,
+};
+use crate::proxy::{McpProxy, UpstreamServerConfig, UpstreamServerSummary, UpstreamTransport};
+
+/// Telemetry snapshot for the MCP gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpGatewayStats {
+    /// Total `tools/call` invocations handled.
+    pub total_tool_calls: u64,
+    /// Invocations forwarded to an upstream MCP server.
+    pub proxied_tool_calls: u64,
+    /// Invocations denied by allowlist or rate limit.
+    pub denied_calls: u64,
+    /// Invocations that returned a transport/execution error.
+    pub failed_calls: u64,
+    /// Number of registered upstream MCP servers.
+    pub upstream_servers: usize,
+    /// Number of discovered proxied tools across all upstream servers.
+    pub proxied_tools: usize,
+}
+
+/// Native MCP `2026-07-28` Server & Proxy Gateway wired to Chaski's broker subsystems.
+#[derive(Debug)]
+pub struct McpGateway {
+    broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    agent_registry: Arc<AgentRegistry>,
+    task_manager: Arc<TaskManager>,
+    proxy: Arc<McpProxy>,
+    notifications: broadcast::Sender<JsonRpcNotification>,
+    total_tool_calls: AtomicU64,
+    proxied_tool_calls: AtomicU64,
+    denied_calls: AtomicU64,
+    failed_calls: AtomicU64,
+}
+
+impl McpGateway {
+    /// Creates a new [`McpGateway`] connected to the core Chaski subsystems.
+    #[must_use]
+    pub fn new(
+        broker: Arc<Broker>,
+        schema_registry: Arc<SchemaRegistry>,
+        agent_registry: Arc<AgentRegistry>,
+        task_manager: Arc<TaskManager>,
+    ) -> Self {
+        let proxy = Arc::new(McpProxy::new(Arc::clone(&agent_registry)));
+        let (notifications, _) = broadcast::channel(256);
+        Self {
+            broker,
+            schema_registry,
+            agent_registry,
+            task_manager,
+            proxy,
+            notifications,
+            total_tool_calls: AtomicU64::new(0),
+            proxied_tool_calls: AtomicU64::new(0),
+            denied_calls: AtomicU64::new(0),
+            failed_calls: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns a handle to the underlying [`McpProxy`].
+    #[must_use]
+    pub fn proxy(&self) -> &Arc<McpProxy> {
+        &self.proxy
+    }
+
+    /// Subscribes to live MCP change notifications (`notifications/tools/list_changed`, etc.)
+    /// for `subscriptions/listen`.
+    #[must_use]
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<JsonRpcNotification> {
+        self.notifications.subscribe()
+    }
+
+    /// Registers an upstream Streamable HTTP MCP server, bridges its tools into `AgentRegistry`,
+    /// and notifies `subscriptions/listen` subscribers.
+    ///
+    /// # Errors
+    /// Returns [`McpError`] on SSRF block, invalid params, or upstream discovery failure.
+    pub async fn register_upstream_http(
+        &self,
+        config: UpstreamServerConfig,
+    ) -> McpResult<UpstreamServerSummary> {
+        let summary = self.proxy.register_http_server(config).await?;
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/tools/list_changed",
+            Some(json!({ "server": summary.name })),
+        ));
+        Ok(summary)
+    }
+
+    /// Registers an upstream MCP server with a custom [`UpstreamTransport`] (e.g. mock).
+    ///
+    /// # Errors
+    /// Returns [`McpError`] on SSRF block, invalid params, or upstream discovery failure.
+    pub async fn register_upstream_with_transport(
+        &self,
+        config: UpstreamServerConfig,
+        transport: Arc<dyn UpstreamTransport>,
+    ) -> McpResult<UpstreamServerSummary> {
+        let summary = self
+            .proxy
+            .register_with_transport(config, transport)
+            .await?;
+        let _ = self.notifications.send(JsonRpcNotification::new(
+            "notifications/tools/list_changed",
+            Some(json!({ "server": summary.name })),
+        ));
+        Ok(summary)
+    }
+
+    /// Unregisters an upstream MCP server and emits a tools list changed notification.
+    pub async fn unregister_upstream(&self, name: &str) -> bool {
+        let removed = self.proxy.unregister_server(name).await;
+        if removed {
+            let _ = self.notifications.send(JsonRpcNotification::new(
+                "notifications/tools/list_changed",
+                Some(json!({ "server": name, "removed": true })),
+            ));
+        }
+        removed
+    }
+
+    /// Lists all registered upstream MCP servers (secrets redacted).
+    pub async fn list_upstreams(&self) -> Vec<UpstreamServerSummary> {
+        self.proxy.list_servers().await
+    }
+
+    /// Returns a snapshot of MCP gateway metrics.
+    pub async fn stats(&self) -> McpGatewayStats {
+        let (upstream_servers, proxied_tools) = self.proxy.counts().await;
+        McpGatewayStats {
+            total_tool_calls: self.total_tool_calls.load(Ordering::Relaxed),
+            proxied_tool_calls: self.proxied_tool_calls.load(Ordering::Relaxed),
+            denied_calls: self.denied_calls.load(Ordering::Relaxed),
+            failed_calls: self.failed_calls.load(Ordering::Relaxed),
+            upstream_servers,
+            proxied_tools,
+        }
+    }
+
+    /// Dispatches a JSON-RPC 2.0 MCP request (`2026-07-28` + `2025-11-25` compat).
+    pub async fn handle_rpc(
+        &self,
+        mut ctx: RequestContext,
+        req: JsonRpcRequest,
+    ) -> JsonRpcResponse {
+        ctx.apply_meta(req.params.as_ref());
+        let id = req.id.clone();
+
+        let result = match req.method.as_str() {
+            "server/discover" => {
+                Ok(serde_json::to_value(Self::server_discover()).unwrap_or(Value::Null))
+            }
+            "initialize" => Ok(Self::compat_initialize()),
+            "notifications/initialized" | "ping" => Ok(json!({})),
+            "tools/list" => self.handle_tools_list(&ctx).await,
+            "tools/call" => self.handle_tools_call(&ctx, req.params).await,
+            "resources/list" => self.handle_resources_list(&ctx).await,
+            "resources/read" => self.handle_resources_read(&ctx, req.params).await,
+            "tasks/get" => self.handle_tasks_get(req.params).await,
+            "tasks/list" => self.handle_tasks_list(&ctx, req.params).await,
+            other => Err(McpError::MethodNotFound(other.to_owned())),
+        };
+
+        match result {
+            Ok(val) => JsonRpcResponse::ok(id, val),
+            Err(err) => JsonRpcResponse::err(id, err.jsonrpc_code(), err.to_string()),
+        }
+    }
+
+    /// Returns the MCP `2026-07-28` `server/discover` payload.
+    #[must_use]
+    pub fn server_discover() -> ServerDiscoverResult {
+        ServerDiscoverResult {
+            protocol_versions: vec![
+                MCP_PROTOCOL_VERSION.to_owned(),
+                MCP_COMPAT_PROTOCOL_VERSION.to_owned(),
+            ],
+            server_info: ServerInfo {
+                name: "chaski-mcp-gateway".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            capabilities: json!({
+                "tools": { "listChanged": true },
+                "resources": { "subscribe": false, "listChanged": true },
+                "subscriptions": { "listen": true },
+                "extensions": {
+                    "io.modelcontextprotocol/tasks": {
+                        "list": true,
+                        "get": true
+                    }
+                }
+            }),
+        }
+    }
+
+    /// `2025-11-25` compatibility shim for legacy MCP clients calling `initialize`.
+    fn compat_initialize() -> Value {
+        json!({
+            "protocolVersion": MCP_COMPAT_PROTOCOL_VERSION,
+            "serverInfo": {
+                "name": "chaski-mcp-gateway",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": {
+                "tools": { "listChanged": true },
+                "resources": { "listChanged": true }
+            }
+        })
+    }
+
+    /// Built-in Chaski broker tools exposed to every MCP client.
+    #[must_use]
+    pub fn builtin_tools() -> Vec<McpTool> {
+        vec![
+            make_tool(
+                "chaski_publish",
+                "Publish a CloudEvents v1.0.2 event to a Chaski stream (enforces Schema Registry validation).",
+                json!({
+                    "type": "object",
+                    "required": ["stream", "event_type", "payload"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "stream": { "type": "string" },
+                        "event_type": { "type": "string" },
+                        "partition_key": { "type": "string" },
+                        "payload": {}
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_request",
+                "Send a synchronous request-reply event to a Chaski stream and await the reply.",
+                json!({
+                    "type": "object",
+                    "required": ["stream", "event_type", "payload"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "stream": { "type": "string" },
+                        "event_type": { "type": "string" },
+                        "payload": {},
+                        "timeout_ms": { "type": "integer", "default": 5000 }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_task_status",
+                "Get the current state and artifacts of an A2A-aligned Chaski task by task_id, or list tasks.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "namespace": { "type": "string" }
+                    }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_list_agents",
+                "List registered agents and their capabilities (including federated MCP proxy servers).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string" },
+                        "capability": { "type": "string" }
+                    }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_get_schema",
+                "Fetch the latest registered schema contract and PII metadata for a subject.",
+                json!({
+                    "type": "object",
+                    "required": ["subject"],
+                    "properties": {
+                        "subject": { "type": "string" }
+                    }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_list_streams",
+                "List streams in the Chaski broker with message counts and byte sizes.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "namespace": { "type": "string" }
+                    }
+                }),
+                true,
+            ),
+        ]
+    }
+
+    async fn handle_tools_list(&self, ctx: &RequestContext) -> McpResult<Value> {
+        let mut tools = Self::builtin_tools();
+        let proxied = self.proxy.list_proxied_tools_for(&ctx.agent_id).await;
+        tools.extend(proxied);
+        Ok(json!({ "tools": tools }))
+    }
+
+    async fn handle_tools_call(
+        &self,
+        ctx: &RequestContext,
+        params: Option<Value>,
+    ) -> McpResult<Value> {
+        let params = params
+            .ok_or_else(|| McpError::InvalidParams("missing tools/call params".to_owned()))?;
+        let call: ToolCallParams = serde_json::from_value(params)
+            .map_err(|e| McpError::InvalidParams(format!("invalid tools/call params: {e}")))?;
+
+        let started = Instant::now();
+        self.total_tool_calls.fetch_add(1, Ordering::Relaxed);
+        let args_sha256 = sha256_hex(&call.arguments);
+
+        let (upstream_server, outcome) = if let Some((server, tool)) = call.name.split_once("__") {
+            self.proxied_tool_calls.fetch_add(1, Ordering::Relaxed);
+            let res = self
+                .proxy
+                .call_proxied_tool(server, tool, call.arguments.clone(), ctx)
+                .await;
+            (server.to_owned(), res)
+        } else {
+            let res = self
+                .execute_builtin_tool(ctx, &call.name, call.arguments)
+                .await;
+            ("builtin".to_owned(), res)
+        };
+
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (status, error_msg) = match &outcome {
+            Ok(res) if res.is_error => ("tool_error", None),
+            Ok(_) => ("ok", None),
+            Err(McpError::Forbidden(m)) => {
+                self.denied_calls.fetch_add(1, Ordering::Relaxed);
+                ("denied", Some(m.clone()))
+            }
+            Err(McpError::RateLimited(m)) => {
+                self.denied_calls.fetch_add(1, Ordering::Relaxed);
+                ("rate_limited", Some(m.clone()))
+            }
+            Err(e) => {
+                self.failed_calls.fetch_add(1, Ordering::Relaxed);
+                ("error", Some(e.to_string()))
+            }
+        };
+
+        let audit = McpAuditRecord {
+            tool_name: call.name.clone(),
+            upstream_server,
+            agent_id: ctx.agent_id.clone(),
+            namespace: normalize_namespace(&ctx.namespace),
+            task_id: ctx.task_id.clone(),
+            traceparent: ctx.traceparent.clone(),
+            protocol_version: ctx.protocol_version.clone(),
+            status: status.to_owned(),
+            latency_ms,
+            args_sha256,
+            error: error_msg,
+            timestamp_ns: now_ns(),
+        };
+        self.emit_audit_event(&audit).await;
+
+        let tool_result = outcome?;
+        Ok(serde_json::to_value(tool_result)?)
+    }
+
+    async fn execute_builtin_tool(
+        &self,
+        ctx: &RequestContext,
+        name: &str,
+        args: Value,
+    ) -> McpResult<ToolCallResult> {
+        match name {
+            "chaski_publish" => self.tool_publish(ctx, &args).await,
+            "chaski_request" => self.tool_request(ctx, &args).await,
+            "chaski_task_status" => self.tool_task_status(ctx, &args).await,
+            "chaski_list_agents" => self.tool_list_agents(ctx, &args).await,
+            "chaski_get_schema" => self.tool_get_schema(&args),
+            "chaski_list_streams" => self.tool_list_streams(&args).await,
+            other => Err(McpError::NotFound(format!("unknown MCP tool '{other}'"))),
+        }
+    }
+
+    async fn tool_publish(&self, ctx: &RequestContext, args: &Value) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if ctx.namespace.is_empty() {
+                "default"
+            } else {
+                &ctx.namespace
+            });
+        let stream = args
+            .get("stream")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'stream'".to_owned()))?;
+        let event_type = args
+            .get("event_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'event_type'".to_owned()))?;
+        let payload = args
+            .get("payload")
+            .ok_or_else(|| McpError::InvalidParams("missing 'payload'".to_owned()))?;
+        let partition_key = args
+            .get("partition_key")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        let payload_bytes = serde_json::to_vec(payload)?;
+        let env = CloudEventEnvelope {
+            id: Uuid::now_v7().to_string(),
+            source: if ctx.agent_id.is_empty() {
+                "mcp://client".to_owned()
+            } else {
+                format!("agent://{}", ctx.agent_id)
+            },
+            specversion: "1.0".to_owned(),
+            event_type: event_type.to_owned(),
+            datacontenttype: "application/json".to_owned(),
+            payload: payload_bytes.into(),
+            partition_key,
+            sender: ctx.agent_id.clone(),
+            task_id: ctx.task_id.clone(),
+            traceparent: ctx.traceparent.clone(),
+            ..CloudEventEnvelope::default()
+        };
+
+        let outcome = self.broker.publish(ns, stream, env).await?;
+        Ok(ToolCallResult::ok_json(json!({
+            "message_id": outcome.message_id,
+            "partition": outcome.partition,
+            "sequence": outcome.sequence,
+            "timestamp_ns": outcome.timestamp_ns,
+            "deduplicated": outcome.deduplicated
+        })))
+    }
+
+    async fn tool_request(&self, ctx: &RequestContext, args: &Value) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if ctx.namespace.is_empty() {
+                "default"
+            } else {
+                &ctx.namespace
+            });
+        let stream = args
+            .get("stream")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'stream'".to_owned()))?;
+        let event_type = args
+            .get("event_type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'event_type'".to_owned()))?;
+        let payload = args
+            .get("payload")
+            .ok_or_else(|| McpError::InvalidParams("missing 'payload'".to_owned()))?;
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(5_000);
+
+        let payload_bytes = serde_json::to_vec(payload)?;
+        let env = CloudEventEnvelope {
+            id: Uuid::now_v7().to_string(),
+            source: if ctx.agent_id.is_empty() {
+                "mcp://client".to_owned()
+            } else {
+                format!("agent://{}", ctx.agent_id)
+            },
+            specversion: "1.0".to_owned(),
+            event_type: event_type.to_owned(),
+            datacontenttype: "application/json".to_owned(),
+            payload: payload_bytes.into(),
+            sender: ctx.agent_id.clone(),
+            task_id: ctx.task_id.clone(),
+            traceparent: ctx.traceparent.clone(),
+            ..CloudEventEnvelope::default()
+        };
+
+        let reply = self.broker.request(ns, stream, env, timeout_ms).await?;
+        let reply_payload: Value = serde_json::from_slice(&reply.payload).unwrap_or_else(|_| {
+            Value::String(String::from_utf8_lossy(&reply.payload).into_owned())
+        });
+
+        Ok(ToolCallResult::ok_json(json!({
+            "reply_id": reply.id,
+            "type": reply.event_type,
+            "correlation_id": reply.correlation_id,
+            "payload": reply_payload
+        })))
+    }
+
+    async fn tool_task_status(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        if let Some(task_id) = args
+            .get("task_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let task = self
+                .task_manager
+                .get_task(task_id)
+                .await
+                .ok_or_else(|| McpError::NotFound(format!("task '{task_id}'")))?;
+            return Ok(ToolCallResult::ok_json(serde_json::to_value(task)?));
+        }
+
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.namespace);
+        let tasks = self.task_manager.list_tasks(ns).await;
+        Ok(ToolCallResult::ok_json(json!({ "tasks": tasks })))
+    }
+
+    async fn tool_list_agents(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.namespace);
+        let capability_filter = args.get("capability").and_then(Value::as_str);
+
+        let mut agents = self.agent_registry.list(ns).await;
+        if let Some(cap) = capability_filter {
+            agents.retain(|a| a.capabilities.iter().any(|c| c.name == cap));
+        }
+        Ok(ToolCallResult::ok_json(json!({ "agents": agents })))
+    }
+
+    fn tool_get_schema(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let subject = args
+            .get("subject")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'subject'".to_owned()))?;
+        let schema = self.schema_registry.get_latest(subject)?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(schema)?))
+    }
+
+    async fn tool_list_streams(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let ns = args.get("namespace").and_then(Value::as_str).unwrap_or("");
+        let streams = self.broker.list_streams(ns).await?;
+        let items: Vec<Value> = streams
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "namespace": s.meta.config.namespace,
+                    "name": s.meta.config.name,
+                    "partitions": s.meta.config.partitions,
+                    "schemaless": s.meta.config.schemaless,
+                    "total_messages": s.total_messages,
+                    "total_bytes": s.total_bytes
+                })
+            })
+            .collect();
+        Ok(ToolCallResult::ok_json(json!({ "streams": items })))
+    }
+
+    async fn handle_resources_list(&self, _ctx: &RequestContext) -> McpResult<Value> {
+        let mut resources = vec![
+            McpResource {
+                uri: "chaski://streams".to_owned(),
+                name: "Chaski Streams".to_owned(),
+                description: "Catalog of all streams in the Chaski broker.".to_owned(),
+                mime_type: "application/json".to_owned(),
+            },
+            McpResource {
+                uri: "chaski://schemas".to_owned(),
+                name: "Chaski Schema Subjects".to_owned(),
+                description: "Catalog of all schema subjects in the Schema Registry.".to_owned(),
+                mime_type: "application/json".to_owned(),
+            },
+            McpResource {
+                uri: "chaski://agents".to_owned(),
+                name: "Chaski Registered Agents".to_owned(),
+                description: "Live directory of registered agents and MCP proxies.".to_owned(),
+                mime_type: "application/json".to_owned(),
+            },
+        ];
+
+        for s in self.broker.list_streams("").await? {
+            let ns = &s.meta.config.namespace;
+            let name = &s.meta.config.name;
+            resources.push(McpResource {
+                uri: format!("chaski://streams/{ns}/{name}"),
+                name: format!("Stream {ns}/{name}"),
+                description: format!("Recent events in stream {ns}/{name}."),
+                mime_type: "application/json".to_owned(),
+            });
+        }
+
+        for subject in self.schema_registry.list_subjects(false)? {
+            resources.push(McpResource {
+                uri: format!("chaski://schemas/{subject}"),
+                name: format!("Schema {subject}"),
+                description: format!("Latest schema contract for subject '{subject}'."),
+                mime_type: "application/json".to_owned(),
+            });
+        }
+
+        Ok(json!({ "resources": resources }))
+    }
+
+    async fn handle_resources_read(
+        &self,
+        _ctx: &RequestContext,
+        params: Option<Value>,
+    ) -> McpResult<Value> {
+        let uri = params
+            .as_ref()
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'uri'".to_owned()))?;
+
+        let content = if uri == "chaski://streams" {
+            let streams = self.broker.list_streams("").await?;
+            let list: Vec<Value> = streams
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "namespace": s.meta.config.namespace,
+                        "name": s.meta.config.name,
+                        "total_messages": s.total_messages
+                    })
+                })
+                .collect();
+            serde_json::to_string(&list)?
+        } else if let Some(rest) = uri.strip_prefix("chaski://streams/") {
+            let (ns, name) = rest.split_once('/').ok_or_else(|| {
+                McpError::InvalidParams(format!("expected chaski://streams/<ns>/<name>, got {uri}"))
+            })?;
+            let deliveries = self.broker.read_events(ns, name, 1, 50).await?;
+            let list: Vec<Value> = deliveries
+                .into_iter()
+                .filter_map(|d| {
+                    let seq = d.sequence;
+                    let env = d.event?;
+                    let payload: Value =
+                        serde_json::from_slice(&env.payload).unwrap_or_else(|_| {
+                            Value::String(String::from_utf8_lossy(&env.payload).into_owned())
+                        });
+                    Some(json!({
+                        "sequence": seq,
+                        "id": env.id,
+                        "type": env.event_type,
+                        "source": env.source,
+                        "sender": env.sender,
+                        "time_ns": env.time_ns,
+                        "payload": payload
+                    }))
+                })
+                .collect();
+            serde_json::to_string(&list)?
+        } else if uri == "chaski://schemas" {
+            let subjects = self.schema_registry.list_subjects(false)?;
+            serde_json::to_string(&subjects)?
+        } else if let Some(subject) = uri.strip_prefix("chaski://schemas/") {
+            let schema = self.schema_registry.get_latest(subject)?;
+            serde_json::to_string(&schema)?
+        } else if uri == "chaski://agents" {
+            let agents = self.agent_registry.list("").await;
+            serde_json::to_string(&agents)?
+        } else {
+            return Err(McpError::NotFound(format!("unknown resource URI '{uri}'")));
+        };
+
+        let rc = ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "application/json".to_owned(),
+            text: content,
+        };
+        Ok(json!({ "contents": [rc] }))
+    }
+
+    async fn handle_tasks_get(&self, params: Option<Value>) -> McpResult<Value> {
+        let task_id = params
+            .as_ref()
+            .and_then(|p| p.get("taskId").or_else(|| p.get("task_id")))
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'taskId'".to_owned()))?;
+        let task = self
+            .task_manager
+            .get_task(task_id)
+            .await
+            .ok_or_else(|| McpError::NotFound(format!("task '{task_id}'")))?;
+        Ok(serde_json::to_value(task)?)
+    }
+
+    async fn handle_tasks_list(
+        &self,
+        ctx: &RequestContext,
+        params: Option<Value>,
+    ) -> McpResult<Value> {
+        let ns = params
+            .as_ref()
+            .and_then(|p| p.get("namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or(&ctx.namespace);
+        let tasks = self.task_manager.list_tasks(ns).await;
+        Ok(json!({ "tasks": tasks }))
+    }
+
+    async fn emit_audit_event(&self, record: &McpAuditRecord) {
+        // Ensure `_sys.audit.mcp` exists (schemaless system stream).
+        let mut cfg = StreamConfig::new("default", MCP_AUDIT_STREAM);
+        cfg.schemaless = true;
+        let _ = self.broker.create_stream(cfg);
+
+        let Ok(payload) = serde_json::to_vec(record) else {
+            return;
+        };
+        let env = CloudEventEnvelope {
+            id: Uuid::now_v7().to_string(),
+            source: "chaski://gateway/mcp".to_owned(),
+            specversion: "1.0".to_owned(),
+            event_type: "chaski.audit.mcp.tool_call".to_owned(),
+            datacontenttype: "application/json".to_owned(),
+            payload: payload.into(),
+            partition_key: record.tool_name.clone(),
+            sender: record.agent_id.clone(),
+            task_id: record.task_id.clone(),
+            traceparent: record.traceparent.clone(),
+            ..CloudEventEnvelope::default()
+        };
+        if let Err(err) = self.broker.publish("default", MCP_AUDIT_STREAM, env).await {
+            warn!(error = %err, "failed to emit _sys.audit.mcp event");
+        }
+    }
+}
+
+fn make_tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> McpTool {
+    McpTool {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema,
+        annotations: BTreeMap::from([("readOnlyHint".to_owned(), Value::Bool(read_only))]),
+    }
+}
+
+fn sha256_hex(val: &Value) -> String {
+    let bytes = serde_json::to_vec(val).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
