@@ -13,6 +13,8 @@ bytes.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true
 prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -20,6 +22,7 @@ twox-hash.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
 tempfile.workspace = true
 
 [lints]

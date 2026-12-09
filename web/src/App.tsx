@@ -19,7 +19,10 @@ import {
   AgentCard,
   AiGatewayStats,
   ApprovalRequest,
+  CausationGraph,
   ConsumerGroupInfo,
+  DlqEntry,
+  OrphanReport,
   OverviewData,
   SchemaVersionDetail,
   StreamEvent,
@@ -28,7 +31,7 @@ import {
   VirtualKeyRecord,
 } from "./api";
 
-type Page = "overview" | "streams" | "schemas" | "agents" | "ai";
+type Page = "overview" | "streams" | "schemas" | "agents" | "ai" | "obs";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -113,6 +116,12 @@ export default function App() {
           >
             <Sparkles size={16} /> AI Gateway &amp; Spend
           </button>
+          <button
+            className={page === "obs" ? "active" : ""}
+            onClick={() => setPage("obs")}
+          >
+            <ShieldAlert size={16} /> Causation &amp; DLQ
+          </button>
         </nav>
 
         <div className="status-pill">
@@ -142,6 +151,7 @@ export default function App() {
         )}
         {page === "agents" && <AgentsTasksView />}
         {page === "ai" && <AiGatewayView />}
+        {page === "obs" && <ObservabilityView streams={streams} />}
       </main>
     </div>
   );
@@ -1457,6 +1467,195 @@ function AiGatewayView() {
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ObservabilityView({ streams }: { streams: StreamInfo[] }) {
+  const [graph, setGraph] = useState<CausationGraph | null>(null);
+  const [orphans, setOrphans] = useState<OrphanReport | null>(null);
+  const [taskFilter, setTaskFilter] = useState("");
+  const [dlqStream, setDlqStream] = useState("orders");
+  const [dlqEntries, setDlqEntries] = useState<DlqEntry[]>([]);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const loadAll = async () => {
+    try {
+      const [g, o] = await Promise.all([
+        api.causationGraph("", taskFilter),
+        api.orphans("", 60_000),
+      ]);
+      setGraph(g);
+      setOrphans(o);
+    } catch {
+      // ignore transient errors
+    }
+  };
+
+  const loadDlq = async () => {
+    if (!dlqStream.trim()) return;
+    try {
+      const res = await api.inspectDlq("default", dlqStream.trim());
+      setDlqEntries(res.entries);
+    } catch {
+      setDlqEntries([]);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [taskFilter]);
+
+  useEffect(() => {
+    const firstNonSys = streams.find((s) => !s.name.startsWith("_sys.") && !s.name.endsWith(".dlq"));
+    if (firstNonSys) setDlqStream(firstNonSys.name);
+  }, [streams]);
+
+  useEffect(() => {
+    void loadDlq();
+  }, [dlqStream]);
+
+  const handleRedrive = async () => {
+    try {
+      const res = await api.redriveDlq("default", dlqStream.trim());
+      setMsg(`Redriven ${res.redriven_count} event(s) back into '${res.target_stream}'.`);
+      await loadDlq();
+    } catch (e) {
+      setMsg(`Redrive failed: ${String(e)}`);
+    }
+  };
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h2>Causation Graph, Orphans &amp; DLQ Triage</h2>
+          <p>
+            Trace causal chains, detect broken or stalled agent workflows, and redrive DLQs ·{" "}
+            <a href="/metrics" target="_blank" rel="noreferrer" className="mono">
+              Prometheus /metrics
+            </a>
+          </p>
+        </div>
+        <div className="row">
+          <input
+            placeholder="Filter by task_id..."
+            value={taskFilter}
+            onChange={(e) => setTaskFilter(e.target.value)}
+            style={{ width: 200 }}
+          />
+          <button className="btn" onClick={() => void loadAll()}>
+            <RefreshCw size={14} /> Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="cards">
+        <div className="card">
+          <div className="card-label">Causation Nodes</div>
+          <div className="card-value">{graph?.nodes.length ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Causal Edges / Depth</div>
+          <div className="card-value">
+            {graph?.edges.length ?? 0} / {graph?.max_depth ?? 0}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-label">Orphan Events</div>
+          <div className="card-value">{orphans?.orphan_events.length ?? 0}</div>
+        </div>
+        <div className="card">
+          <div className="card-label">Stale Non-Terminal Tasks</div>
+          <div className="card-value">{orphans?.stale_tasks.length ?? 0}</div>
+        </div>
+      </div>
+
+      <div className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-header">
+          <strong>Causation Graph Nodes ({graph?.nodes.length ?? 0})</strong>
+          <span className="muted mono">roots={graph?.root_ids.length ?? 0} orphans={graph?.orphan_ids.length ?? 0}</span>
+        </div>
+        <div className="panel-body">
+          <table>
+            <thead>
+              <tr>
+                <th>Event ID</th>
+                <th>Stream</th>
+                <th>Type</th>
+                <th>Causation Parent</th>
+                <th>Role</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(graph?.nodes ?? []).map((n) => (
+                <tr key={n.event_id}>
+                  <td className="mono">{n.event_id.slice(0, 18)}</td>
+                  <td className="mono">{n.namespace}/{n.stream}</td>
+                  <td className="mono">{n.event_type}</td>
+                  <td className="mono muted">{n.causation_id || "—"}</td>
+                  <td>
+                    {n.is_orphan ? (
+                      <span className="badge badge-red">orphan</span>
+                    ) : n.is_root ? (
+                      <span className="badge badge-teal">root</span>
+                    ) : (
+                      <span className="badge badge-muted">child</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-header">
+          <strong>DLQ Triage &amp; Redrive ({dlqStream}.dlq)</strong>
+          <div className="row">
+            <input
+              value={dlqStream}
+              onChange={(e) => setDlqStream(e.target.value)}
+              placeholder="stream name"
+              style={{ width: 160 }}
+            />
+            <button className="btn" onClick={() => void loadDlq()}>
+              Inspect
+            </button>
+            <button className="btn btn-primary" onClick={() => void handleRedrive()}>
+              Redrive All
+            </button>
+          </div>
+        </div>
+        <div className="panel-body">
+          {msg && <p className="muted" style={{ marginBottom: 10 }}>{msg}</p>}
+          {dlqEntries.length === 0 ? (
+            <p className="muted">No dead-lettered events in {dlqStream}.dlq.</p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th>DLQ Seq</th>
+                  <th>Type</th>
+                  <th>Consumer Group</th>
+                  <th>Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dlqEntries.map((e) => (
+                  <tr key={e.dlq_sequence}>
+                    <td className="mono">#{e.dlq_sequence}</td>
+                    <td className="mono">{e.event_type}</td>
+                    <td className="mono">{e.consumer_group || "—"}</td>
+                    <td>{e.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
     </div>

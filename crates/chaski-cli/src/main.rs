@@ -95,12 +95,42 @@ enum Commands {
         #[command(subcommand)]
         action: AuditAction,
     },
+    /// Replay streams and compute regression diffs.
+    Replay {
+        #[command(subcommand)]
+        action: ReplayAction,
+    },
+    /// Inspect and redrive Dead-Letter Queues (DLQ).
+    Dlq {
+        #[command(subcommand)]
+        action: DlqAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum AuditAction {
     /// Cryptographically verify the `_sys.audit.security` hash chain.
     Verify,
+}
+
+#[derive(Debug, Subcommand)]
+enum ReplayAction {
+    /// Compare a baseline stream against a replayed candidate stream.
+    Diff {
+        baseline_stream: String,
+        candidate_stream: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DlqAction {
+    /// Redrive dead-lettered events from `<stream>.dlq` back into `<stream>`.
+    Redrive {
+        stream: String,
+        /// Optional consumer group filter.
+        #[arg(long)]
+        group: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -372,6 +402,46 @@ async fn main() -> anyhow::Result<()> {
                 if !status.is_success() {
                     anyhow::bail!("audit verification failed with HTTP {status}");
                 }
+            }
+        },
+
+        Commands::Replay { action } => match action {
+            ReplayAction::Diff {
+                baseline_stream,
+                candidate_stream,
+            } => {
+                let base = cli.http_endpoint.trim_end_matches('/');
+                let client = reqwest::Client::new();
+                let resp: serde_json::Value = client
+                    .post(format!("{base}/admin/v1/replay/diff"))
+                    .json(&serde_json::json!({
+                        "namespace": cli.namespace,
+                        "baseline_stream": baseline_stream,
+                        "candidate_stream": candidate_stream,
+                    }))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
+        },
+
+        Commands::Dlq { action } => match action {
+            DlqAction::Redrive { stream, group } => {
+                let base = cli.http_endpoint.trim_end_matches('/');
+                let client = reqwest::Client::new();
+                let resp: serde_json::Value = client
+                    .post(format!(
+                        "{base}/admin/v1/dlq/{}/{stream}/redrive",
+                        cli.namespace
+                    ))
+                    .json(&serde_json::json!({ "group": group }))
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
     }

@@ -743,7 +743,9 @@ impl Broker {
                             .await
                             && let Some(rec) = recs.first()
                         {
-                            let _ = self.send_to_dlq(&id, rec, "max_deliveries exceeded").await;
+                            let _ = self
+                                .send_to_dlq(&id, &group, rec, "max_deliveries exceeded")
+                                .await;
                         }
                         let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
                         continue;
@@ -916,7 +918,7 @@ impl Broker {
                 .await
                 && let Some(rec) = recs.first()
             {
-                self.send_to_dlq(&id, rec, reason).await?;
+                self.send_to_dlq(&id, group, rec, reason).await?;
             }
             return Ok(NackOutcome {
                 requeued: false,
@@ -946,6 +948,7 @@ impl Broker {
     async fn send_to_dlq(
         &self,
         source_stream: &StreamId,
+        group: &str,
         rec: &StoredRecord,
         reason: &str,
     ) -> BrokerResult<()> {
@@ -965,6 +968,8 @@ impl Broker {
             "x-chaski-dlq-source-stream".to_owned(),
             source_stream.name.clone(),
         );
+        env.headers
+            .insert("x-chaski-dlq-group".to_owned(), group.to_owned());
         env.headers
             .insert("x-chaski-dlq-reason".to_owned(), reason.to_owned());
         env.id = Uuid::now_v7().to_string();
