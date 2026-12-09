@@ -219,6 +219,24 @@ async fn prometheus_metrics_causation_orphans_replay_diff_and_dlq_redrive_e2e() 
         .unwrap();
     assert_eq!(redrive["redriven_count"], 1);
 
+    // 7. GET /admin/v1/topology
+    let topo: Value = client
+        .get(format!("{base}/admin/v1/topology"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let topo_nodes = topo["nodes"].as_array().unwrap();
+    assert!(topo_nodes.iter().any(|n| n["id"] == "broker:chaski"));
+    assert!(
+        topo_nodes
+            .iter()
+            .any(|n| n["id"] == "stream:default/pipeline")
+    );
+    assert!(topo_nodes.iter().any(|n| n["kind"] == "llm_provider"));
+
     let _ = tx.send(());
     running.handle.await.unwrap().unwrap();
 }

@@ -1,0 +1,22 @@
+[Unit]
+Description=Chaski AI Agent Event Broker
+Documentation=https://github.com/roanbrasil/chaski
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=chaski
+ExecStart=/usr/local/bin/chaski server --data-dir /var/lib/chaski --grpc-addr 0.0.0.0:50051 --http-addr 0.0.0.0:8080
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/chaski
+
+[Install]
+WantedBy=multi-user.target
