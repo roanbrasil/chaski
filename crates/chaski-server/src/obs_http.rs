@@ -61,6 +61,7 @@ pub fn build_obs_router(
         .route("/metrics", get(prometheus_metrics))
         .route("/admin/v1/causation", get(get_causation_graph))
         .route("/admin/v1/orphans", get(get_orphans))
+        .route("/admin/v1/topology", get(get_topology))
         .route("/admin/v1/replay/run", post(run_replay))
         .route("/admin/v1/replay/diff", post(diff_replay))
         .route("/admin/v1/dlq/{ns}/{stream}", get(get_dlq))
@@ -260,6 +261,76 @@ async fn get_orphans(
         "stale_tasks": stale_tasks,
         "total_orphans": orphan_events.len() + stale_tasks.len(),
     })))
+}
+
+async fn get_topology(State(state): State<ObsState>) -> Json<Value> {
+    let mut nodes: Vec<Value> = vec![json!({
+        "id": "broker:chaski",
+        "kind": "broker",
+        "label": "Chaski Broker",
+        "status": "online",
+    })];
+    let mut edges: Vec<Value> = Vec::new();
+
+    for s in state.broker.list_streams("").await.unwrap_or_default() {
+        let sid = format!("stream:{}/{}", s.meta.config.namespace, s.meta.config.name);
+        nodes.push(json!({
+            "id": sid,
+            "kind": "stream",
+            "label": format!("{}/{}", s.meta.config.namespace, s.meta.config.name),
+            "status": if s.meta.config.schemaless { "schemaless" } else { "contract" },
+            "messages": s.total_messages,
+        }));
+        edges.push(json!({
+            "from": "broker:chaski",
+            "to": sid,
+            "label": "stores",
+        }));
+    }
+
+    for a in state.agent_registry.list("").await {
+        let aid = format!("agent:{}", a.agent_id);
+        let kind = if a.agent_id.starts_with("mcp-proxy:") {
+            "mcp_proxy"
+        } else if a.agent_id.starts_with("a2a-remote:") {
+            "a2a_remote"
+        } else {
+            "agent"
+        };
+        nodes.push(json!({
+            "id": aid,
+            "kind": kind,
+            "label": if a.name.is_empty() { a.agent_id.clone() } else { a.name.clone() },
+            "status": format!("{}/{} slots", a.in_flight, a.max_concurrency),
+            "capabilities": a.capabilities.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+        }));
+        edges.push(json!({
+            "from": aid,
+            "to": "broker:chaski",
+            "label": kind,
+        }));
+    }
+
+    let ai_stats = state.ai_gateway.stats().await;
+    for p in ai_stats.providers {
+        let pid = format!("llm:{}", p.name);
+        nodes.push(json!({
+            "id": pid,
+            "kind": "llm_provider",
+            "label": p.name,
+            "status": format!("{:?}", p.circuit),
+        }));
+        edges.push(json!({
+            "from": "broker:chaski",
+            "to": pid,
+            "label": "ai_gateway",
+        }));
+    }
+
+    Json(json!({
+        "nodes": nodes,
+        "edges": edges,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

@@ -329,7 +329,13 @@ export const api = {
         body: JSON.stringify({ group: group || null }),
       }
     ),
+  topology: () => reqJson<TopologyGraph>("/admin/v1/topology"),
 };
+
+export interface TopologyGraph {
+  nodes: { id: string; kind: string; label: string; status: string }[];
+  edges: { from: string; to: string; label: string }[];
+}
 
 export interface CausationNode {
   event_id: string;

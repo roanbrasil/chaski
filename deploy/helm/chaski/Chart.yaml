@@ -1,0 +1,6 @@
+apiVersion: v2
+name: chaski
+description: Single-binary event broker built for AI agents (gRPC, HTTP/SSE/WS, Schema Registry, AI/MCP/A2A Gateways, Web Console)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

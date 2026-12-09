@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-chaski
+  labels:
+    app.kubernetes.io/name: chaski
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app.kubernetes.io/name: chaski
+  ports:
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+    - name: http
+      port: {{ .Values.service.httpPort }}
+      targetPort: http

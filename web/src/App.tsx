@@ -28,6 +28,7 @@ import {
   StreamEvent,
   StreamInfo,
   TaskRecord,
+  TopologyGraph,
   VirtualKeyRecord,
 } from "./api";
 
@@ -1476,6 +1477,7 @@ function AiGatewayView() {
 function ObservabilityView({ streams }: { streams: StreamInfo[] }) {
   const [graph, setGraph] = useState<CausationGraph | null>(null);
   const [orphans, setOrphans] = useState<OrphanReport | null>(null);
+  const [topology, setTopology] = useState<TopologyGraph | null>(null);
   const [taskFilter, setTaskFilter] = useState("");
   const [dlqStream, setDlqStream] = useState("orders");
   const [dlqEntries, setDlqEntries] = useState<DlqEntry[]>([]);
@@ -1483,12 +1485,14 @@ function ObservabilityView({ streams }: { streams: StreamInfo[] }) {
 
   const loadAll = async () => {
     try {
-      const [g, o] = await Promise.all([
+      const [g, o, t] = await Promise.all([
         api.causationGraph("", taskFilter),
         api.orphans("", 60_000),
+        api.topology(),
       ]);
       setGraph(g);
       setOrphans(o);
+      setTopology(t);
     } catch {
       // ignore transient errors
     }
@@ -1570,6 +1574,32 @@ function ObservabilityView({ streams }: { streams: StreamInfo[] }) {
         <div className="card">
           <div className="card-label">Stale Non-Terminal Tasks</div>
           <div className="card-value">{orphans?.stale_tasks.length ?? 0}</div>
+        </div>
+      </div>
+
+      <div className="panel" style={{ marginBottom: 16 }}>
+        <div className="panel-header">
+          <strong>Live Topology Map ({topology?.nodes.length ?? 0} nodes · {topology?.edges.length ?? 0} edges)</strong>
+          <span className="muted mono">broker · streams · agents · mcp · a2a · llm</span>
+        </div>
+        <div className="panel-body">
+          <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+            {(topology?.nodes ?? []).map((n) => (
+              <div
+                key={n.id}
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  padding: "6px 10px",
+                  background: "var(--bg-soft)",
+                }}
+              >
+                <span className="badge badge-teal" style={{ marginRight: 6 }}>{n.kind}</span>
+                <span className="mono">{n.label}</span>
+                <span className="muted" style={{ marginLeft: 8, fontSize: 12 }}>({n.status})</span>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
