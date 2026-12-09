@@ -305,4 +305,65 @@ export const api = {
       }
     );
   },
+  causationGraph: (namespace = "", taskId = "") => {
+    const params = new URLSearchParams();
+    if (namespace) params.set("namespace", namespace);
+    if (taskId) params.set("task_id", taskId);
+    const qs = params.toString();
+    return reqJson<CausationGraph>(`/admin/v1/causation${qs ? `?${qs}` : ""}`);
+  },
+  orphans: (namespace = "", staleMs = 60000) =>
+    reqJson<OrphanReport>(
+      `/admin/v1/orphans?namespace=${encodeURIComponent(namespace)}&stale_ms=${staleMs}`
+    ),
+  inspectDlq: (ns: string, stream: string) =>
+    reqJson<{ count: number; entries: DlqEntry[] }>(
+      `/admin/v1/dlq/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}`
+    ),
+  redriveDlq: (ns: string, stream: string, group?: string) =>
+    reqJson<{ redriven_count: number; target_stream: string }>(
+      `/admin/v1/dlq/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}/redrive`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group: group || null }),
+      }
+    ),
 };
+
+export interface CausationNode {
+  event_id: string;
+  namespace: string;
+  stream: string;
+  sequence: number;
+  event_type: string;
+  sender: string;
+  task_id: string;
+  causation_id: string;
+  is_root: boolean;
+  is_orphan: boolean;
+}
+
+export interface CausationGraph {
+  nodes: CausationNode[];
+  edges: { from_event_id: string; to_event_id: string; kind: string }[];
+  root_ids: string[];
+  orphan_ids: string[];
+  max_depth: number;
+}
+
+export interface OrphanReport {
+  orphan_events: CausationNode[];
+  stale_tasks: TaskRecord[];
+  total_orphans: number;
+}
+
+export interface DlqEntry {
+  dlq_sequence: number;
+  event_id: string;
+  event_type: string;
+  consumer_group: string;
+  reason: string;
+  source_stream: string;
+  payload: unknown;
+}

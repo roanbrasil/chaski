@@ -1,0 +1,399 @@
+//! Observability endpoints: Prometheus `/metrics`, Causation Graph API,
+//! Orphan Case/Causation Detector, Replay Regression Diff Harness, and DLQ Triage/Redrive.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chaski_agents::{AgentRegistry, TaskManager};
+use chaski_core::{
+    Broker, BrokerError, build_causation_graph, diff_event_traces, inspect_dlq, now_ns,
+    redrive_dlq, replay_stream,
+};
+use chaski_gateway_a2a::A2aGateway;
+use chaski_gateway_ai::AiGateway;
+use chaski_gateway_mcp::McpGateway;
+use chaski_schema::SchemaRegistry;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Clone)]
+struct ObsState {
+    broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    agent_registry: Arc<AgentRegistry>,
+    task_manager: Arc<TaskManager>,
+    ai_gateway: Arc<AiGateway>,
+    mcp_gateway: Arc<McpGateway>,
+    a2a_gateway: Arc<A2aGateway>,
+    started_at: Instant,
+}
+
+/// Builds the `/metrics` and `/admin/v1/{causation,orphans,replay,dlq}` router.
+#[allow(clippy::too_many_arguments)]
+pub fn build_obs_router(
+    broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    agent_registry: Arc<AgentRegistry>,
+    task_manager: Arc<TaskManager>,
+    ai_gateway: Arc<AiGateway>,
+    mcp_gateway: Arc<McpGateway>,
+    a2a_gateway: Arc<A2aGateway>,
+) -> Router {
+    let state = ObsState {
+        broker,
+        schema_registry,
+        agent_registry,
+        task_manager,
+        ai_gateway,
+        mcp_gateway,
+        a2a_gateway,
+        started_at: Instant::now(),
+    };
+
+    Router::new()
+        .route("/metrics", get(prometheus_metrics))
+        .route("/admin/v1/causation", get(get_causation_graph))
+        .route("/admin/v1/orphans", get(get_orphans))
+        .route("/admin/v1/replay/run", post(run_replay))
+        .route("/admin/v1/replay/diff", post(diff_replay))
+        .route("/admin/v1/dlq/{ns}/{stream}", get(get_dlq))
+        .route(
+            "/admin/v1/dlq/{ns}/{stream}/redrive",
+            post(post_dlq_redrive),
+        )
+        .with_state(state)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
+    let mut out = String::with_capacity(2048);
+
+    let uptime = state.started_at.elapsed().as_secs();
+    let _ = writeln!(
+        out,
+        "# HELP chaski_uptime_seconds Broker uptime in seconds."
+    );
+    let _ = writeln!(out, "# TYPE chaski_uptime_seconds gauge");
+    let _ = writeln!(out, "chaski_uptime_seconds {uptime}");
+
+    let streams = state.broker.list_streams("").await.unwrap_or_default();
+    let _ = writeln!(out, "# HELP chaski_streams_total Number of active streams.");
+    let _ = writeln!(out, "# TYPE chaski_streams_total gauge");
+    let _ = writeln!(out, "chaski_streams_total {}", streams.len());
+
+    let _ = writeln!(
+        out,
+        "# HELP chaski_stream_messages_total Messages stored per stream."
+    );
+    let _ = writeln!(out, "# TYPE chaski_stream_messages_total gauge");
+    for s in &streams {
+        let ns = escape_label(&s.meta.config.namespace);
+        let name = escape_label(&s.meta.config.name);
+        let _ = writeln!(
+            out,
+            "chaski_stream_messages_total{{namespace=\"{ns}\",stream=\"{name}\"}} {}",
+            s.total_messages
+        );
+    }
+
+    let subjects = state
+        .schema_registry
+        .list_subjects(false)
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "# HELP chaski_schemas_total Registered schema subjects."
+    );
+    let _ = writeln!(out, "# TYPE chaski_schemas_total gauge");
+    let _ = writeln!(out, "chaski_schemas_total {}", subjects.len());
+
+    let agents = state.agent_registry.list("").await;
+    let _ = writeln!(
+        out,
+        "# HELP chaski_agents_registered_total Registered agents."
+    );
+    let _ = writeln!(out, "# TYPE chaski_agents_registered_total gauge");
+    let _ = writeln!(out, "chaski_agents_registered_total {}", agents.len());
+
+    let tasks = state.task_manager.list_tasks("").await;
+    let mut by_state: BTreeMap<String, usize> = BTreeMap::new();
+    for t in &tasks {
+        *by_state.entry(t.state.to_string()).or_insert(0) += 1;
+    }
+    let _ = writeln!(
+        out,
+        "# HELP chaski_tasks_total Tasks grouped by A2A FSM state."
+    );
+    let _ = writeln!(out, "# TYPE chaski_tasks_total gauge");
+    for (st, cnt) in by_state {
+        let _ = writeln!(out, "chaski_tasks_total{{state=\"{st}\"}} {cnt}");
+    }
+
+    let ai = state.ai_gateway.stats().await;
+    let _ = writeln!(out, "# TYPE chaski_ai_gateway_requests_total counter");
+    let _ = writeln!(out, "chaski_ai_gateway_requests_total {}", ai.total_calls);
+    let _ = writeln!(out, "# TYPE chaski_ai_gateway_cache_hits_total counter");
+    let _ = writeln!(out, "chaski_ai_gateway_cache_hits_total {}", ai.cache_hits);
+    let _ = writeln!(out, "# TYPE chaski_ai_gateway_tokens_total counter");
+    let _ = writeln!(out, "chaski_ai_gateway_tokens_total {}", ai.total_tokens);
+    let _ = writeln!(
+        out,
+        "# TYPE chaski_ai_gateway_cost_usd_micros_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "chaski_ai_gateway_cost_usd_micros_total {}",
+        ai.total_cost_usd_micros
+    );
+
+    let mcp = state.mcp_gateway.stats().await;
+    let _ = writeln!(out, "# TYPE chaski_mcp_tool_calls_total counter");
+    let _ = writeln!(out, "chaski_mcp_tool_calls_total {}", mcp.total_tool_calls);
+    let _ = writeln!(out, "# TYPE chaski_mcp_proxied_calls_total counter");
+    let _ = writeln!(
+        out,
+        "chaski_mcp_proxied_calls_total {}",
+        mcp.proxied_tool_calls
+    );
+    let _ = writeln!(out, "# TYPE chaski_mcp_denied_calls_total counter");
+    let _ = writeln!(out, "chaski_mcp_denied_calls_total {}", mcp.denied_calls);
+
+    let a2a = state.a2a_gateway.stats().await;
+    let _ = writeln!(out, "# TYPE chaski_a2a_messages_total counter");
+    let _ = writeln!(out, "chaski_a2a_messages_total {}", a2a.messages_received);
+    let _ = writeln!(out, "# TYPE chaski_a2a_remote_delegations_total counter");
+    let _ = writeln!(
+        out,
+        "chaski_a2a_remote_delegations_total {}",
+        a2a.remote_delegations
+    );
+    let _ = writeln!(out, "# TYPE chaski_a2a_federated_agents_total gauge");
+    let _ = writeln!(
+        out,
+        "chaski_a2a_federated_agents_total {}",
+        a2a.federated_agents
+    );
+
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        out,
+    )
+        .into_response()
+}
+
+fn escape_label(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[derive(Debug, Deserialize)]
+struct CausationQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    correlation_id: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+const fn default_limit() -> usize {
+    200
+}
+
+async fn get_causation_graph(
+    State(state): State<ObsState>,
+    Query(q): Query<CausationQuery>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let graph = build_causation_graph(
+        &state.broker,
+        &q.namespace,
+        q.task_id.as_deref(),
+        q.correlation_id.as_deref(),
+        q.limit,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(graph).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct OrphanQuery {
+    #[serde(default)]
+    namespace: String,
+    /// Stale threshold for non-terminal tasks in milliseconds (default 60s).
+    #[serde(default = "default_stale_ms")]
+    stale_ms: u64,
+}
+
+const fn default_stale_ms() -> u64 {
+    60_000
+}
+
+async fn get_orphans(
+    State(state): State<ObsState>,
+    Query(q): Query<OrphanQuery>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let graph = build_causation_graph(&state.broker, &q.namespace, None, None, 200).await?;
+    let orphan_events: Vec<_> = graph.nodes.into_iter().filter(|n| n.is_orphan).collect();
+
+    let now = now_ns();
+    let stale_ns = i64::try_from(q.stale_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+    let tasks = state.task_manager.list_tasks(&q.namespace).await;
+    let stale_tasks: Vec<_> = tasks
+        .into_iter()
+        .filter(|t| !t.state.is_terminal() && now.saturating_sub(t.updated_at_ns) >= stale_ns)
+        .collect();
+
+    Ok(Json(json!({
+        "orphan_events": orphan_events,
+        "stale_tasks": stale_tasks,
+        "total_orphans": orphan_events.len() + stale_tasks.len(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplayRunBody {
+    #[serde(default = "default_ns")]
+    namespace: String,
+    source_stream: String,
+    target_stream: String,
+    #[serde(default = "default_from_seq")]
+    from_sequence: u64,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_ns() -> String {
+    "default".to_owned()
+}
+
+const fn default_from_seq() -> u64 {
+    1
+}
+
+async fn run_replay(
+    State(state): State<ObsState>,
+    Json(body): Json<ReplayRunBody>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let count = replay_stream(
+        &state.broker,
+        &body.namespace,
+        &body.source_stream,
+        &body.target_stream,
+        body.from_sequence,
+        body.limit,
+    )
+    .await?;
+    Ok(Json(json!({
+        "source_stream": body.source_stream,
+        "target_stream": body.target_stream,
+        "replayed_count": count,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplayDiffBody {
+    #[serde(default = "default_ns")]
+    namespace: String,
+    baseline_stream: String,
+    candidate_stream: String,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn diff_replay(
+    State(state): State<ObsState>,
+    Json(body): Json<ReplayDiffBody>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let baseline = state
+        .broker
+        .read_events(&body.namespace, &body.baseline_stream, 1, body.limit)
+        .await?;
+    let candidate = state
+        .broker
+        .read_events(&body.namespace, &body.candidate_stream, 1, body.limit)
+        .await?;
+    let report = diff_event_traces(&baseline, &candidate);
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct DlqQuery {
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn get_dlq(
+    State(state): State<ObsState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Query(q): Query<DlqQuery>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let entries = inspect_dlq(&state.broker, &ns, &stream, q.group.as_deref(), q.limit).await?;
+    Ok(Json(json!({
+        "namespace": ns,
+        "stream": stream,
+        "dlq_stream": format!("{stream}.dlq"),
+        "count": entries.len(),
+        "entries": entries,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RedriveBody {
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    sequences: Vec<u64>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+async fn post_dlq_redrive(
+    State(state): State<ObsState>,
+    Path((ns, stream)): Path<(String, String)>,
+    body: Option<Json<RedriveBody>>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let report = redrive_dlq(
+        &state.broker,
+        &ns,
+        &stream,
+        req.group.as_deref(),
+        &req.sequences,
+        if req.limit == 0 { 200 } else { req.limit },
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+struct ObsHttpError(BrokerError);
+
+impl From<BrokerError> for ObsHttpError {
+    fn from(value: BrokerError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ObsHttpError {
+    fn into_response(self) -> Response {
+        let status = match &self.0 {
+            BrokerError::StreamNotFound { .. } => StatusCode::NOT_FOUND,
+            BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}

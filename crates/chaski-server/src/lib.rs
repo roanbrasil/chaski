@@ -8,6 +8,7 @@ pub mod config;
 pub mod grpc;
 pub mod http;
 pub mod mcp_http;
+pub mod obs_http;
 pub mod schema_http;
 pub mod ui;
 
@@ -78,6 +79,7 @@ where
 ///
 /// # Errors
 /// Returns an error if storage cannot be opened or listeners fail to bind.
+#[allow(clippy::too_many_lines)]
 pub async fn spawn_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<RunningServer>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -152,17 +154,28 @@ where
             Arc::clone(&schema_for_task),
             Arc::clone(&sec_for_task),
         )
-        .merge(schema_http::build_schema_router(schema_for_task))
+        .merge(schema_http::build_schema_router(Arc::clone(
+            &schema_for_task,
+        )))
         .merge(agents_http::build_agents_router(
-            agents_for_task,
-            tasks_for_task,
+            Arc::clone(&agents_for_task),
+            Arc::clone(&tasks_for_task),
             kv_store,
             object_store,
         ))
-        .merge(ai_http::build_ai_router(ai_for_task))
-        .merge(mcp_http::build_mcp_router(mcp_for_task))
-        .merge(a2a_http::build_a2a_router(a2a_for_task))
+        .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
+        .merge(mcp_http::build_mcp_router(Arc::clone(&mcp_for_task)))
+        .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(auth_http::build_auth_router(sec_for_task))
+        .merge(obs_http::build_obs_router(
+            Arc::clone(&broker_for_task),
+            schema_for_task,
+            agents_for_task,
+            tasks_for_task,
+            ai_for_task,
+            mcp_for_task,
+            a2a_for_task,
+        ))
         .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
