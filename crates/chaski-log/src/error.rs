@@ -63,4 +63,24 @@ pub enum LogError {
     /// Invalid configuration or input parameter.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+
+    /// Node is not the current Raft leader.
+    #[error("not leader (current leader: {leader_id:?})")]
+    NotLeader {
+        /// Known leader node ID, if any.
+        leader_id: Option<u64>,
+    },
+
+    /// Cluster could not reach quorum for a write or election.
+    #[error("raft quorum not reached: {acks}/{needed} acknowledgements")]
+    NoQuorum {
+        /// Acknowledgements received.
+        acks: usize,
+        /// Minimum quorum required (`> N / 2`).
+        needed: usize,
+    },
+
+    /// Raft transport or replication error.
+    #[error("raft error: {0}")]
+    Raft(String),
 }
