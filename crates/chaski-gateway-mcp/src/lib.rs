@@ -10,12 +10,15 @@
 //!   `AgentRegistry` capability bridging, and `_sys.audit.mcp` audit event emission.
 
 pub mod error;
+pub mod guardrails;
 pub mod protocol;
 pub mod proxy;
 pub mod server;
 pub mod ssrf;
+pub mod triggers;
 
 pub use error::{McpError, McpResult};
+pub use guardrails::{GuardrailOutcome, McpGuardrail, PiiMaskingGuard, PromptInjectionGuard};
 pub use protocol::{
     ContentBlock, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     MCP_AUDIT_STREAM, MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpAuditRecord,
@@ -28,3 +31,8 @@ pub use proxy::{
 };
 pub use server::{McpGateway, McpGatewayStats};
 pub use ssrf::validate_upstream_url;
+pub use triggers::{
+    EventsPollParams, EventsPollResult, TriggerEventItem, WebhookDeliveryReport,
+    WebhookTriggerConfig, WebhookTriggerManager, WebhookTriggerSummary, poll_stream_events,
+    sign_webhook_payload, verify_webhook_signature,
+};

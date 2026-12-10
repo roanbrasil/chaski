@@ -13,11 +13,12 @@ use chaski_schema::SchemaRegistry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{RwLock, broadcast};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
+use crate::guardrails::{GuardrailOutcome, McpGuardrail};
 use crate::protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MCP_AUDIT_STREAM,
     MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpAuditRecord, McpResource, McpTool,
@@ -25,6 +26,7 @@ use crate::protocol::{
     ToolCallResult,
 };
 use crate::proxy::{McpProxy, UpstreamServerConfig, UpstreamServerSummary, UpstreamTransport};
+use crate::triggers::{EventsPollParams, WebhookTriggerManager, poll_stream_events};
 
 /// Telemetry snapshot for the MCP gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +53,8 @@ pub struct McpGateway {
     agent_registry: Arc<AgentRegistry>,
     task_manager: Arc<TaskManager>,
     proxy: Arc<McpProxy>,
+    triggers: Arc<WebhookTriggerManager>,
+    guardrails: RwLock<Vec<Arc<dyn McpGuardrail>>>,
     notifications: broadcast::Sender<JsonRpcNotification>,
     total_tool_calls: AtomicU64,
     proxied_tool_calls: AtomicU64,
@@ -68,6 +72,7 @@ impl McpGateway {
         task_manager: Arc<TaskManager>,
     ) -> Self {
         let proxy = Arc::new(McpProxy::new(Arc::clone(&agent_registry)));
+        let triggers = Arc::new(WebhookTriggerManager::new(Arc::clone(&broker)));
         let (notifications, _) = broadcast::channel(256);
         Self {
             broker,
@@ -75,6 +80,8 @@ impl McpGateway {
             agent_registry,
             task_manager,
             proxy,
+            triggers,
+            guardrails: RwLock::new(Vec::new()),
             notifications,
             total_tool_calls: AtomicU64::new(0),
             proxied_tool_calls: AtomicU64::new(0),
@@ -87,6 +94,17 @@ impl McpGateway {
     #[must_use]
     pub fn proxy(&self) -> &Arc<McpProxy> {
         &self.proxy
+    }
+
+    /// Returns a handle to the HMAC-signed [`WebhookTriggerManager`].
+    #[must_use]
+    pub fn triggers(&self) -> &Arc<WebhookTriggerManager> {
+        &self.triggers
+    }
+
+    /// Registers a runtime safety guardrail executed before every MCP `tools/call`.
+    pub async fn add_guardrail(&self, guardrail: Arc<dyn McpGuardrail>) {
+        self.guardrails.write().await.push(guardrail);
     }
 
     /// Subscribes to live MCP change notifications (`notifications/tools/list_changed`, etc.)
@@ -184,6 +202,7 @@ impl McpGateway {
             "resources/read" => self.handle_resources_read(&ctx, req.params).await,
             "tasks/get" => self.handle_tasks_get(req.params).await,
             "tasks/list" => self.handle_tasks_list(&ctx, req.params).await,
+            "events/poll" => self.handle_events_poll(req.params).await,
             other => Err(McpError::MethodNotFound(other.to_owned())),
         };
 
@@ -213,6 +232,10 @@ impl McpGateway {
                     "io.modelcontextprotocol/tasks": {
                         "list": true,
                         "get": true
+                    },
+                    "io.modelcontextprotocol/triggers": {
+                        "poll": true,
+                        "webhooks": true
                     }
                 }
             }),
@@ -334,12 +357,47 @@ impl McpGateway {
     ) -> McpResult<Value> {
         let params = params
             .ok_or_else(|| McpError::InvalidParams("missing tools/call params".to_owned()))?;
-        let call: ToolCallParams = serde_json::from_value(params)
+        let mut call: ToolCallParams = serde_json::from_value(params)
             .map_err(|e| McpError::InvalidParams(format!("invalid tools/call params: {e}")))?;
 
         let started = Instant::now();
         self.total_tool_calls.fetch_add(1, Ordering::Relaxed);
         let args_sha256 = sha256_hex(&call.arguments);
+
+        // Execute cross-gateway safety guardrails (prompt injection / PII masking).
+        let guardrails = self.guardrails.read().await.clone();
+        for g in guardrails {
+            match g.inspect(&call.name, &call.arguments) {
+                GuardrailOutcome::Allow => {}
+                GuardrailOutcome::Sanitized { arguments, .. } => {
+                    call.arguments = arguments;
+                }
+                GuardrailOutcome::Block { reason } => {
+                    self.denied_calls.fetch_add(1, Ordering::Relaxed);
+                    let latency_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let audit = McpAuditRecord {
+                        tool_name: call.name.clone(),
+                        upstream_server: "guardrail".to_owned(),
+                        agent_id: ctx.agent_id.clone(),
+                        namespace: normalize_namespace(&ctx.namespace),
+                        task_id: ctx.task_id.clone(),
+                        traceparent: ctx.traceparent.clone(),
+                        protocol_version: ctx.protocol_version.clone(),
+                        status: "denied".to_owned(),
+                        latency_ms,
+                        args_sha256,
+                        error: Some(reason.clone()),
+                        timestamp_ns: now_ns(),
+                    };
+                    self.emit_audit_event(&audit).await;
+                    return Err(McpError::Forbidden(format!(
+                        "blocked by guardrail '{}': {reason}",
+                        g.name()
+                    )));
+                }
+            }
+        }
 
         let (upstream_server, outcome) = if let Some((server, tool)) = call.name.split_once("__") {
             self.proxied_tool_calls.fetch_add(1, Ordering::Relaxed);
@@ -742,6 +800,16 @@ impl McpGateway {
             .unwrap_or(&ctx.namespace);
         let tasks = self.task_manager.list_tasks(ns).await;
         Ok(json!({ "tasks": tasks }))
+    }
+
+    async fn handle_events_poll(&self, params: Option<Value>) -> McpResult<Value> {
+        let p: EventsPollParams = serde_json::from_value(
+            params
+                .ok_or_else(|| McpError::InvalidParams("missing events/poll params".to_owned()))?,
+        )
+        .map_err(|e| McpError::InvalidParams(format!("invalid events/poll params: {e}")))?;
+        let res = poll_stream_events(&self.broker, &p).await?;
+        Ok(serde_json::to_value(res)?)
     }
 
     async fn emit_audit_event(&self, record: &McpAuditRecord) {
