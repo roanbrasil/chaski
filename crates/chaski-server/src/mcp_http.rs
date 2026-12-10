@@ -12,6 +12,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
+    WebhookTriggerConfig,
 };
 use serde_json::json;
 use tokio_stream::StreamExt;
@@ -33,6 +34,15 @@ pub fn build_mcp_router(gateway: Arc<McpGateway>) -> Router {
             get(list_servers).post(register_server),
         )
         .route("/admin/v1/mcp/servers/{name}", delete(unregister_server))
+        .route(
+            "/admin/v1/mcp/triggers",
+            get(list_triggers).post(register_trigger),
+        )
+        .route("/admin/v1/mcp/triggers/{id}", delete(unregister_trigger))
+        .route(
+            "/admin/v1/mcp/triggers/{id}/dispatch",
+            post(dispatch_trigger),
+        )
         .route("/admin/v1/mcp/stats", get(gateway_stats))
         .with_state(state)
 }
@@ -137,6 +147,43 @@ async fn unregister_server(
 async fn gateway_stats(State(state): State<McpState>) -> Json<serde_json::Value> {
     let snapshot = state.gateway.stats().await;
     Json(serde_json::to_value(snapshot).unwrap_or_default())
+}
+
+async fn list_triggers(State(state): State<McpState>) -> Json<serde_json::Value> {
+    let triggers = state.gateway.triggers().list().await;
+    Json(json!({ "triggers": triggers }))
+}
+
+async fn register_trigger(
+    State(state): State<McpState>,
+    Json(config): Json<WebhookTriggerConfig>,
+) -> Result<(StatusCode, Json<serde_json::Value>), McpHttpError> {
+    let summary = state.gateway.triggers().register(config).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(summary).unwrap_or_default()),
+    ))
+}
+
+async fn unregister_trigger(
+    State(state): State<McpState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, McpHttpError> {
+    if state.gateway.triggers().unregister(&id).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(McpHttpError(McpError::NotFound(format!(
+            "webhook trigger '{id}'"
+        ))))
+    }
+}
+
+async fn dispatch_trigger(
+    State(state): State<McpState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, McpHttpError> {
+    let report = state.gateway.triggers().dispatch_pending(&id).await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
 }
 
 struct McpHttpError(McpError);
