@@ -4,6 +4,7 @@ pub mod a2a_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
+pub mod cluster_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
@@ -26,6 +27,7 @@ use chaski_gateway_ai::{
     PromptInjectionGuardrail,
 };
 use chaski_gateway_mcp::McpGateway;
+use chaski_log::{EmbeddedLogStore, RaftNode, SingleNodeTransport};
 use chaski_proto::v1::admin_service_server::AdminServiceServer;
 use chaski_proto::v1::broker_service_server::BrokerServiceServer;
 use chaski_schema::SchemaRegistry;
@@ -59,6 +61,8 @@ pub struct RunningServer {
     pub a2a_gateway: Arc<A2aGateway>,
     /// Central Security, RBAC/ACL, and Tamper-Evident Audit manager.
     pub security: Arc<SecurityManager>,
+    /// Local Raft consensus node (standalone 1-node leader by default; multi-node ready).
+    pub raft_node: Arc<RaftNode>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -108,6 +112,14 @@ where
         Arc::clone(&task_manager),
     ));
     let security = Arc::new(SecurityManager::new(Arc::clone(&broker), false));
+    let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
+    let raft_node = Arc::new(RaftNode::new(
+        1,
+        Vec::new(),
+        raft_store,
+        Arc::new(SingleNodeTransport),
+    ));
+    let _ = raft_node.start_election().await;
 
     spawn_timeout_watcher(&task_manager);
 
@@ -136,6 +148,7 @@ where
     let mcp_for_task = Arc::clone(&mcp_gateway);
     let a2a_for_task = Arc::clone(&a2a_gateway);
     let sec_for_task = Arc::clone(&security);
+    let raft_for_task = Arc::clone(&raft_node);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -167,6 +180,7 @@ where
         .merge(mcp_http::build_mcp_router(Arc::clone(&mcp_for_task)))
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(auth_http::build_auth_router(sec_for_task))
+        .merge(cluster_http::build_cluster_router(raft_for_task))
         .merge(obs_http::build_obs_router(
             Arc::clone(&broker_for_task),
             schema_for_task,
@@ -204,6 +218,7 @@ where
         mcp_gateway,
         a2a_gateway,
         security,
+        raft_node,
         handle,
     })
 }
