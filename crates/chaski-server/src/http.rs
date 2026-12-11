@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
-use chaski_core::{Broker, BrokerError, SubscriptionOptions};
+use chaski_core::{Broker, BrokerError, StreamQuery, SubscriptionOptions, query_stream};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
 use chaski_schema::SchemaRegistry;
@@ -62,6 +62,10 @@ pub fn build_router(
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/events",
             get(list_events).post(publish_event),
+        )
+        .route(
+            "/v1/namespaces/{ns}/streams/{stream}/query",
+            post(query_stream_events),
         )
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/subscribe",
@@ -335,6 +339,15 @@ async fn publish_event(
             "deduplicated": out.deduplicated,
         })),
     ))
+}
+
+async fn query_stream_events(
+    State(state): State<AppState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Json(query): Json<StreamQuery>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let res = query_stream(&state.broker, &ns, &stream, &query).await?;
+    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
 fn auth_err_to_response(err: &AuthError) -> Response {
