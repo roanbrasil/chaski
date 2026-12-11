@@ -1,6 +1,6 @@
 //! End-to-end HTTP test for Recurring Event Scheduler & Workflow Timers (`/admin/v1/schedules`).
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::time::Duration;
 
@@ -12,10 +12,11 @@ use tempfile::tempdir;
 #[tokio::test]
 async fn recurring_scheduler_http_api_auto_fires_pauses_triggers_and_deletes() {
     let dir = tempdir().unwrap();
-    let mut cfg = ServerConfig::default();
-    cfg.data_dir = dir.path().to_path_buf();
-    cfg.grpc_addr = "127.0.0.1:0".parse().unwrap();
-    cfg.http_addr = "127.0.0.1:0".parse().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let srv = spawn_server(cfg, async move {
