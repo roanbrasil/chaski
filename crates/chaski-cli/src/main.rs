@@ -110,6 +110,23 @@ enum Commands {
         #[command(subcommand)]
         action: ScheduleAction,
     },
+    /// Query and filter events in a stream with JSON payload predicates and `group_by`.
+    Query {
+        /// Stream name.
+        stream: String,
+        /// Filter by `event_type`.
+        #[arg(long)]
+        event_type: Option<String>,
+        /// Filter by sender.
+        #[arg(long)]
+        sender: Option<String>,
+        /// Optional `group_by` field (e.g. `event_type`, `payload.category`).
+        #[arg(long)]
+        group_by: Option<String>,
+        /// Maximum events to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -485,6 +502,33 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Schedule { action } => {
             handle_schedule_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Query {
+            stream,
+            event_type,
+            sender,
+            group_by,
+            limit,
+        } => {
+            let base = cli.http_endpoint.trim_end_matches('/');
+            let client = reqwest::Client::new();
+            let resp: serde_json::Value = client
+                .post(format!(
+                    "{base}/v1/namespaces/{}/streams/{stream}/query",
+                    cli.namespace
+                ))
+                .json(&serde_json::json!({
+                    "event_type": event_type,
+                    "sender": sender,
+                    "group_by": group_by,
+                    "limit": limit,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
     }
 
