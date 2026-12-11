@@ -13,8 +13,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{AgentRegistry, TaskManager};
 use chaski_core::{
-    Broker, BrokerError, ExecutionJournal, build_causation_graph, diff_event_traces, inspect_dlq,
-    now_ns, redrive_dlq, replay_stream,
+    Broker, BrokerError, ExecutionJournal, build_causation_graph, causation_graph_to_otlp_json,
+    diff_event_traces, export_stream_ndjson, inspect_dlq, now_ns, redrive_dlq, replay_stream,
 };
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::AiGateway;
@@ -77,6 +77,9 @@ pub fn build_obs_router(
             "/admin/v1/journal/{task_id}/steps/{step_key}",
             get(get_journal_step),
         )
+        .route("/admin/v1/traces/otlp", get(get_otlp_traces))
+        .route("/admin/v1/traces/otlp/push", post(push_otlp_traces))
+        .route("/admin/v1/audit/export", get(export_audit_ndjson))
         .with_state(state)
 }
 
@@ -512,6 +515,138 @@ async fn get_journal_step(
         )
             .into_response()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct OtlpQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    correlation_id: String,
+    #[serde(default)]
+    service_name: String,
+    #[serde(default = "default_otlp_limit")]
+    limit: usize,
+}
+
+const fn default_otlp_limit() -> usize {
+    500
+}
+
+async fn get_otlp_traces(
+    State(state): State<ObsState>,
+    Query(q): Query<OtlpQuery>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let task_filter = (!q.task_id.is_empty()).then_some(q.task_id.as_str());
+    let corr_filter = (!q.correlation_id.is_empty()).then_some(q.correlation_id.as_str());
+    let graph = build_causation_graph(
+        &state.broker,
+        &q.namespace,
+        task_filter,
+        corr_filter,
+        q.limit,
+    )
+    .await?;
+    let svc = if q.service_name.is_empty() {
+        "chaski-broker"
+    } else {
+        q.service_name.as_str()
+    };
+    Ok(Json(causation_graph_to_otlp_json(&graph, svc)))
+}
+
+#[derive(Debug, Deserialize)]
+struct OtlpPushBody {
+    endpoint: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    correlation_id: String,
+    #[serde(default)]
+    service_name: String,
+    #[serde(default = "default_otlp_limit")]
+    limit: usize,
+}
+
+async fn push_otlp_traces(
+    State(state): State<ObsState>,
+    Json(body): Json<OtlpPushBody>,
+) -> Result<Response, ObsHttpError> {
+    if !body.endpoint.starts_with("http://") && !body.endpoint.starts_with("https://") {
+        return Err(ObsHttpError(BrokerError::InvalidArgument(
+            "endpoint must start with http:// or https://".to_owned(),
+        )));
+    }
+    let task_filter = (!body.task_id.is_empty()).then_some(body.task_id.as_str());
+    let corr_filter = (!body.correlation_id.is_empty()).then_some(body.correlation_id.as_str());
+    let graph = build_causation_graph(
+        &state.broker,
+        &body.namespace,
+        task_filter,
+        corr_filter,
+        body.limit,
+    )
+    .await?;
+    let svc = if body.service_name.is_empty() {
+        "chaski-broker"
+    } else {
+        body.service_name.as_str()
+    };
+    let payload = causation_graph_to_otlp_json(&graph, svc);
+    let client = reqwest::Client::new();
+    match client.post(&body.endpoint).json(&payload).send().await {
+        Ok(resp) => {
+            let status_code = resp.status().as_u16();
+            Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "exported_spans": graph.nodes.len(),
+                    "endpoint": body.endpoint,
+                    "collector_status": status_code,
+                })),
+            )
+                .into_response())
+        }
+        Err(e) => Ok((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("OTLP push failed: {e}") })),
+        )
+            .into_response()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditExportQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default = "default_audit_stream")]
+    stream: String,
+    #[serde(default = "default_from_seq")]
+    from_seq: u64,
+    #[serde(default = "default_otlp_limit")]
+    limit: usize,
+}
+
+fn default_audit_stream() -> String {
+    "_sys.audit.llm".to_owned()
+}
+
+async fn export_audit_ndjson(
+    State(state): State<ObsState>,
+    Query(q): Query<AuditExportQuery>,
+) -> Result<Response, ObsHttpError> {
+    let ndjson =
+        export_stream_ndjson(&state.broker, &q.namespace, &q.stream, q.from_seq, q.limit).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        ndjson,
+    )
+        .into_response())
 }
 
 struct ObsHttpError(BrokerError);

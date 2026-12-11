@@ -259,6 +259,8 @@ struct PublishEventBody {
     #[serde(default)]
     causation_id: String,
     #[serde(default)]
+    traceparent: String,
+    #[serde(default)]
     headers: HashMap<String, String>,
     payload: serde_json::Value,
 }
@@ -289,6 +291,16 @@ async fn publish_event(
     let payload_bytes = serde_json::to_vec(&body.payload)
         .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())).into_response())?;
 
+    let traceparent = if body.traceparent.is_empty() {
+        headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        body.traceparent
+    };
+
     let mut env = CloudEventEnvelope {
         id: body.id,
         source: body.source,
@@ -298,6 +310,7 @@ async fn publish_event(
         task_id: body.task_id,
         correlation_id: body.correlation_id,
         causation_id: body.causation_id,
+        traceparent,
         headers: body.headers,
         payload: Bytes::from(payload_bytes),
         ..Default::default()
