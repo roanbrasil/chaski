@@ -13,8 +13,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{AgentRegistry, TaskManager};
 use chaski_core::{
-    Broker, BrokerError, build_causation_graph, diff_event_traces, inspect_dlq, now_ns,
-    redrive_dlq, replay_stream,
+    Broker, BrokerError, ExecutionJournal, build_causation_graph, diff_event_traces, inspect_dlq,
+    now_ns, redrive_dlq, replay_stream,
 };
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::AiGateway;
@@ -68,6 +68,14 @@ pub fn build_obs_router(
         .route(
             "/admin/v1/dlq/{ns}/{stream}/redrive",
             post(post_dlq_redrive),
+        )
+        .route(
+            "/admin/v1/journal/{task_id}/steps",
+            get(list_journal_steps).post(record_journal_step),
+        )
+        .route(
+            "/admin/v1/journal/{task_id}/steps/{step_key}",
+            get(get_journal_step),
         )
         .with_state(state)
 }
@@ -448,6 +456,62 @@ async fn post_dlq_redrive(
     )
     .await?;
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordStepBody {
+    step_key: String,
+    #[serde(default)]
+    input_event_id: String,
+    #[serde(default = "default_step_kind")]
+    kind: String,
+    result: Value,
+}
+
+fn default_step_kind() -> String {
+    "step".to_owned()
+}
+
+async fn record_journal_step(
+    State(state): State<ObsState>,
+    Path(task_id): Path<String>,
+    Json(body): Json<RecordStepBody>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let journal = ExecutionJournal::new(Arc::clone(&state.broker));
+    let step = journal
+        .record_step(
+            &task_id,
+            &body.step_key,
+            &body.input_event_id,
+            &body.kind,
+            body.result,
+        )
+        .await?;
+    Ok(Json(serde_json::to_value(step).unwrap_or_default()))
+}
+
+async fn list_journal_steps(
+    State(state): State<ObsState>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>, ObsHttpError> {
+    let journal = ExecutionJournal::new(Arc::clone(&state.broker));
+    let steps = journal.list_steps(&task_id).await?;
+    Ok(Json(json!({ "task_id": task_id, "steps": steps })))
+}
+
+async fn get_journal_step(
+    State(state): State<ObsState>,
+    Path((task_id, step_key)): Path<(String, String)>,
+) -> Result<Response, ObsHttpError> {
+    let journal = ExecutionJournal::new(Arc::clone(&state.broker));
+    match journal.get_step(&task_id, &step_key).await? {
+        Some(step) => Ok(Json(serde_json::to_value(step).unwrap_or_default()).into_response()),
+        None => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("step '{step_key}' not found for task '{task_id}'") })),
+        )
+            .into_response()),
+    }
 }
 
 struct ObsHttpError(BrokerError);

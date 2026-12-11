@@ -3,6 +3,8 @@
 pub mod broker;
 pub mod envelope;
 pub mod error;
+pub mod journal;
+pub mod key_shared;
 pub mod observability;
 
 pub use broker::{
@@ -11,6 +13,8 @@ pub use broker::{
 };
 pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, now_ns};
 pub use error::{BrokerError, BrokerResult};
+pub use journal::{ExecutionJournal, JournalStep};
+pub use key_shared::KeySharedDispatcher;
 pub use observability::{
     CausationEdge, CausationGraph, CausationNode, DlqEntry, EventDiffItem, RedriveReport,
     ReplayDiffReport, assemble_causation_graph, build_causation_graph, diff_event_traces,
