@@ -1,13 +1,144 @@
-//! Raft cluster status, leader election, and internal peer-to-peer RPC endpoints
-//! (`/admin/v1/cluster/*` and `/internal/raft/*`).
+//! Raft cluster status, leader election, internal peer-to-peer RPC endpoints
+//! (`/admin/v1/cluster/*` and `/internal/raft/*`), and real HTTP [`HttpRaftTransport`].
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chaski_log::{AppendEntriesRequest, RaftNode, RequestVoteRequest};
+use chaski_log::{
+    AppendEntriesRequest, AppendEntriesResponse, LogError, LogResult, NodeId, RaftNode,
+    RaftTransport, RequestVoteRequest, RequestVoteResponse,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::RwLock;
+
+/// Cluster topology configuration for multi-node HTTP Raft deployments.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    /// Local Raft node ID (default `1`).
+    pub node_id: NodeId,
+    /// Map of peer `NodeId -> HTTP base URL` (e.g. `{ 2: "http://127.0.0.1:8082" }`).
+    pub peers: BTreeMap<NodeId, String>,
+    /// If `true` and `peers` is empty, immediately self-elect on startup.
+    pub auto_elect_standalone: bool,
+}
+
+impl ClusterConfig {
+    /// Default single-node standalone configuration (node 1, self-elected leader).
+    #[must_use]
+    pub const fn standalone() -> Self {
+        Self {
+            node_id: 1,
+            peers: BTreeMap::new(),
+            auto_elect_standalone: true,
+        }
+    }
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self::standalone()
+    }
+}
+
+/// Real HTTP/JSON peer-to-peer [`RaftTransport`] calling `/internal/raft/{vote,append}`.
+#[derive(Debug)]
+pub struct HttpRaftTransport {
+    peers: RwLock<HashMap<NodeId, String>>,
+    client: reqwest::Client,
+}
+
+impl HttpRaftTransport {
+    /// Creates an [`HttpRaftTransport`] initialized with `peers` (`NodeId -> base_url`).
+    #[must_use]
+    pub fn new(peers: BTreeMap<NodeId, String>) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            peers: RwLock::new(peers.into_iter().collect()),
+            client,
+        }
+    }
+
+    /// Registers or updates the HTTP base URL for peer `node_id` (useful when peers bind `:0`).
+    pub async fn set_peer(&self, node_id: NodeId, base_url: impl Into<String>) {
+        self.peers
+            .write()
+            .await
+            .insert(node_id, base_url.into().trim_end_matches('/').to_owned());
+    }
+
+    async fn peer_url(&self, target: NodeId) -> LogResult<String> {
+        self.peers
+            .read()
+            .await
+            .get(&target)
+            .cloned()
+            .ok_or_else(|| LogError::Raft(format!("unknown Raft peer {target}")))
+    }
+}
+
+#[async_trait]
+impl RaftTransport for HttpRaftTransport {
+    async fn request_vote(
+        &self,
+        target: NodeId,
+        req: RequestVoteRequest,
+    ) -> LogResult<RequestVoteResponse> {
+        let base = self.peer_url(target).await?;
+        let resp = self
+            .client
+            .post(format!("{base}/internal/raft/vote"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| {
+                LogError::Raft(format!("HTTP RequestVote to peer {target} failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(LogError::Raft(format!(
+                "HTTP RequestVote to peer {target} returned {}",
+                resp.status()
+            )));
+        }
+        resp.json::<RequestVoteResponse>()
+            .await
+            .map_err(|e| LogError::Raft(format!("decode RequestVoteResponse from {target}: {e}")))
+    }
+
+    async fn append_entries(
+        &self,
+        target: NodeId,
+        req: AppendEntriesRequest,
+    ) -> LogResult<AppendEntriesResponse> {
+        let base = self.peer_url(target).await?;
+        let resp = self
+            .client
+            .post(format!("{base}/internal/raft/append"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| {
+                LogError::Raft(format!("HTTP AppendEntries to peer {target} failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            return Err(LogError::Raft(format!(
+                "HTTP AppendEntries to peer {target} returned {}",
+                resp.status()
+            )));
+        }
+        resp.json::<AppendEntriesResponse>()
+            .await
+            .map_err(|e| LogError::Raft(format!("decode AppendEntriesResponse from {target}: {e}")))
+    }
+}
 
 #[derive(Clone)]
 struct ClusterState {
