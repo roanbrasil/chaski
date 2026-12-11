@@ -11,6 +11,7 @@ pub mod http;
 pub mod ingest_http;
 pub mod mcp_http;
 pub mod obs_http;
+pub mod scheduler_http;
 pub mod schema_http;
 pub mod ui;
 
@@ -21,7 +22,7 @@ use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
 use chaski_auth::SecurityManager;
-use chaski_core::{Broker, now_ns};
+use chaski_core::{Broker, EventScheduler, now_ns};
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
     AiGateway, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
@@ -64,6 +65,8 @@ pub struct RunningServer {
     pub security: Arc<SecurityManager>,
     /// Local Raft consensus node (standalone 1-node leader by default; multi-node ready).
     pub raft_node: Arc<RaftNode>,
+    /// Durable recurring event scheduler & workflow timers (`_sys.timers`).
+    pub scheduler: Arc<EventScheduler>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -122,7 +125,10 @@ where
     ));
     let _ = raft_node.start_election().await;
 
+    let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
+
     spawn_timeout_watcher(&task_manager);
+    spawn_scheduler_loop(&scheduler);
 
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let grpc_addr = grpc_listener.local_addr()?;
@@ -150,6 +156,7 @@ where
     let a2a_for_task = Arc::clone(&a2a_gateway);
     let sec_for_task = Arc::clone(&security);
     let raft_for_task = Arc::clone(&raft_node);
+    let sched_for_task = Arc::clone(&scheduler);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -182,6 +189,7 @@ where
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(auth_http::build_auth_router(sec_for_task))
         .merge(cluster_http::build_cluster_router(raft_for_task))
+        .merge(scheduler_http::build_scheduler_router(sched_for_task))
         .merge(ingest_http::build_ingest_router(Arc::clone(
             &broker_for_task,
         )))
@@ -223,8 +231,24 @@ where
         a2a_gateway,
         security,
         raft_node,
+        scheduler,
         handle,
     })
+}
+
+fn spawn_scheduler_loop(scheduler: &Arc<EventScheduler>) {
+    let weak_sched = Arc::downgrade(scheduler);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(s) = weak_sched.upgrade() else {
+                break;
+            };
+            let _ = s.tick_once(now_ns()).await;
+        }
+    });
 }
 
 fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>) {

@@ -105,6 +105,44 @@ enum Commands {
         #[command(subcommand)]
         action: DlqAction,
     },
+    /// Manage recurring event schedules and workflow timers.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScheduleAction {
+    /// List recurring schedules.
+    List,
+    /// Create a recurring schedule.
+    Create {
+        /// Target stream.
+        stream: String,
+        /// Emitted event type.
+        event_type: String,
+        /// Cron or `@every` expression (e.g. `@every 30s`, `*/5 * * * *`).
+        #[arg(long)]
+        cron: Option<String>,
+        /// Fixed interval in milliseconds.
+        #[arg(long, default_value_t = 0)]
+        interval_ms: u64,
+        /// Optional JSON payload string.
+        #[arg(long, default_value = "{}")]
+        payload: String,
+        /// Optional max firing count.
+        #[arg(long)]
+        max_runs: Option<u64>,
+    },
+    /// Pause a schedule.
+    Pause { id: String },
+    /// Resume a paused schedule.
+    Resume { id: String },
+    /// Trigger an immediate firing of a schedule.
+    Trigger { id: String },
+    /// Delete a schedule.
+    Delete { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -444,8 +482,90 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
+
+        Commands::Schedule { action } => {
+            handle_schedule_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn handle_schedule_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: ScheduleAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        ScheduleAction::List => {
+            client
+                .get(format!("{base}/admin/v1/schedules?namespace={namespace}"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ScheduleAction::Create {
+            stream,
+            event_type,
+            cron,
+            interval_ms,
+            payload,
+            max_runs,
+        } => {
+            let parsed: serde_json::Value = serde_json::from_str(&payload)?;
+            client
+                .post(format!("{base}/admin/v1/schedules"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "stream": stream,
+                    "event_type": event_type,
+                    "cron": cron,
+                    "interval_ms": interval_ms,
+                    "payload": parsed,
+                    "max_runs": max_runs,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ScheduleAction::Pause { id } => {
+            client
+                .post(format!("{base}/admin/v1/schedules/{id}/pause"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ScheduleAction::Resume { id } => {
+            client
+                .post(format!("{base}/admin/v1/schedules/{id}/resume"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ScheduleAction::Trigger { id } => {
+            client
+                .post(format!("{base}/admin/v1/schedules/{id}/trigger"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ScheduleAction::Delete { id } => {
+            client
+                .delete(format!("{base}/admin/v1/schedules/{id}"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
