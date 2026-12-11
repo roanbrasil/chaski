@@ -1,0 +1,268 @@
+//! Long-term semantic vector memory store for AI agents (`VectorMemoryStore`).
+//!
+//! Stores textual memories scoped by `(namespace, agent_id, session_id)` with tags,
+//! metadata, and optional TTL expiration, enabling hybrid top-K semantic recall via
+//! cosine similarity.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use chaski_core::{normalize_namespace, now_ns};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::semantic::{DEFAULT_VECTOR_DIM, EmbedderFn, cosine_similarity, hash_embed};
+
+/// System audit stream where agent memory mutations are recorded.
+pub const MEMORY_AUDIT_STREAM: &str = "_sys.memory";
+
+/// Request to insert or update a long-term memory entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertMemoryRequest {
+    /// Optional caller-supplied ID; defaults to a `UUIDv7`.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Namespace (defaults to `"default"`).
+    #[serde(default)]
+    pub namespace: String,
+    /// Owning agent ID.
+    pub agent_id: String,
+    /// Optional conversation/session scope.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Natural-language memory text to embed and store.
+    pub content: String,
+    /// Optional searchable tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Arbitrary key-value metadata.
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    /// Optional TTL in milliseconds (0 or `None` = no expiration).
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+}
+
+/// Stored long-term memory record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    /// Unique memory ID.
+    pub id: String,
+    /// Namespace.
+    pub namespace: String,
+    /// Owning agent ID.
+    pub agent_id: String,
+    /// Optional session scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Stored text content.
+    pub content: String,
+    /// Attached tags.
+    pub tags: Vec<String>,
+    /// Metadata labels.
+    pub metadata: BTreeMap<String, String>,
+    /// Creation/update timestamp in nanoseconds.
+    pub created_at_ns: i64,
+    /// Optional expiration timestamp in nanoseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ns: Option<i64>,
+}
+
+/// Hybrid semantic + metadata search query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchQuery {
+    /// Namespace filter (defaults to `"default"`).
+    #[serde(default)]
+    pub namespace: String,
+    /// Optional agent ID filter.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Optional session ID filter.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Natural-language query text.
+    pub query: String,
+    /// All listed tags must be present on matching entries.
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    /// Maximum number of results to return (defaults to 5).
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    /// Minimum cosine similarity threshold (defaults to `0.05`).
+    #[serde(default = "default_min_sim")]
+    pub min_similarity: f32,
+}
+
+const fn default_top_k() -> usize {
+    5
+}
+
+const fn default_min_sim() -> f32 {
+    0.05
+}
+
+/// Single semantic search match with cosine similarity score.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchHit {
+    /// Matching memory entry.
+    pub entry: MemoryEntry,
+    /// Cosine similarity score in `[0.0, 1.0]`.
+    pub score: f32,
+}
+
+#[derive(Debug, Clone)]
+struct StoredMemory {
+    entry: MemoryEntry,
+    embedding: Vec<f32>,
+}
+
+/// Thread-safe, air-gap-ready long-term vector memory store for agents.
+pub struct VectorMemoryStore {
+    embedder: EmbedderFn,
+    entries: RwLock<HashMap<String, StoredMemory>>,
+}
+
+impl std::fmt::Debug for VectorMemoryStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VectorMemoryStore").finish_non_exhaustive()
+    }
+}
+
+impl Default for VectorMemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VectorMemoryStore {
+    /// Creates a [`VectorMemoryStore`] using the built-in offline n-gram feature embedder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            embedder: Arc::new(|text| hash_embed(text, DEFAULT_VECTOR_DIM)),
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a [`VectorMemoryStore`] with a custom embedding backend.
+    #[must_use]
+    pub fn with_embedder(embedder: EmbedderFn) -> Self {
+        Self {
+            embedder,
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Upserts a memory entry, computing its embedding vector.
+    pub async fn upsert(&self, req: UpsertMemoryRequest) -> MemoryEntry {
+        let now = now_ns();
+        let id = req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("mem-{}", Uuid::now_v7()));
+        let namespace = normalize_namespace(&req.namespace);
+        let expires_at_ns = req.ttl_ms.filter(|&ms| ms > 0).map(|ms| {
+            let ttl_ns = i64::try_from(ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+            now.saturating_add(ttl_ns)
+        });
+
+        let mut embed_text = req.content.clone();
+        if !req.tags.is_empty() {
+            embed_text.push(' ');
+            embed_text.push_str(&req.tags.join(" "));
+        }
+        let embedding = (self.embedder)(&embed_text);
+
+        let entry = MemoryEntry {
+            id: id.clone(),
+            namespace,
+            agent_id: req.agent_id,
+            session_id: req.session_id,
+            content: req.content,
+            tags: req.tags,
+            metadata: req.metadata,
+            created_at_ns: now,
+            expires_at_ns,
+        };
+
+        self.entries.write().await.insert(
+            id,
+            StoredMemory {
+                entry: entry.clone(),
+                embedding,
+            },
+        );
+        entry
+    }
+
+    /// Performs hybrid top-K semantic search filtered by namespace, agent/session scope,
+    /// required tags, and TTL validity at `current_ns`.
+    pub async fn search(&self, query: &MemorySearchQuery, current_ns: i64) -> Vec<MemorySearchHit> {
+        let ns = normalize_namespace(&query.namespace);
+        let qvec = (self.embedder)(&query.query);
+        let map = self.entries.read().await;
+
+        let mut hits: Vec<MemorySearchHit> = map
+            .values()
+            .filter(|stored| {
+                let e = &stored.entry;
+                if e.namespace != ns {
+                    return false;
+                }
+                if e.expires_at_ns.is_some_and(|exp| exp <= current_ns) {
+                    return false;
+                }
+                if let Some(aid) = &query.agent_id
+                    && e.agent_id != *aid
+                {
+                    return false;
+                }
+                if let Some(sid) = &query.session_id
+                    && e.session_id.as_deref() != Some(sid.as_str())
+                {
+                    return false;
+                }
+                query
+                    .required_tags
+                    .iter()
+                    .all(|tag| e.tags.iter().any(|t| t == tag))
+            })
+            .filter_map(|stored| {
+                let score = cosine_similarity(&qvec, &stored.embedding);
+                (score >= query.min_similarity).then(|| MemorySearchHit {
+                    entry: stored.entry.clone(),
+                    score,
+                })
+            })
+            .collect();
+
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(query.top_k.max(1));
+        hits
+    }
+
+    /// Retrieves a single memory entry by ID if present and not expired.
+    pub async fn get(&self, id: &str) -> Option<MemoryEntry> {
+        let now = now_ns();
+        self.entries
+            .read()
+            .await
+            .get(id)
+            .filter(|s| s.entry.expires_at_ns.is_none_or(|exp| exp > now))
+            .map(|s| s.entry.clone())
+    }
+
+    /// Deletes a memory entry by ID, returning `true` if it existed.
+    pub async fn delete(&self, id: &str) -> Option<MemoryEntry> {
+        self.entries.write().await.remove(id).map(|s| s.entry)
+    }
+
+    /// Removes all TTL-expired entries at `current_ns`, returning the number pruned.
+    pub async fn prune_expired(&self, current_ns: i64) -> usize {
+        let mut map = self.entries.write().await;
+        let before = map.len();
+        map.retain(|_, s| s.entry.expires_at_ns.is_none_or(|exp| exp > current_ns));
+        before.saturating_sub(map.len())
+    }
+}

@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod interceptors;
+pub mod memory;
 pub mod registry;
 pub mod semantic;
 pub mod state;
@@ -12,6 +13,10 @@ pub use error::{AgentError, AgentResult};
 pub use interceptors::{
     BudgetInterceptor, DeadlineInterceptor, Interceptor, InterceptorChain, InterceptorContext,
     LoopDetectionInterceptor, PiiAction, PiiPolicyInterceptor, RateLimitInterceptor,
+};
+pub use memory::{
+    MEMORY_AUDIT_STREAM, MemoryEntry, MemorySearchHit, MemorySearchQuery, UpsertMemoryRequest,
+    VectorMemoryStore,
 };
 pub use registry::{AgentCard, AgentRegistry, CapabilitySpec, RoutingStrategy, SemanticRouter};
 pub use semantic::{
