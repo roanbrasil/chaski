@@ -6,6 +6,7 @@ pub mod error;
 pub mod journal;
 pub mod key_shared;
 pub mod observability;
+pub mod scheduler;
 
 pub use broker::{
     Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, SchemaValidator, StreamSummary,
@@ -19,4 +20,8 @@ pub use observability::{
     CausationEdge, CausationGraph, CausationNode, DlqEntry, EventDiffItem, RedriveReport,
     ReplayDiffReport, assemble_causation_graph, build_causation_graph, diff_event_traces,
     inspect_dlq, redrive_dlq, replay_stream,
+};
+pub use scheduler::{
+    CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
+    TIMERS_AUDIT_STREAM, parse_schedule_expr,
 };
