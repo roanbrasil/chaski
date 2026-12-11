@@ -330,7 +330,98 @@ export const api = {
       }
     ),
   topology: () => reqJson<TopologyGraph>("/admin/v1/topology"),
+  listSchedules: (ns = "") =>
+    reqJson<{ schedules: ScheduleRecord[] }>(
+      `/admin/v1/schedules${ns ? `?namespace=${encodeURIComponent(ns)}` : ""}`
+    ),
+  createSchedule: (body: {
+    id?: string;
+    namespace?: string;
+    stream: string;
+    event_type: string;
+    cron?: string;
+    interval_ms?: number;
+    max_runs?: number;
+    payload?: unknown;
+  }) =>
+    reqJson<ScheduleRecord>("/admin/v1/schedules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  pauseSchedule: (id: string) =>
+    reqJson<ScheduleRecord>(`/admin/v1/schedules/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+    }),
+  resumeSchedule: (id: string) =>
+    reqJson<ScheduleRecord>(`/admin/v1/schedules/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    }),
+  triggerSchedule: (id: string) =>
+    reqJson<{ schedule_id: string; run_number: number; event_id: string; sequence: number }>(
+      `/admin/v1/schedules/${encodeURIComponent(id)}/trigger`,
+      { method: "POST" }
+    ),
+  deleteSchedule: (id: string) =>
+    reqJson<{ deleted: boolean }>(`/admin/v1/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  clusterStatus: () => reqJson<ClusterStatus>("/admin/v1/cluster/status"),
+  clusterElect: () => reqJson<ClusterStatus>("/admin/v1/cluster/elect", { method: "POST" }),
+  aiBurstStatus: () => reqJson<BurstSnapshot>("/admin/v1/ai/burst"),
+  routeSemantic: (intent: string, namespace = "default", min_similarity = 0.1) =>
+    reqJson<SemanticRouteResult>("/admin/v1/agents/route/semantic", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ namespace, intent, min_similarity }),
+    }),
+  listContracts: () => reqJson<{ contracts: ConsumerContract[] }>("/contracts"),
 };
+
+export interface ScheduleRecord {
+  id: string;
+  namespace: string;
+  stream: string;
+  event_type: string;
+  interval_ms: number;
+  cron?: string;
+  max_runs?: number;
+  paused: boolean;
+  run_count: number;
+  next_fire_at_ns: number;
+  last_fired_at_ns?: number;
+}
+
+export interface ClusterStatus {
+  node_id: number;
+  role: string;
+  current_term: number;
+  leader_id?: number;
+  commit_index: number;
+  last_log_index: number;
+  peers: number[];
+}
+
+export interface BurstSnapshot {
+  window_tokens: number;
+  max_tokens_per_window: number;
+  circuit_open: boolean;
+  shed_count: number;
+}
+
+export interface SemanticRouteResult {
+  intent: string;
+  selected_agent_id?: string | null;
+  min_similarity: number;
+  matches: { agent_id: string; score: number; capabilities: string[] }[];
+}
+
+export interface ConsumerContract {
+  consumer_id: string;
+  subject: string;
+  required_fields: string[];
+  description?: string;
+}
 
 export interface TopologyGraph {
   nodes: { id: string; kind: string; label: string; status: string }[];

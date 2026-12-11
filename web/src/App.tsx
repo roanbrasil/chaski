@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Clock,
   Database,
   FileCode2,
   Pause,
@@ -9,11 +10,13 @@ import {
   Radio,
   RefreshCw,
   Send,
+  Server,
   ShieldAlert,
   Sparkles,
   Trash2,
   Users,
 } from "lucide-react";
+import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
 import {
   api,
   AgentCard,
@@ -32,7 +35,7 @@ import {
   VirtualKeyRecord,
 } from "./api";
 
-type Page = "overview" | "streams" | "schemas" | "agents" | "ai" | "obs";
+type Page = "overview" | "streams" | "schemas" | "agents" | "ai" | "obs" | "schedules" | "ops";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -123,6 +126,18 @@ export default function App() {
           >
             <ShieldAlert size={16} /> Causation &amp; DLQ
           </button>
+          <button
+            className={page === "schedules" ? "active" : ""}
+            onClick={() => setPage("schedules")}
+          >
+            <Clock size={16} /> Schedules &amp; Timers
+          </button>
+          <button
+            className={page === "ops" ? "active" : ""}
+            onClick={() => setPage("ops")}
+          >
+            <Server size={16} /> Cluster, Burst &amp; CDC
+          </button>
         </nav>
 
         <div className="status-pill">
@@ -130,7 +145,7 @@ export default function App() {
             <span className={`dot ${online ? "ok" : "err"}`} />
             {online ? "Broker Online" : "Disconnected"}
           </span>
-          <span className="mono muted">v{overview?.version ?? "0.1.0"}</span>
+          <span className="mono muted">v{overview?.version ?? "0.2.0"}</span>
         </div>
       </aside>
 
@@ -153,6 +168,8 @@ export default function App() {
         {page === "agents" && <AgentsTasksView />}
         {page === "ai" && <AiGatewayView />}
         {page === "obs" && <ObservabilityView streams={streams} />}
+        {page === "schedules" && <SchedulesView />}
+        {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>
   );
