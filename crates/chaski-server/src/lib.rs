@@ -20,12 +20,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chaski_agents::{AgentRegistry, KvStore, ObjectStore, TaskManager};
+use chaski_agents::{AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, TaskManager};
 use chaski_auth::SecurityManager;
 use chaski_core::{Broker, EventScheduler, now_ns};
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
-    AiGateway, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
+    AiGateway, InMemorySemanticCache, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
     PromptInjectionGuardrail,
 };
 use chaski_gateway_mcp::McpGateway;
@@ -98,6 +98,9 @@ where
     broker.set_schema_validator(validator).await;
 
     let agent_registry = Arc::new(AgentRegistry::new());
+    agent_registry
+        .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
+        .await;
     let task_manager = Arc::new(TaskManager::new());
     let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
@@ -281,6 +284,9 @@ async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
         .await;
     ai_gateway
         .add_post_guardrail(Arc::new(JsonOutputGuardrail))
+        .await;
+    ai_gateway
+        .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
         .await;
     ai_gateway
 }

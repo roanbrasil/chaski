@@ -5,6 +5,7 @@ pub mod error;
 pub mod gateway;
 pub mod guardrails;
 pub mod provider;
+pub mod semantic_cache;
 pub mod types;
 
 pub use burst::{PriorityLane, TokenBurnSnapshot, TokenStormConfig, TokenStormLimiter};
@@ -16,6 +17,9 @@ pub use guardrails::{
 };
 pub use provider::{
     AnthropicProvider, LlmProvider, MockEchoProvider, OllamaProvider, OpenAiCompatProvider,
+};
+pub use semantic_cache::{
+    CacheEmbedderFn, DEFAULT_CACHE_VECTOR_DIM, InMemorySemanticCache, SemanticCacheStats,
 };
 pub use types::{
     CallContext, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,

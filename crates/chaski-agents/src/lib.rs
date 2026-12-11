@@ -4,6 +4,7 @@
 pub mod error;
 pub mod interceptors;
 pub mod registry;
+pub mod semantic;
 pub mod state;
 pub mod tasks;
 
@@ -13,6 +14,10 @@ pub use interceptors::{
     LoopDetectionInterceptor, PiiAction, PiiPolicyInterceptor, RateLimitInterceptor,
 };
 pub use registry::{AgentCard, AgentRegistry, CapabilitySpec, RoutingStrategy, SemanticRouter};
+pub use semantic::{
+    CosineSemanticRouter, DEFAULT_VECTOR_DIM, EmbedderFn, SemanticRouteMatch, cosine_similarity,
+    hash_embed,
+};
 pub use state::{KvEntry, KvStore, ObjectStore};
 pub use tasks::{
     ApprovalRequest, ApprovalStatus, SteeringSignal, TaskArtifact, TaskManager, TaskRecord,
