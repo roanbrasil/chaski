@@ -17,6 +17,7 @@ use tokio::sync::RwLock;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::burst::{TokenBurnSnapshot, TokenStormConfig, TokenStormLimiter};
 use crate::error::{GatewayError, GatewayResult};
 use crate::guardrails::{PostCallGuardrail, PreCallGuardrail};
 use crate::provider::LlmProvider;
@@ -117,6 +118,7 @@ pub struct AiGateway {
     stats_tokens: RwLock<u64>,
     stats_cost_micros: RwLock<u64>,
     recent_audits: RwLock<Vec<LlmAuditEvent>>,
+    storm_limiter: TokenStormLimiter,
 }
 
 impl std::fmt::Debug for AiGateway {
@@ -153,7 +155,18 @@ impl AiGateway {
             stats_tokens: RwLock::new(0),
             stats_cost_micros: RwLock::new(0),
             recent_audits: RwLock::new(Vec::new()),
+            storm_limiter: TokenStormLimiter::default(),
         }
+    }
+
+    /// Configures the Token-Storm Burst Circuit Breaker thresholds at runtime.
+    pub async fn configure_token_storm(&self, config: TokenStormConfig) {
+        self.storm_limiter.configure(config).await;
+    }
+
+    /// Returns a live [`TokenBurnSnapshot`] from the Token-Storm Burst Circuit Breaker.
+    pub async fn token_storm_snapshot(&self) -> TokenBurnSnapshot {
+        self.storm_limiter.snapshot().await
     }
 
     /// Registers an [`LlmProvider`] and automatically adds it to routes for its advertised models.
@@ -288,6 +301,11 @@ impl AiGateway {
     ) -> GatewayResult<ChatCompletionResponse> {
         let started = Instant::now();
         let estimated_reservation_micros = 500u64; // $0.0005 upfront reservation
+
+        // 0. Token-Storm Burst Circuit Breaker (priority-lane load shedding)
+        if let Err(reason) = self.storm_limiter.check_admission(ctx.priority).await {
+            return Err(GatewayError::RateLimited(reason));
+        }
 
         // 1. Virtual key verification + rate limit + upfront budget reservation
         let reserved_key_hash = self
@@ -455,6 +473,9 @@ impl AiGateway {
             cost_micros,
         )
         .await;
+        self.storm_limiter
+            .record_tokens(resp.usage.total_tokens)
+            .await;
 
         // 7. Populate caches
         if let Some(ck) = cache_key {

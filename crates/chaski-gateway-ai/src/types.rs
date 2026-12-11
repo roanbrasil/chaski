@@ -177,6 +177,8 @@ pub struct CallContext {
     pub task_id: String,
     /// W3C `traceparent` for distributed tracing.
     pub traceparent: String,
+    /// Priority lane (`X-Chaski-Priority`: `high`, `normal`, `low`).
+    pub priority: crate::burst::PriorityLane,
 }
 
 /// Metadata event appended to `_sys.audit.llm` for every AI Gateway call.
