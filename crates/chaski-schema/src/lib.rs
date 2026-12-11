@@ -1,6 +1,7 @@
 //! Pluggable contract-first Schema Registry (JSON Schema, Avro, Protobuf) for Chaski.
 
 pub mod avro_format;
+pub mod cdc;
 pub mod error;
 pub mod format;
 pub mod json_format;
@@ -9,6 +10,10 @@ pub mod registry;
 pub mod types;
 
 pub use avro_format::AvroSchemaFormat;
+pub use cdc::{
+    CdcRegistry, ConsumerContract, ConsumerContractReport, Upcaster, UpcasterPipeline,
+    register_tool_schema,
+};
 pub use error::{SchemaError, SchemaResult};
 pub use format::SchemaFormat;
 pub use json_format::JsonSchemaFormat;

@@ -9,18 +9,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_schema::{
-    CompatibilityMode, ContractMetadata, SchemaError, SchemaReference, SchemaRegistry, SchemaType,
+    CdcRegistry, CompatibilityMode, ConsumerContract, ContractMetadata, SchemaError,
+    SchemaReference, SchemaRegistry, SchemaType, register_tool_schema,
 };
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 struct SchemaState {
     registry: Arc<SchemaRegistry>,
+    cdc: Arc<CdcRegistry>,
 }
 
 /// Builds the Confluent-compatible Schema Registry router.
 pub fn build_schema_router(registry: Arc<SchemaRegistry>) -> Router {
-    let state = SchemaState { registry };
+    let state = SchemaState {
+        registry,
+        cdc: Arc::new(CdcRegistry::new()),
+    };
 
     Router::new()
         .route("/subjects", get(list_subjects))
@@ -37,6 +42,15 @@ pub fn build_schema_router(registry: Arc<SchemaRegistry>) -> Router {
             "/subjects/{subject}/metadata",
             get(get_metadata).put(put_metadata),
         )
+        .route(
+            "/subjects/{subject}/consumers",
+            get(list_consumers).post(register_consumer),
+        )
+        .route(
+            "/subjects/{subject}/consumers/verify",
+            post(verify_consumers),
+        )
+        .route("/tools/{tool_name}/schemas", post(register_tool))
         .route("/schemas/ids/{id}", get(get_schema_by_id))
         .route("/config", get(get_global_config).put(put_global_config))
         .route(
@@ -260,6 +274,77 @@ async fn put_metadata(
 }
 
 struct SchemaHttpError(SchemaError);
+
+async fn list_consumers(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+) -> Json<serde_json::Value> {
+    let contracts = state.cdc.list_for_subject(&subject);
+    Json(serde_json::json!({ "subject": subject, "consumers": contracts }))
+}
+
+async fn register_consumer(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Json(mut contract): Json<ConsumerContract>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    contract.subject = subject;
+    let out = serde_json::to_value(&contract).unwrap_or_default();
+    state.cdc.register(contract);
+    (StatusCode::CREATED, Json(out))
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyCdcBody {
+    schema: String,
+}
+
+async fn verify_consumers(
+    State(state): State<SchemaState>,
+    Path(subject): Path<String>,
+    Json(body): Json<VerifyCdcBody>,
+) -> Result<Json<serde_json::Value>, SchemaHttpError> {
+    let reports = state
+        .cdc
+        .verify_candidate_json_schema(&subject, &body.schema)?;
+    let all_passed = reports.iter().all(|r| r.passed);
+    Ok(Json(serde_json::json!({
+        "subject": subject,
+        "all_passed": all_passed,
+        "consumers": reports,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterToolBody {
+    input_schema: String,
+    #[serde(default)]
+    output_schema: Option<String>,
+    #[serde(default)]
+    owner: String,
+}
+
+async fn register_tool(
+    State(state): State<SchemaState>,
+    Path(tool_name): Path<String>,
+    Json(body): Json<RegisterToolBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), SchemaHttpError> {
+    let (inp, out) = register_tool_schema(
+        &state.registry,
+        &tool_name,
+        &body.input_schema,
+        body.output_schema.as_deref(),
+        &body.owner,
+    )?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "tool": tool_name,
+            "input": inp,
+            "output": out,
+        })),
+    ))
+}
 
 impl From<SchemaError> for SchemaHttpError {
     fn from(err: SchemaError) -> Self {
