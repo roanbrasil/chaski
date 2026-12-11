@@ -419,6 +419,7 @@ pub struct MockEchoProvider {
     name: String,
     models: Vec<String>,
     fail_always: bool,
+    malformed_json: bool,
 }
 
 impl MockEchoProvider {
@@ -429,6 +430,7 @@ impl MockEchoProvider {
             name: name.into(),
             models,
             fail_always: false,
+            malformed_json: false,
         }
     }
 
@@ -439,7 +441,16 @@ impl MockEchoProvider {
             name: name.into(),
             models,
             fail_always: true,
+            malformed_json: false,
         }
+    }
+
+    /// Configures this mock provider to intentionally return malformed non-JSON text
+    /// even when `response_format: json_object` is requested (for chaos/guardrail testing).
+    #[must_use]
+    pub const fn with_malformed_json(mut self) -> Self {
+        self.malformed_json = true;
+        self
     }
 }
 
@@ -478,7 +489,7 @@ impl LlmProvider for MockEchoProvider {
             .and_then(|v| v.as_str())
             == Some("json_object");
 
-        let reply = if want_json {
+        let reply = if want_json && !self.malformed_json {
             serde_json::json!({
                 "provider": self.name,
                 "model": req.model,
