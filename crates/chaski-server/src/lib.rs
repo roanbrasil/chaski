@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tracing::info;
 
+pub use cluster_http::{ClusterConfig, HttpRaftTransport};
 pub use config::ServerConfig;
 use grpc::{GrpcAdminService, GrpcBrokerService};
 
@@ -68,6 +69,8 @@ pub struct RunningServer {
     pub security: Arc<SecurityManager>,
     /// Local Raft consensus node (standalone 1-node leader by default; multi-node ready).
     pub raft_node: Arc<RaftNode>,
+    /// HTTP Raft peer transport when running in multi-node cluster mode.
+    pub raft_transport: Option<Arc<HttpRaftTransport>>,
     /// Durable recurring event scheduler & workflow timers (`_sys.timers`).
     pub scheduler: Arc<EventScheduler>,
     /// Long-term vector memory store for AI agents (`_sys.memory`).
@@ -88,12 +91,27 @@ where
     running.handle.await?
 }
 
-/// Spawns both gRPC and HTTP/SSE/WS servers in the background, returning their bound addresses.
+/// Spawns both gRPC and HTTP/SSE/WS servers in standalone mode, returning their bound addresses.
+///
+/// # Errors
+/// Returns an error if storage cannot be opened or listeners fail to bind.
+pub async fn spawn_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<RunningServer>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_server_with_cluster(config, ClusterConfig::standalone(), shutdown).await
+}
+
+/// Spawns both gRPC and HTTP/SSE/WS servers with explicit Raft cluster peer configuration.
 ///
 /// # Errors
 /// Returns an error if storage cannot be opened or listeners fail to bind.
 #[allow(clippy::too_many_lines)]
-pub async fn spawn_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<RunningServer>
+pub async fn spawn_server_with_cluster<F>(
+    config: ServerConfig,
+    cluster: ClusterConfig,
+    shutdown: F,
+) -> anyhow::Result<RunningServer>
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -125,13 +143,28 @@ where
     ));
     let security = Arc::new(SecurityManager::new(Arc::clone(&broker), false));
     let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
-    let raft_node = Arc::new(RaftNode::new(
-        1,
-        Vec::new(),
-        raft_store,
-        Arc::new(SingleNodeTransport),
-    ));
-    let _ = raft_node.start_election().await;
+    let (raft_node, raft_transport) = if cluster.peers.is_empty() {
+        let node = Arc::new(RaftNode::new(
+            cluster.node_id,
+            Vec::new(),
+            raft_store,
+            Arc::new(SingleNodeTransport),
+        ));
+        if cluster.auto_elect_standalone {
+            let _ = node.start_election().await;
+        }
+        (node, None)
+    } else {
+        let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
+        let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
+        let node = Arc::new(RaftNode::new(
+            cluster.node_id,
+            peer_ids,
+            raft_store,
+            transport.clone(),
+        ));
+        (node, Some(transport))
+    };
 
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
     let memory_store = Arc::new(VectorMemoryStore::new());
@@ -245,6 +278,7 @@ where
         a2a_gateway,
         security,
         raft_node,
+        raft_transport,
         scheduler,
         memory_store,
         handle,
