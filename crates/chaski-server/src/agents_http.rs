@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{
-    AgentCard, AgentError, AgentRegistry, KvStore, ObjectStore, RoutingStrategy, TaskManager,
-    TaskState,
+    AgentCard, AgentError, AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore,
+    RoutingStrategy, TaskManager, TaskState,
 };
 use chaski_core::now_ns;
 use serde::Deserialize;
@@ -48,6 +48,10 @@ pub fn build_agents_router(
             post(agent_heartbeat),
         )
         .route("/admin/v1/agents/route", post(route_capability))
+        .route(
+            "/admin/v1/agents/route/semantic",
+            post(route_semantic_intent),
+        )
         .route("/admin/v1/tasks", get(list_tasks).post(submit_task))
         .route("/admin/v1/tasks/{task_id}", get(get_task))
         .route(
@@ -161,6 +165,45 @@ async fn route_capability(
         )
         .await?;
     Ok(Json(card))
+}
+
+#[derive(Debug, Deserialize)]
+struct SemanticRouteBody {
+    #[serde(default)]
+    namespace: String,
+    intent: String,
+    #[serde(default = "default_min_similarity")]
+    min_similarity: f32,
+}
+
+const fn default_min_similarity() -> f32 {
+    0.15
+}
+
+async fn route_semantic_intent(
+    State(state): State<AgentsState>,
+    Json(body): Json<SemanticRouteBody>,
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let now = now_ns();
+    let candidates: Vec<AgentCard> = state
+        .registry
+        .list(&body.namespace)
+        .await
+        .into_iter()
+        .filter(|c| c.is_healthy(now) && c.has_capacity())
+        .collect();
+    let router = CosineSemanticRouter::new(body.min_similarity);
+    let ranked = router.rank_candidates(&body.intent, &candidates);
+    let selected = ranked
+        .iter()
+        .find(|m| m.score >= body.min_similarity)
+        .map(|m| m.agent_id.clone());
+    Ok(Json(serde_json::json!({
+        "intent": body.intent,
+        "selected_agent_id": selected,
+        "min_similarity": body.min_similarity,
+        "matches": ranked,
+    })))
 }
 
 // --- Tasks & HITL ---
