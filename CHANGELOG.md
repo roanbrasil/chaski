@@ -5,6 +5,21 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- **Recurring Event Scheduler & Cron Workflow Timers (`chaski-core`, `chaski-server`, `chaski-cli`)**
+  - `EventScheduler` with lightweight cron/interval expression parser (`@every <N><ms|s|m|h>`, `@minutely`/`@hourly`/`@daily`, `*/N * * * *`), deterministic run IDs, missed-fire coalescing, `max_runs` auto-pause, and `_sys.timers` audit stream.
+  - REST API (`/admin/v1/schedules/*`) and CLI (`chaski schedule {list,create,pause,resume,trigger,delete}`).
+- **Vector Semantic Routing & In-Memory Semantic Cache (`chaski-agents`, `chaski-gateway-ai`)**
+  - Air-gap-ready `CosineSemanticRouter` (L2-normalized word unigram + character trigram feature hashing + pluggable `EmbedderFn`) wired into `AgentRegistry` and exposed via `POST /admin/v1/agents/route/semantic`.
+  - `InMemorySemanticCache` with cosine similarity threshold, TTL, capacity cap, and hit/miss stats wired into `AiGateway`.
+- **OpenTelemetry OTLP/HTTP Trace Exporter & NDJSON Audit Export (`chaski-core`, `chaski-server`)**
+  - `causation_graph_to_otlp_json` (`opentelemetry.proto.trace.v1.TracesData`) + W3C `traceparent` propagation on HTTP publish.
+  - Endpoints `GET /admin/v1/traces/otlp`, `POST /admin/v1/traces/otlp/push`, and `GET /admin/v1/audit/export` (`application/x-ndjson`).
+- **Web Console v2 (`web/`)**
+  - Added **Schedules & Timers** and **Cluster, Burst & CDC** control plane tabs (Raft node status/election, AI Token-Storm Burst telemetry, Semantic Intent Router Lab, CDC viewer, and OTLP/NDJSON export links) rebuilt into the single-binary `web/dist/index.html` bundle.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

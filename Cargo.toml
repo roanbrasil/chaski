@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -56,17 +56,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 twox-hash = { version = "2.1", features = ["xxhash3_64"] }
 uuid = { version = "1.29", features = ["v7", "serde"] }
 
-chaski-proto = { version = "0.2.0", path = "crates/chaski-proto" }
-chaski-log = { version = "0.2.0", path = "crates/chaski-log" }
-chaski-core = { version = "0.2.0", path = "crates/chaski-core" }
-chaski-schema = { version = "0.2.0", path = "crates/chaski-schema" }
-chaski-agents = { version = "0.2.0", path = "crates/chaski-agents" }
-chaski-auth = { version = "0.2.0", path = "crates/chaski-auth" }
-chaski-gateway-a2a = { version = "0.2.0", path = "crates/chaski-gateway-a2a" }
-chaski-gateway-ai = { version = "0.2.0", path = "crates/chaski-gateway-ai" }
-chaski-gateway-mcp = { version = "0.2.0", path = "crates/chaski-gateway-mcp" }
-chaski-server = { version = "0.2.0", path = "crates/chaski-server" }
-chaski-client = { version = "0.2.0", path = "crates/chaski-client" }
+chaski-proto = { version = "0.3.0", path = "crates/chaski-proto" }
+chaski-log = { version = "0.3.0", path = "crates/chaski-log" }
+chaski-core = { version = "0.3.0", path = "crates/chaski-core" }
+chaski-schema = { version = "0.3.0", path = "crates/chaski-schema" }
+chaski-agents = { version = "0.3.0", path = "crates/chaski-agents" }
+chaski-auth = { version = "0.3.0", path = "crates/chaski-auth" }
+chaski-gateway-a2a = { version = "0.3.0", path = "crates/chaski-gateway-a2a" }
+chaski-gateway-ai = { version = "0.3.0", path = "crates/chaski-gateway-ai" }
+chaski-gateway-mcp = { version = "0.3.0", path = "crates/chaski-gateway-mcp" }
+chaski-server = { version = "0.3.0", path = "crates/chaski-server" }
+chaski-client = { version = "0.3.0", path = "crates/chaski-client" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
