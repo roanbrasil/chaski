@@ -13,6 +13,7 @@ use chaski_log::{
     MetaStore, StoredRecord, StreamConfig, StreamId, StreamMetadata,
 };
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
+use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, broadcast, mpsc};
 use tracing::{debug, warn};
 use twox_hash::XxHash3_64;
@@ -390,8 +391,16 @@ impl Broker {
             }
         }
 
-        // Idempotent publish check.
+        // Idempotent publish check with payload SHA-256 conflict guard.
+        let payload_sha256 = sha256_hex(&event.payload);
         if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
+            if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
+                return Err(BrokerError::IdempotencyConflict {
+                    message_id,
+                    expected_sha256: existing.payload_sha256,
+                    actual_sha256: payload_sha256,
+                });
+            }
             return Ok(PublishOutcome {
                 message_id,
                 partition: existing.partition,
@@ -436,10 +445,11 @@ impl Broker {
         self.meta.put_idempotency(
             &id,
             &message_id,
-            chaski_log::IdempotencyRecord {
+            &chaski_log::IdempotencyRecord {
                 partition,
                 sequence: receipt.first_sequence,
                 timestamp_ns: receipt.timestamp_ns,
+                payload_sha256,
             },
         )?;
 
@@ -463,6 +473,7 @@ impl Broker {
             };
             let key_str = String::from_utf8_lossy(&item.key);
             let partition = self.select_partition(&key_str, meta.config.partitions);
+            let payload_sha256 = sha256_hex(&item.payload);
             let rec = LogRecord {
                 key: Bytes::from(item.key),
                 headers: Bytes::from(item.headers),
@@ -478,10 +489,11 @@ impl Broker {
             self.meta.put_idempotency(
                 &id,
                 &item.id,
-                chaski_log::IdempotencyRecord {
+                &chaski_log::IdempotencyRecord {
                     partition,
                     sequence: receipt.first_sequence,
                     timestamp_ns: receipt.timestamp_ns,
+                    payload_sha256,
                 },
             )?;
             self.notify_stream(&id).await;
@@ -1197,4 +1209,14 @@ impl Broker {
 
         Ok(out_rx)
     }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

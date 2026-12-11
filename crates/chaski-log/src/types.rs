@@ -203,7 +203,7 @@ pub struct PartitionStats {
 }
 
 /// Persisted idempotency entry mapping `(stream, message_id)` to its original receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdempotencyRecord {
     /// Partition where the original message was stored.
     pub partition: u32,
@@ -211,6 +211,9 @@ pub struct IdempotencyRecord {
     pub sequence: u64,
     /// Original commit timestamp in nanoseconds.
     pub timestamp_ns: i64,
+    /// SHA-256 hex digest of the original payload bytes (prevents mismatched argument reuse).
+    #[serde(default)]
+    pub payload_sha256: String,
 }
 
 /// In-flight delivery tracked for a durable consumer group.

@@ -483,7 +483,9 @@ impl IntoResponse for HttpError {
             BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
                 StatusCode::NOT_FOUND
             }
-            BrokerError::StreamAlreadyExists { .. } => StatusCode::CONFLICT,
+            BrokerError::StreamAlreadyExists { .. } | BrokerError::IdempotencyConflict { .. } => {
+                StatusCode::CONFLICT
+            }
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,

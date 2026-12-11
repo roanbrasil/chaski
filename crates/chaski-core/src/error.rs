@@ -49,4 +49,17 @@ pub enum BrokerError {
     /// Message payload failed broker-side schema validation.
     #[error("schema validation failed: {0}")]
     SchemaValidation(String),
+
+    /// Idempotency key was reused with a different payload (`409 Conflict`).
+    #[error(
+        "idempotency conflict for message_id '{message_id}': payload_sha256 mismatch (expected {expected_sha256}, got {actual_sha256})"
+    )]
+    IdempotencyConflict {
+        /// Reused message ID.
+        message_id: String,
+        /// SHA-256 of the originally committed payload.
+        expected_sha256: String,
+        /// SHA-256 of the conflicting payload.
+        actual_sha256: String,
+    },
 }

@@ -508,7 +508,9 @@ fn map_broker_err(err: BrokerError) -> Status {
         BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
             Status::not_found(err.to_string())
         }
-        BrokerError::StreamAlreadyExists { .. } => Status::already_exists(err.to_string()),
+        BrokerError::StreamAlreadyExists { .. } | BrokerError::IdempotencyConflict { .. } => {
+            Status::already_exists(err.to_string())
+        }
         BrokerError::InvalidArgument(_) | BrokerError::SchemaValidation(_) => {
             Status::invalid_argument(err.to_string())
         }

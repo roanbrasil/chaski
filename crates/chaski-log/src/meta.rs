@@ -217,10 +217,10 @@ impl MetaStore {
         &self,
         stream: &StreamId,
         message_id: &str,
-        record: IdempotencyRecord,
+        record: &IdempotencyRecord,
     ) -> LogResult<()> {
         let key = format!("{}/{message_id}", stream.key());
-        let encoded = serde_json::to_string(&record)?;
+        let encoded = serde_json::to_string(record)?;
         let write_txn = self
             .db
             .begin_write()
