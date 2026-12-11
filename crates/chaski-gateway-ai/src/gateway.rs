@@ -253,6 +253,56 @@ impl AiGateway {
         self.keys.read().await.values().cloned().collect()
     }
 
+    /// Atomically reserves estimated budget (`Reserve -> Settle` saga) for a virtual key.
+    /// Returns the hashed key handle to pass to [`Self::settle_budget`] or [`Self::release_budget`].
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::UnauthorizedKey`] if the key is invalid/inactive, or
+    /// [`GatewayError::BudgetExceeded`] if `spent + reserved + reserve_micros > max_cost_usd_micros`.
+    pub async fn reserve_budget(
+        &self,
+        raw_virtual_key: &str,
+        reserve_micros: u64,
+    ) -> GatewayResult<String> {
+        let hash = sha256_hex(raw_virtual_key.as_bytes());
+        let mut keys = self.keys.write().await;
+        let rec = keys.get_mut(&hash).ok_or(GatewayError::UnauthorizedKey)?;
+        if !rec.active {
+            return Err(GatewayError::UnauthorizedKey);
+        }
+        if rec.max_cost_usd_micros > 0 {
+            let projected = rec
+                .spent_cost_usd_micros
+                .saturating_add(rec.reserved_cost_usd_micros)
+                .saturating_add(reserve_micros);
+            if projected > rec.max_cost_usd_micros {
+                return Err(GatewayError::BudgetExceeded(format!(
+                    "agent '{}' budget {} micros exceeded (spent={}, reserved={}, requested={})",
+                    rec.agent_id,
+                    rec.max_cost_usd_micros,
+                    rec.spent_cost_usd_micros,
+                    rec.reserved_cost_usd_micros,
+                    reserve_micros
+                )));
+            }
+            rec.reserved_cost_usd_micros =
+                rec.reserved_cost_usd_micros.saturating_add(reserve_micros);
+        }
+        Ok(hash)
+    }
+
+    /// Settles a previous budget reservation with the actual incurred cost.
+    pub async fn settle_budget(&self, key_hash: &str, reserved_micros: u64, actual_micros: u64) {
+        self.settle_reservation(Some(key_hash), reserved_micros, actual_micros)
+            .await;
+    }
+
+    /// Releases (compensates) a previous budget reservation when a call fails or is aborted.
+    pub async fn release_budget(&self, key_hash: &str, reserved_micros: u64) {
+        self.release_reservation(Some(key_hash), reserved_micros)
+            .await;
+    }
+
     /// Lists all advertised model names/aliases.
     pub async fn list_models(&self) -> Vec<String> {
         let mut models: Vec<String> = self.routes.read().await.keys().cloned().collect();
