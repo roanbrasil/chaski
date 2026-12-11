@@ -8,6 +8,7 @@ pub mod cluster_http;
 pub mod config;
 pub mod grpc;
 pub mod http;
+pub mod ingest_http;
 pub mod mcp_http;
 pub mod obs_http;
 pub mod schema_http;
@@ -181,6 +182,9 @@ where
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(auth_http::build_auth_router(sec_for_task))
         .merge(cluster_http::build_cluster_router(raft_for_task))
+        .merge(ingest_http::build_ingest_router(Arc::clone(
+            &broker_for_task,
+        )))
         .merge(obs_http::build_obs_router(
             Arc::clone(&broker_for_task),
             schema_for_task,

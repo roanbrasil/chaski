@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_gateway_ai::{
-    AiGateway, CallContext, ChatCompletionRequest, EmbeddingRequest, GatewayError,
+    AiGateway, CallContext, ChatCompletionRequest, EmbeddingRequest, GatewayError, PriorityLane,
+    TokenStormConfig,
 };
 use futures::stream;
 use serde::Deserialize;
@@ -30,6 +31,7 @@ pub fn build_ai_router(gateway: Arc<AiGateway>) -> Router {
         .route("/ai/v1/models", get(list_models))
         .route("/admin/v1/ai/stats", get(gateway_stats))
         .route("/admin/v1/ai/keys", get(list_keys).post(create_key))
+        .route("/admin/v1/ai/burst", get(get_burst).post(configure_burst))
         .with_state(state)
 }
 
@@ -64,6 +66,11 @@ fn extract_context(headers: &HeaderMap) -> CallContext {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let priority = headers
+        .get("x-chaski-priority")
+        .and_then(|v| v.to_str().ok())
+        .map(PriorityLane::from_header)
+        .unwrap_or_default();
 
     CallContext {
         virtual_key,
@@ -71,6 +78,7 @@ fn extract_context(headers: &HeaderMap) -> CallContext {
         namespace,
         task_id,
         traceparent,
+        priority,
     }
 }
 
@@ -142,6 +150,20 @@ async fn list_models(State(state): State<AiState>) -> Json<serde_json::Value> {
 async fn gateway_stats(State(state): State<AiState>) -> Json<serde_json::Value> {
     let snapshot = state.gateway.stats().await;
     Json(serde_json::to_value(snapshot).unwrap_or_default())
+}
+
+async fn get_burst(State(state): State<AiState>) -> Json<serde_json::Value> {
+    let snap = state.gateway.token_storm_snapshot().await;
+    Json(serde_json::to_value(snap).unwrap_or_default())
+}
+
+async fn configure_burst(
+    State(state): State<AiState>,
+    Json(cfg): Json<TokenStormConfig>,
+) -> Json<serde_json::Value> {
+    state.gateway.configure_token_storm(cfg).await;
+    let snap = state.gateway.token_storm_snapshot().await;
+    Json(serde_json::to_value(snap).unwrap_or_default())
 }
 
 async fn list_keys(State(state): State<AiState>) -> Json<serde_json::Value> {

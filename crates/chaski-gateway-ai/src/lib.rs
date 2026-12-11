@@ -1,11 +1,13 @@
 //! Built-in OpenAI-compatible AI Gateway for Chaski.
 
+pub mod burst;
 pub mod error;
 pub mod gateway;
 pub mod guardrails;
 pub mod provider;
 pub mod types;
 
+pub use burst::{PriorityLane, TokenBurnSnapshot, TokenStormConfig, TokenStormLimiter};
 pub use error::{GatewayError, GatewayResult};
 pub use gateway::{AiGateway, GatewayStats, ProviderHealth, SemanticCache};
 pub use guardrails::{
