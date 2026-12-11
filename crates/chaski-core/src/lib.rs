@@ -6,6 +6,7 @@ pub mod error;
 pub mod journal;
 pub mod key_shared;
 pub mod observability;
+pub mod otlp;
 pub mod scheduler;
 
 pub use broker::{
@@ -21,6 +22,7 @@ pub use observability::{
     ReplayDiffReport, assemble_causation_graph, build_causation_graph, diff_event_traces,
     inspect_dlq, redrive_dlq, replay_stream,
 };
+pub use otlp::{causation_graph_to_otlp_json, export_stream_ndjson};
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
     TIMERS_AUDIT_STREAM, parse_schedule_expr,
