@@ -10,6 +10,7 @@ pub mod grpc;
 pub mod http;
 pub mod ingest_http;
 pub mod mcp_http;
+pub mod memory_http;
 pub mod obs_http;
 pub mod scheduler_http;
 pub mod schema_http;
@@ -20,7 +21,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chaski_agents::{AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, TaskManager};
+use chaski_agents::{
+    AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, TaskManager, VectorMemoryStore,
+};
 use chaski_auth::SecurityManager;
 use chaski_core::{Broker, EventScheduler, now_ns};
 use chaski_gateway_a2a::A2aGateway;
@@ -67,6 +70,8 @@ pub struct RunningServer {
     pub raft_node: Arc<RaftNode>,
     /// Durable recurring event scheduler & workflow timers (`_sys.timers`).
     pub scheduler: Arc<EventScheduler>,
+    /// Long-term vector memory store for AI agents (`_sys.memory`).
+    pub memory_store: Arc<VectorMemoryStore>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -129,6 +134,7 @@ where
     let _ = raft_node.start_election().await;
 
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
+    let memory_store = Arc::new(VectorMemoryStore::new());
 
     spawn_timeout_watcher(&task_manager);
     spawn_scheduler_loop(&scheduler);
@@ -160,6 +166,7 @@ where
     let sec_for_task = Arc::clone(&security);
     let raft_for_task = Arc::clone(&raft_node);
     let sched_for_task = Arc::clone(&scheduler);
+    let mem_for_task = Arc::clone(&memory_store);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -193,6 +200,10 @@ where
         .merge(auth_http::build_auth_router(sec_for_task))
         .merge(cluster_http::build_cluster_router(raft_for_task))
         .merge(scheduler_http::build_scheduler_router(sched_for_task))
+        .merge(memory_http::build_memory_router(
+            Arc::clone(&broker_for_task),
+            mem_for_task,
+        ))
         .merge(ingest_http::build_ingest_router(Arc::clone(
             &broker_for_task,
         )))
@@ -235,6 +246,7 @@ where
         security,
         raft_node,
         scheduler,
+        memory_store,
         handle,
     })
 }
