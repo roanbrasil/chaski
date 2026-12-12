@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Brain,
   Clock,
   Database,
   FileCode2,
@@ -17,6 +18,7 @@ import {
   Users,
 } from "lucide-react";
 import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
+import { MemoryAndQueryView } from "./MemoryAndQueryV3";
 import {
   api,
   AgentCard,
@@ -35,7 +37,16 @@ import {
   VirtualKeyRecord,
 } from "./api";
 
-type Page = "overview" | "streams" | "schemas" | "agents" | "ai" | "obs" | "schedules" | "ops";
+type Page =
+  | "overview"
+  | "streams"
+  | "schemas"
+  | "agents"
+  | "ai"
+  | "obs"
+  | "schedules"
+  | "memory_query"
+  | "ops";
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -133,6 +144,12 @@ export default function App() {
             <Clock size={16} /> Schedules &amp; Timers
           </button>
           <button
+            className={page === "memory_query" ? "active" : ""}
+            onClick={() => setPage("memory_query")}
+          >
+            <Brain size={16} /> Memory &amp; Query
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
@@ -145,7 +162,7 @@ export default function App() {
             <span className={`dot ${online ? "ok" : "err"}`} />
             {online ? "Broker Online" : "Disconnected"}
           </span>
-          <span className="mono muted">v{overview?.version ?? "0.2.0"}</span>
+          <span className="mono muted">v{overview?.version ?? "0.4.0"}</span>
         </div>
       </aside>
 
@@ -169,6 +186,7 @@ export default function App() {
         {page === "ai" && <AiGatewayView />}
         {page === "obs" && <ObservabilityView streams={streams} />}
         {page === "schedules" && <SchedulesView />}
+        {page === "memory_query" && <MemoryAndQueryView streams={streams} />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>
