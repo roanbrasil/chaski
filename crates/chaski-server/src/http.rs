@@ -14,7 +14,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
-use chaski_core::{Broker, BrokerError, StreamQuery, SubscriptionOptions, query_stream};
+use chaski_core::{
+    Broker, BrokerError, EventPipeEngine, StreamQuery, SubscriptionOptions, query_stream,
+};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
 use chaski_schema::SchemaRegistry;
@@ -26,6 +28,7 @@ struct AppState {
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
     security: Arc<SecurityManager>,
+    pipes: Arc<EventPipeEngine>,
     started_at: Instant,
 }
 
@@ -34,11 +37,13 @@ pub fn build_router(
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
     security: Arc<SecurityManager>,
+    pipes: Arc<EventPipeEngine>,
 ) -> Router {
     let state = AppState {
         broker,
         schema_registry,
         security,
+        pipes,
         started_at: Instant::now(),
     };
 
@@ -326,9 +331,14 @@ async fn publish_event(
 
     let out = state
         .broker
-        .publish(&ns, &stream, env)
+        .publish(&ns, &stream, env.clone())
         .await
         .map_err(|e| HttpError(e).into_response())?;
+    if !out.deduplicated {
+        let mut routed_env = env;
+        routed_env.id.clone_from(&out.message_id);
+        let _ = state.pipes.route_event(&ns, &stream, &routed_env).await;
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
