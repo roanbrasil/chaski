@@ -130,12 +130,17 @@ where
 
     let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
 
-    let mcp_gateway = Arc::new(McpGateway::new(
-        Arc::clone(&broker),
-        Arc::clone(&schema_registry),
-        Arc::clone(&agent_registry),
-        Arc::clone(&task_manager),
-    ));
+    let memory_store = Arc::new(VectorMemoryStore::new());
+
+    let mcp_gateway = Arc::new(
+        McpGateway::new(
+            Arc::clone(&broker),
+            Arc::clone(&schema_registry),
+            Arc::clone(&agent_registry),
+            Arc::clone(&task_manager),
+        )
+        .with_memory_store(Arc::clone(&memory_store)),
+    );
     let a2a_gateway = Arc::new(A2aGateway::new(
         Arc::clone(&broker),
         Arc::clone(&agent_registry),
@@ -167,7 +172,6 @@ where
     };
 
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
-    let memory_store = Arc::new(VectorMemoryStore::new());
 
     spawn_timeout_watcher(&task_manager);
     spawn_scheduler_loop(&scheduler);
