@@ -7,6 +7,7 @@ pub mod journal;
 pub mod key_shared;
 pub mod observability;
 pub mod otlp;
+pub mod pipes;
 pub mod query;
 pub mod scheduler;
 
@@ -24,8 +25,10 @@ pub use observability::{
     inspect_dlq, redrive_dlq, replay_stream,
 };
 pub use otlp::{causation_graph_to_otlp_json, export_stream_ndjson};
+pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule, PipeForwardOutcome};
 pub use query::{
-    FieldFilter, FilterOp, QueriedEvent, StreamQuery, StreamQueryResponse, query_stream,
+    FieldFilter, FilterOp, QueriedEvent, StreamQuery, StreamQueryResponse, eval_field_filter,
+    query_stream,
 };
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,

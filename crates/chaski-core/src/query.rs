@@ -209,7 +209,7 @@ pub async fn query_stream(
         let payload: Value = serde_json::from_slice(&ev.payload)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&ev.payload).into_owned()));
 
-        if !query.filters.iter().all(|f| eval_filter(&payload, f)) {
+        if !query.filters.iter().all(|f| eval_field_filter(&payload, f)) {
             continue;
         }
 
@@ -259,7 +259,9 @@ fn resolve_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn eval_filter(payload: &Value, filter: &FieldFilter) -> bool {
+/// Evaluates a single [`FieldFilter`] against a parsed JSON payload.
+#[must_use]
+pub fn eval_field_filter(payload: &Value, filter: &FieldFilter) -> bool {
     let target = resolve_path(payload, &filter.path);
     match filter.op {
         FilterOp::Exists => target.is_some_and(|v| !v.is_null()),
