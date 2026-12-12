@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use chaski_agents::{AgentRegistry, TaskManager};
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_agents::{
+    AgentRegistry, MemorySearchQuery, TaskManager, UpsertMemoryRequest, VectorMemoryStore,
+};
+use chaski_core::{Broker, StreamQuery, normalize_namespace, now_ns, query_stream};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use chaski_schema::SchemaRegistry;
@@ -52,6 +54,7 @@ pub struct McpGateway {
     schema_registry: Arc<SchemaRegistry>,
     agent_registry: Arc<AgentRegistry>,
     task_manager: Arc<TaskManager>,
+    memory_store: Arc<VectorMemoryStore>,
     proxy: Arc<McpProxy>,
     triggers: Arc<WebhookTriggerManager>,
     guardrails: RwLock<Vec<Arc<dyn McpGuardrail>>>,
@@ -79,6 +82,7 @@ impl McpGateway {
             schema_registry,
             agent_registry,
             task_manager,
+            memory_store: Arc::new(VectorMemoryStore::new()),
             proxy,
             triggers,
             guardrails: RwLock::new(Vec::new()),
@@ -88,6 +92,13 @@ impl McpGateway {
             denied_calls: AtomicU64::new(0),
             failed_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches a shared [`VectorMemoryStore`] so MCP memory tools share state with REST APIs.
+    #[must_use]
+    pub fn with_memory_store(mut self, memory_store: Arc<VectorMemoryStore>) -> Self {
+        self.memory_store = memory_store;
+        self
     }
 
     /// Returns a handle to the underlying [`McpProxy`].
@@ -259,6 +270,7 @@ impl McpGateway {
 
     /// Built-in Chaski broker tools exposed to every MCP client.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn builtin_tools() -> Vec<McpTool> {
         vec![
             make_tool(
@@ -336,6 +348,62 @@ impl McpGateway {
                     "type": "object",
                     "properties": {
                         "namespace": { "type": "string" }
+                    }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_memory_upsert",
+                "Store or update a long-term semantic memory entry for an agent/session with optional tags and TTL.",
+                json!({
+                    "type": "object",
+                    "required": ["content"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "agent_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "content": { "type": "string" },
+                        "tags": { "type": "array", "items": { "type": "string" } },
+                        "ttl_ms": { "type": "integer" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_memory_search",
+                "Recall long-term agent memories using hybrid cosine-similarity semantic search and tag filters.",
+                json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "namespace": { "type": "string" },
+                        "agent_id": { "type": "string" },
+                        "session_id": { "type": "string" },
+                        "query": { "type": "string" },
+                        "required_tags": { "type": "array", "items": { "type": "string" } },
+                        "top_k": { "type": "integer" },
+                        "min_similarity": { "type": "number" }
+                    }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_query_stream",
+                "Query events in a Chaski stream using envelope filters, dotted JSON payload predicates, and optional group_by aggregations.",
+                json!({
+                    "type": "object",
+                    "required": ["stream"],
+                    "properties": {
+                        "namespace": { "type": "string" },
+                        "stream": { "type": "string" },
+                        "event_type": { "type": "string" },
+                        "sender": { "type": "string" },
+                        "task_id": { "type": "string" },
+                        "correlation_id": { "type": "string" },
+                        "filters": { "type": "array" },
+                        "group_by": { "type": "string" },
+                        "limit": { "type": "integer" }
                     }
                 }),
                 true,
@@ -464,6 +532,9 @@ impl McpGateway {
             "chaski_list_agents" => self.tool_list_agents(ctx, &args).await,
             "chaski_get_schema" => self.tool_get_schema(&args),
             "chaski_list_streams" => self.tool_list_streams(&args).await,
+            "chaski_memory_upsert" => self.tool_memory_upsert(ctx, &args).await,
+            "chaski_memory_search" => self.tool_memory_search(ctx, &args).await,
+            "chaski_query_stream" => self.tool_query_stream(ctx, &args).await,
             other => Err(McpError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -656,6 +727,73 @@ impl McpGateway {
             })
             .collect();
         Ok(ToolCallResult::ok_json(json!({ "streams": items })))
+    }
+
+    async fn tool_memory_upsert(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut req: UpsertMemoryRequest = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid memory upsert params: {e}")))?;
+        if req.namespace.is_empty() {
+            req.namespace = normalize_namespace(&ctx.namespace);
+        }
+        if req.agent_id.is_empty() {
+            req.agent_id = if ctx.agent_id.is_empty() {
+                "mcp-client".to_owned()
+            } else {
+                ctx.agent_id.clone()
+            };
+        }
+        if req.content.trim().is_empty() {
+            return Err(McpError::InvalidParams("missing 'content'".to_owned()));
+        }
+        let entry = self.memory_store.upsert(req).await;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(entry)?))
+    }
+
+    async fn tool_memory_search(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut query: MemorySearchQuery = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid memory search params: {e}")))?;
+        if query.namespace.is_empty() {
+            query.namespace = normalize_namespace(&ctx.namespace);
+        }
+        let hits = self.memory_store.search(&query, now_ns()).await;
+        Ok(ToolCallResult::ok_json(json!({
+            "query": query.query,
+            "count": hits.len(),
+            "hits": hits
+        })))
+    }
+
+    async fn tool_query_stream(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if ctx.namespace.is_empty() {
+                "default"
+            } else {
+                &ctx.namespace
+            });
+        let stream = args
+            .get("stream")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'stream'".to_owned()))?;
+        let query: StreamQuery = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid stream query params: {e}")))?;
+        let res = query_stream(&self.broker, ns, stream, &query).await?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(res)?))
     }
 
     async fn handle_resources_list(&self, _ctx: &RequestContext) -> McpResult<Value> {
