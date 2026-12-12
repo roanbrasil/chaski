@@ -376,7 +376,91 @@ export const api = {
       body: JSON.stringify({ namespace, intent, min_similarity }),
     }),
   listContracts: () => reqJson<{ contracts: ConsumerContract[] }>("/contracts"),
+  upsertMemory: (body: {
+    id?: string;
+    namespace?: string;
+    agent_id: string;
+    session_id?: string;
+    content: string;
+    tags?: string[];
+    ttl_ms?: number;
+  }) =>
+    reqJson<MemoryEntry>("/admin/v1/memory", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  searchMemory: (body: {
+    namespace?: string;
+    agent_id?: string;
+    session_id?: string;
+    query: string;
+    required_tags?: string[];
+    top_k?: number;
+    min_similarity?: number;
+  }) =>
+    reqJson<{ query: string; count: number; hits: MemorySearchHit[] }>("/admin/v1/memory/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteMemory: (id: string) =>
+    reqJson<{ deleted: boolean }>(`/admin/v1/memory/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  queryStream: (
+    ns: string,
+    stream: string,
+    body: {
+      event_type?: string;
+      sender?: string;
+      group_by?: string;
+      limit?: number;
+      filters?: { path: string; op: string; value: unknown }[];
+    }
+  ) =>
+    reqJson<StreamQueryResult>(
+      `/v1/namespaces/${encodeURIComponent(ns)}/streams/${encodeURIComponent(stream)}/query`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    ),
 };
+
+export interface MemoryEntry {
+  id: string;
+  namespace: string;
+  agent_id: string;
+  session_id?: string;
+  content: string;
+  tags: string[];
+  created_at_ns: number;
+  expires_at_ns?: number;
+}
+
+export interface MemorySearchHit {
+  entry: MemoryEntry;
+  score: number;
+}
+
+export interface StreamQueryResult {
+  scanned: number;
+  matched: number;
+  events: {
+    partition: number;
+    sequence: number;
+    id: string;
+    event_type: string;
+    sender: string;
+    task_id: string;
+    correlation_id: string;
+    time_ns: number;
+    payload: unknown;
+  }[];
+  groups?: Record<string, number>;
+}
 
 export interface ScheduleRecord {
   id: string;
