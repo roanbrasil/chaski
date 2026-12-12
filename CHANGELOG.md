@@ -5,6 +5,21 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- **Agent Long-Term Vector Memory Store (`chaski-agents`, `chaski-server`)**
+  - `VectorMemoryStore` scoped by `(namespace, agent_id, session_id)` with hybrid cosine-similarity top-K recall, tag filtering, metadata, TTL expiration & pruning, and `_sys.memory` audit trail.
+  - REST API: `POST /admin/v1/memory`, `POST /admin/v1/memory/search`, `GET/DELETE /admin/v1/memory/{id}`.
+- **Stream Query, Filter & Group-By Aggregation Engine (`chaski-core`, `chaski-server`, `chaski-cli`)**
+  - `query_stream` supporting envelope filters, dotted JSON payload predicates (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `exists`), time ranges, and `group_by` bucket counts.
+  - REST endpoint `POST /v1/namespaces/{ns}/streams/{stream}/query` and `chaski query` CLI command.
+- **Multi-Node HTTP Raft Transport (`chaski-server`)**
+  - Real `HttpRaftTransport` calling `/internal/raft/{vote,append}` + `ClusterConfig` and `spawn_server_with_cluster`.
+  - Live 3-node TCP/HTTP `chaski-server` E2E cluster test validating election, replication across all 3 nodes, and live leader failover.
+- **Web Console v3 (`web/`)**
+  - Added **Memory & Query** tab with interactive **Vector Memory Explorer** and **Stream Query Playground**, rebuilt into `web/dist/index.html` (`300.48 kB`, `87.90 kB` gzip).
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
