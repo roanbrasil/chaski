@@ -146,6 +146,10 @@ where
     let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
+    let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
+    let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
+    let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
+    let _ = sagas.rebuild_from_log("default").await;
 
     let mcp_gateway = Arc::new(
         McpGateway::new(
@@ -154,7 +158,12 @@ where
             Arc::clone(&agent_registry),
             Arc::clone(&task_manager),
         )
-        .with_memory_store(Arc::clone(&memory_store)),
+        .with_memory_store(Arc::clone(&memory_store))
+        .with_workflow_engines(
+            Arc::clone(&sagas),
+            Arc::clone(&scheduler),
+            Arc::clone(&pipes),
+        ),
     );
     let a2a_gateway = Arc::new(A2aGateway::new(
         Arc::clone(&broker),
@@ -186,10 +195,6 @@ where
         (node, Some(transport))
     };
 
-    let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
-    let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
-    let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
-    let _ = sagas.rebuild_from_log("default").await;
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
 
