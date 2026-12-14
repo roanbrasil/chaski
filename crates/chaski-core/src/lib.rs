@@ -4,6 +4,7 @@ pub mod broker;
 pub mod envelope;
 pub mod error;
 pub mod eval;
+pub mod inbox;
 pub mod journal;
 pub mod key_shared;
 pub mod observability;
@@ -24,6 +25,7 @@ pub use eval::{
     CaseDrift, EVAL_COMPLETED_EVENT_TYPE, EVALS_AUDIT_STREAM, EvalCompareRequest, EvalReport,
     FieldDiff, list_eval_history, run_eval_compare,
 };
+pub use inbox::{InboxClaimRequest, InboxClaimResponse, InboxStats, InboxStore};
 pub use journal::{ExecutionJournal, JournalStep};
 pub use key_shared::KeySharedDispatcher;
 pub use observability::{
