@@ -316,4 +316,105 @@ export class ChaskiClient {
       {}
     );
   }
+
+  // --- Coalescing Windows, Scatter-Gather, Context Compiler & Reflection ---
+
+  createWindow(opts: {
+    source_stream: string;
+    target_stream: string;
+    max_events?: number;
+    max_wait_ms?: number;
+    debounce_ms?: number;
+    event_type_filter?: string;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/windows", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listWindows(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/windows");
+  }
+
+  deleteWindow(windowId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/admin/v1/windows/${encodeURIComponent(windowId)}`);
+  }
+
+  createGather(opts: {
+    target_stream: string;
+    expected_contributors: string[];
+    policy?: { mode: string; required?: number };
+    timeout_ms?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/gathers", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listGathers(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/gathers");
+  }
+
+  getGather(gatherId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/gathers/${encodeURIComponent(gatherId)}`);
+  }
+
+  contributeGather(
+    gatherId: string,
+    contributor: string,
+    payload: unknown
+  ): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/gathers/${encodeURIComponent(gatherId)}/contribute`,
+      { contributor, payload }
+    );
+  }
+
+  compileContext(opts: {
+    stream?: string;
+    agent_id?: string;
+    query?: string;
+    max_tokens?: number;
+    recent_limit?: number;
+    memory_top_k?: number;
+    include_tasks?: boolean;
+    include_sagas?: boolean;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/context/compile", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  registerReflectionPolicy(opts: {
+    source_stream: string;
+    repair_stream: string;
+    max_repair_attempts?: number;
+    dlq_stream?: string;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/reflection/policies", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listReflectionPolicies(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/reflection/policies");
+  }
+
+  deleteReflectionPolicy(
+    sourceStream: string,
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const st = encodeURIComponent(sourceStream);
+    return this.request("DELETE", `/admin/v1/reflection/policies/${ns}/${st}`);
+  }
 }
