@@ -5,6 +5,31 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- **Event-Sourced Saga Orchestrator (`chaski-agents`, `chaski-server`)** (`#72`)
+  - `SagaOrchestrator` persisted on `_sys.sagas` with LIFO reverse compensation, `Escalated` state for compensation failures, and full `rebuild_from_log` crash recovery.
+  - REST API: `GET/POST /admin/v1/sagas`, `GET /admin/v1/sagas/{id}`, and step transition endpoints.
+- **Event Coalescing, Debouncing & Windowed Micro-Batching Engine (`chaski-core`, `chaski-server`)** (`#82`)
+  - `CoalescingWindowEngine` implementing the Funnel → Partition → Filter → Coalesced Batch pipeline (`max_events`, `max_wait_ms`, `debounce_ms`) with live 50 ms flush ticker and Admin REST API (`/admin/v1/windows`).
+- **Scatter-Gather / Fan-In Barrier Coordinator (`chaski-agents`, `chaski-server`)** (`#83`)
+  - `GatherCoordinator` supporting `All`, `Quorum(N)`, and `BestEffort` fan-in policies, automatic timeout sweeping, and `chaski.gather.completed` event emission (`/admin/v1/gathers`).
+- **Context Engineering Compiler & Token-Budgeted Context Packs (`chaski-server`)** (`#84`)
+  - `POST /admin/v1/context/compile` assembling deterministic, token-budgeted context packs from recent stream events, semantic vector memory recall, active tasks, and sagas.
+- **Schema-Guided Self-Correction / Reflection Loop (`chaski-core`, `chaski-server`)** (`#85`)
+  - `ReflectionGuard` intercepting schema validation failures on publish, emitting structured `chaski.schema.repair_requested` events with validation error + expected schema + rejected payload + `x-chaski-repair-attempt`, and parking into DLQ (`chaski.schema.repair_exhausted`) once `max_repair_attempts` is exhausted (`/admin/v1/reflection/policies`).
+- **Native MCP Tools for Sagas, Schedules & Event Pipes (`chaski-gateway-mcp`, `chaski-server`)** (`#80`)
+  - Added 6 built-in MCP tools (`chaski_saga_start`, `chaski_saga_get`, `chaski_schedule_create`, `chaski_schedule_list`, `chaski_pipe_create`, `chaski_pipe_list`).
+- **Embedded OpenAPI 3.1 Spec & Air-Gap Interactive API Explorer (`chaski-server`)** (`#79`)
+  - `GET /openapi.json` and zero-CDN interactive `GET /docs` explorer embedded directly in the single binary.
+- **Python & TypeScript SDK Parity (`sdks/python`, `sdks/typescript`)** (`#73`)
+  - Added typed wrappers for Vector Memory, Stream Query, Semantic Routing, Schedules, Event Pipes, Sagas, and OTLP/NDJSON export.
+- **Web Console v4 (`web/`)** (`#74`)
+  - Added Event Pipes Manager & Saga Orchestrator Monitor tab rebuilt into the single-binary `web/dist/index.html` bundle.
+- **Automated Multi-Platform Release Workflow (`.github/workflows/release.yml`)** (`#81`)
+  - Matrix release builds for `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` with `.tar.gz` + `.sha256` checksums and automated GHCR Docker image publishing.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
