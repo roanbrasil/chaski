@@ -6,9 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use chaski_agents::{
-    AgentRegistry, MemorySearchQuery, TaskManager, UpsertMemoryRequest, VectorMemoryStore,
+    AgentRegistry, MemorySearchQuery, SagaOrchestrator, StartSagaRequest, TaskManager,
+    UpsertMemoryRequest, VectorMemoryStore,
 };
-use chaski_core::{Broker, StreamQuery, normalize_namespace, now_ns, query_stream};
+use chaski_core::{
+    Broker, CreatePipeRequest, CreateScheduleRequest, EventPipeEngine, EventScheduler, StreamQuery,
+    normalize_namespace, now_ns, query_stream,
+};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use chaski_schema::SchemaRegistry;
@@ -55,6 +59,9 @@ pub struct McpGateway {
     agent_registry: Arc<AgentRegistry>,
     task_manager: Arc<TaskManager>,
     memory_store: Arc<VectorMemoryStore>,
+    sagas: Arc<SagaOrchestrator>,
+    scheduler: Arc<EventScheduler>,
+    pipes: Arc<EventPipeEngine>,
     proxy: Arc<McpProxy>,
     triggers: Arc<WebhookTriggerManager>,
     guardrails: RwLock<Vec<Arc<dyn McpGuardrail>>>,
@@ -76,6 +83,9 @@ impl McpGateway {
     ) -> Self {
         let proxy = Arc::new(McpProxy::new(Arc::clone(&agent_registry)));
         let triggers = Arc::new(WebhookTriggerManager::new(Arc::clone(&broker)));
+        let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
+        let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
+        let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
         let (notifications, _) = broadcast::channel(256);
         Self {
             broker,
@@ -83,6 +93,9 @@ impl McpGateway {
             agent_registry,
             task_manager,
             memory_store: Arc::new(VectorMemoryStore::new()),
+            sagas,
+            scheduler,
+            pipes,
             proxy,
             triggers,
             guardrails: RwLock::new(Vec::new()),
@@ -98,6 +111,20 @@ impl McpGateway {
     #[must_use]
     pub fn with_memory_store(mut self, memory_store: Arc<VectorMemoryStore>) -> Self {
         self.memory_store = memory_store;
+        self
+    }
+
+    /// Attaches shared workflow engines (`SagaOrchestrator`, `EventScheduler`, `EventPipeEngine`).
+    #[must_use]
+    pub fn with_workflow_engines(
+        mut self,
+        sagas: Arc<SagaOrchestrator>,
+        scheduler: Arc<EventScheduler>,
+        pipes: Arc<EventPipeEngine>,
+    ) -> Self {
+        self.sagas = sagas;
+        self.scheduler = scheduler;
+        self.pipes = pipes;
         self
     }
 
@@ -408,6 +435,84 @@ impl McpGateway {
                 }),
                 true,
             ),
+            make_tool(
+                "chaski_saga_start",
+                "Start an event-sourced Saga workflow with ordered steps and optional reverse compensations (_sys.sagas).",
+                json!({
+                    "type": "object",
+                    "required": ["name", "steps"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "name": { "type": "string" },
+                        "steps": { "type": "array" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_saga_get",
+                "Inspect the current state, steps, and pending compensations of a Saga by ID.",
+                json!({
+                    "type": "object",
+                    "required": ["saga_id"],
+                    "properties": { "saga_id": { "type": "string" } }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_schedule_create",
+                "Create a recurring CloudEvent schedule (@every or cron) audited to _sys.timers.",
+                json!({
+                    "type": "object",
+                    "required": ["stream", "event_type"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "stream": { "type": "string" },
+                        "event_type": { "type": "string" },
+                        "cron": { "type": "string" },
+                        "interval_ms": { "type": "integer" },
+                        "max_runs": { "type": "integer" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_schedule_list",
+                "List recurring event schedules in a namespace.",
+                json!({
+                    "type": "object",
+                    "properties": { "namespace": { "type": "string" } }
+                }),
+                true,
+            ),
+            make_tool(
+                "chaski_pipe_create",
+                "Create a declarative stream-to-stream Event Pipe with optional event_type/JSON filters.",
+                json!({
+                    "type": "object",
+                    "required": ["source_stream", "target_stream"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "namespace": { "type": "string" },
+                        "source_stream": { "type": "string" },
+                        "target_stream": { "type": "string" },
+                        "event_type_filter": { "type": "string" },
+                        "override_event_type": { "type": "string" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_pipe_list",
+                "List declarative Event Pipes and their live forwarded counts.",
+                json!({
+                    "type": "object",
+                    "properties": { "namespace": { "type": "string" } }
+                }),
+                true,
+            ),
         ]
     }
 
@@ -535,6 +640,12 @@ impl McpGateway {
             "chaski_memory_upsert" => self.tool_memory_upsert(ctx, &args).await,
             "chaski_memory_search" => self.tool_memory_search(ctx, &args).await,
             "chaski_query_stream" => self.tool_query_stream(ctx, &args).await,
+            "chaski_saga_start" => self.tool_saga_start(ctx, &args).await,
+            "chaski_saga_get" => self.tool_saga_get(&args).await,
+            "chaski_schedule_create" => self.tool_schedule_create(ctx, &args).await,
+            "chaski_schedule_list" => self.tool_schedule_list(&args).await,
+            "chaski_pipe_create" => self.tool_pipe_create(ctx, &args).await,
+            "chaski_pipe_list" => self.tool_pipe_list(&args).await,
             other => Err(McpError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -794,6 +905,80 @@ impl McpGateway {
             .map_err(|e| McpError::InvalidParams(format!("invalid stream query params: {e}")))?;
         let res = query_stream(&self.broker, ns, stream, &query).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(res)?))
+    }
+
+    async fn tool_saga_start(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut req: StartSagaRequest = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid saga start params: {e}")))?;
+        if req.namespace.is_empty() {
+            req.namespace = normalize_namespace(&ctx.namespace);
+        }
+        let rec = self.sagas.start(req).await?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
+    }
+
+    async fn tool_saga_get(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let saga_id = args
+            .get("saga_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| McpError::InvalidParams("missing 'saga_id'".to_owned()))?;
+        let rec = self
+            .sagas
+            .get(saga_id)
+            .await
+            .ok_or_else(|| McpError::NotFound(format!("saga '{saga_id}'")))?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
+    }
+
+    async fn tool_schedule_create(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut req: CreateScheduleRequest = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid schedule create params: {e}")))?;
+        if req.namespace.is_empty() {
+            req.namespace = normalize_namespace(&ctx.namespace);
+        }
+        let rec = self.scheduler.create(req).await?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
+    }
+
+    async fn tool_schedule_list(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let schedules = self.scheduler.list(ns).await;
+        Ok(ToolCallResult::ok_json(json!({ "schedules": schedules })))
+    }
+
+    async fn tool_pipe_create(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut req: CreatePipeRequest = serde_json::from_value(args.clone())
+            .map_err(|e| McpError::InvalidParams(format!("invalid pipe create params: {e}")))?;
+        if req.namespace.is_empty() {
+            req.namespace = normalize_namespace(&ctx.namespace);
+        }
+        let rule = self.pipes.create(req).await?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(rule)?))
+    }
+
+    async fn tool_pipe_list(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let ns = args
+            .get("namespace")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let pipes = self.pipes.list(ns).await;
+        Ok(ToolCallResult::ok_json(json!({ "pipes": pipes })))
     }
 
     async fn handle_resources_list(&self, _ctx: &RequestContext) -> McpResult<Value> {
