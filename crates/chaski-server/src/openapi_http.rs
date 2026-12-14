@@ -1,0 +1,456 @@
+//! Embedded `OpenAPI` 3.1.0 specification (`GET /openapi.json`) and air-gap-ready
+//! interactive API Explorer (`GET /docs`).
+
+use axum::http::{StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Value, json};
+
+/// Builds the `/openapi.json` and `/docs` router.
+pub fn build_openapi_router() -> Router {
+    Router::new()
+        .route("/openapi.json", get(openapi_spec))
+        .route("/docs", get(interactive_docs))
+}
+
+fn add_op(
+    paths: &mut serde_json::Map<String, Value>,
+    path: &str,
+    method: &str,
+    tag: &str,
+    summary: &str,
+    status: &str,
+) {
+    let entry = paths
+        .entry(path.to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(
+            method.to_owned(),
+            json!({
+                "tags": [tag],
+                "summary": summary,
+                "responses": { status: { "description": "OK" } }
+            }),
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn openapi_spec() -> Json<Value> {
+    let mut paths = serde_json::Map::new();
+    let ops = [
+        (
+            "/healthz",
+            "get",
+            "Observability & OTLP",
+            "Liveness probe",
+            "200",
+        ),
+        (
+            "/metrics",
+            "get",
+            "Observability & OTLP",
+            "Prometheus metrics scrape endpoint",
+            "200",
+        ),
+        (
+            "/admin/v1/overview",
+            "get",
+            "Streams & Query",
+            "Broker overview & telemetry",
+            "200",
+        ),
+        (
+            "/admin/v1/streams",
+            "get",
+            "Streams & Query",
+            "List streams",
+            "200",
+        ),
+        (
+            "/admin/v1/streams",
+            "post",
+            "Streams & Query",
+            "Create stream",
+            "201",
+        ),
+        (
+            "/v1/namespaces/{ns}/streams/{stream}/events",
+            "get",
+            "Streams & Query",
+            "Read events from stream",
+            "200",
+        ),
+        (
+            "/v1/namespaces/{ns}/streams/{stream}/events",
+            "post",
+            "Streams & Query",
+            "Publish CloudEvent (idempotency hash guard, traceparent & live Event Pipes)",
+            "202",
+        ),
+        (
+            "/v1/namespaces/{ns}/streams/{stream}/query",
+            "post",
+            "Streams & Query",
+            "Query stream with envelope filters, nested JSON predicates & group_by",
+            "200",
+        ),
+        (
+            "/v1/ingest/webhooks/{source}",
+            "post",
+            "Streams & Query",
+            "HMAC-SHA256 signed native webhook ingest",
+            "202",
+        ),
+        (
+            "/subjects",
+            "get",
+            "Schema Registry & CDC",
+            "List schema subjects (Confluent-compatible)",
+            "200",
+        ),
+        (
+            "/contracts",
+            "get",
+            "Schema Registry & CDC",
+            "List Consumer-Driven Contracts (CDC)",
+            "200",
+        ),
+        (
+            "/contracts",
+            "post",
+            "Schema Registry & CDC",
+            "Register Consumer-Driven Contract",
+            "201",
+        ),
+        (
+            "/admin/v1/agents",
+            "get",
+            "Agents, Tasks & HITL",
+            "List registered agents",
+            "200",
+        ),
+        (
+            "/admin/v1/agents",
+            "post",
+            "Agents, Tasks & HITL",
+            "Register agent card",
+            "201",
+        ),
+        (
+            "/admin/v1/agents/route",
+            "post",
+            "Agents, Tasks & HITL",
+            "Route capability with load balancing",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/route/semantic",
+            "post",
+            "Agents, Tasks & HITL",
+            "Vector cosine-similarity semantic intent routing",
+            "200",
+        ),
+        (
+            "/admin/v1/tasks",
+            "get",
+            "Agents, Tasks & HITL",
+            "List tasks",
+            "200",
+        ),
+        (
+            "/admin/v1/tasks",
+            "post",
+            "Agents, Tasks & HITL",
+            "Submit task",
+            "201",
+        ),
+        (
+            "/admin/v1/approvals",
+            "get",
+            "Agents, Tasks & HITL",
+            "List HITL approvals",
+            "200",
+        ),
+        (
+            "/admin/v1/memory",
+            "post",
+            "Vector Memory",
+            "Upsert long-term semantic memory (audited to _sys.memory)",
+            "201",
+        ),
+        (
+            "/admin/v1/memory/search",
+            "post",
+            "Vector Memory",
+            "Hybrid cosine-similarity top-K memory recall",
+            "200",
+        ),
+        (
+            "/admin/v1/memory/{id}",
+            "get",
+            "Vector Memory",
+            "Get memory by ID",
+            "200",
+        ),
+        (
+            "/admin/v1/memory/{id}",
+            "delete",
+            "Vector Memory",
+            "Delete memory by ID",
+            "200",
+        ),
+        (
+            "/admin/v1/schedules",
+            "get",
+            "Schedules & Pipes",
+            "List recurring schedules (_sys.timers)",
+            "200",
+        ),
+        (
+            "/admin/v1/schedules",
+            "post",
+            "Schedules & Pipes",
+            "Create recurring schedule (@every / cron)",
+            "201",
+        ),
+        (
+            "/admin/v1/pipes",
+            "get",
+            "Schedules & Pipes",
+            "List declarative Event Pipes",
+            "200",
+        ),
+        (
+            "/admin/v1/pipes",
+            "post",
+            "Schedules & Pipes",
+            "Create declarative Event Pipe",
+            "201",
+        ),
+        (
+            "/admin/v1/sagas",
+            "get",
+            "Sagas",
+            "List event-sourced Sagas (_sys.sagas)",
+            "200",
+        ),
+        (
+            "/admin/v1/sagas",
+            "post",
+            "Sagas",
+            "Start new Event-Sourced Saga",
+            "201",
+        ),
+        (
+            "/admin/v1/sagas/{id}",
+            "get",
+            "Sagas",
+            "Get Saga state & steps",
+            "200",
+        ),
+        (
+            "/ai/v1/chat/completions",
+            "post",
+            "AI Gateway",
+            "OpenAI-compatible chat completions with guardrails, budget reservation & semantic cache",
+            "200",
+        ),
+        (
+            "/admin/v1/ai/stats",
+            "get",
+            "AI Gateway",
+            "AI Gateway spend, tokens & circuit breaker stats",
+            "200",
+        ),
+        (
+            "/admin/v1/ai/burst",
+            "get",
+            "AI Gateway",
+            "Token-Storm burst circuit breaker status",
+            "200",
+        ),
+        (
+            "/mcp",
+            "post",
+            "MCP & A2A",
+            "MCP 2026-07-28 JSON-RPC 2.0 endpoint",
+            "200",
+        ),
+        (
+            "/.well-known/agent-card.json",
+            "get",
+            "MCP & A2A",
+            "Signed A2A v1.0 Agent Card discovery",
+            "200",
+        ),
+        (
+            "/a2a",
+            "post",
+            "MCP & A2A",
+            "A2A v1.0 JSON-RPC 2.0 endpoint",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/audit/verify",
+            "get",
+            "Security & Audit",
+            "Verify tamper-evident _sys.audit.security SHA-256 hash chain",
+            "200",
+        ),
+        (
+            "/admin/v1/causation",
+            "get",
+            "Observability & OTLP",
+            "Reconstruct event causation DAG",
+            "200",
+        ),
+        (
+            "/admin/v1/traces/otlp",
+            "get",
+            "Observability & OTLP",
+            "Export causation traces as OTLP/HTTP JSON (TracesData)",
+            "200",
+        ),
+        (
+            "/admin/v1/traces/otlp/push",
+            "post",
+            "Observability & OTLP",
+            "Push OTLP/HTTP traces to an external collector",
+            "200",
+        ),
+        (
+            "/admin/v1/audit/export",
+            "get",
+            "Observability & OTLP",
+            "Export any stream as structured NDJSON (application/x-ndjson)",
+            "200",
+        ),
+        (
+            "/admin/v1/cluster/status",
+            "get",
+            "Raft Cluster",
+            "Raft node role, term, leader & commit index",
+            "200",
+        ),
+        (
+            "/admin/v1/cluster/elect",
+            "post",
+            "Raft Cluster",
+            "Trigger Raft leader election",
+            "200",
+        ),
+    ];
+    for (p, m, tag, summary, status) in ops {
+        add_op(&mut paths, p, m, tag, summary, status);
+    }
+
+    Json(json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Chaski — AI Agent Event Broker API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Single-binary Event-Driven Agentic Architecture runtime: durable segmented log, Schema Registry (JSON/Avro/Protobuf + CDC), Agents/Tasks/HITL, Vector Memory, Event Pipes, Event-Sourced Sagas, AI Gateway, MCP 2026-07-28, A2A v1.0, Zero-Trust Auth, OTLP Export, and Raft Clustering.",
+            "license": {
+                "name": "Apache-2.0",
+                "url": "https://www.apache.org/licenses/LICENSE-2.0"
+            }
+        },
+        "paths": Value::Object(paths)
+    }))
+}
+
+const DOCS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Chaski API Docs (OpenAPI 3.1)</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0b1020; color: #e2e8f0; margin: 0; padding: 24px; }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 24px; }
+  .muted { color: #94a3b8; font-size: 13px; }
+  .bar { display: flex; gap: 10px; margin: 16px 0; }
+  input { flex: 1; background: #141b34; color: #e2e8f0; border: 1px solid #263159; border-radius: 6px; padding: 8px 12px; }
+  a.btn, button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer; text-decoration: none; font-size: 13px; }
+  .ep { background: #11182d; border: 1px solid #222d52; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+  .ep-head { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+  .m { font-family: monospace; font-weight: 700; font-size: 12px; padding: 2px 8px; border-radius: 4px; text-transform: uppercase; }
+  .GET { background: #065f46; color: #a7f3d0; }
+  .POST { background: #1e40af; color: #bfdbfe; }
+  .DELETE { background: #991b1b; color: #fecaca; }
+  .path { font-family: monospace; font-size: 14px; }
+  .tag { margin-left: auto; font-size: 11px; color: #93c5fd; background: #172554; padding: 2px 8px; border-radius: 999px; }
+  .try { margin-top: 10px; display: none; border-top: 1px solid #1e2948; padding-top: 10px; }
+  .try.open { display: block; }
+  textarea { width: 100%; min-height: 70px; background: #090e1c; color: #e2e8f0; border: 1px solid #263159; border-radius: 6px; font-family: monospace; padding: 8px; box-sizing: border-box; }
+  pre { background: #090e1c; padding: 10px; border-radius: 6px; overflow: auto; max-height: 260px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1 id="title">Chaski API Docs</h1>
+  <div class="muted" id="desc">Loading /openapi.json...</div>
+  <div class="bar">
+    <input id="filter" placeholder="Filter endpoints by path, tag, or summary..."/>
+    <a class="btn" href="/openapi.json" target="_blank">Raw OpenAPI 3.1 JSON</a>
+    <a class="btn" href="/ui" style="background:#334155">Web Console</a>
+  </div>
+  <div id="list"></div>
+</div>
+<script>
+let all = [];
+fetch('/openapi.json').then(r => r.json()).then(spec => {
+  document.getElementById('title').textContent = spec.info.title + ' (v' + spec.info.version + ')';
+  document.getElementById('desc').textContent = spec.info.description;
+  for (const [path, methods] of Object.entries(spec.paths)) {
+    for (const [method, op] of Object.entries(methods)) {
+      all.push({ path, method: method.toUpperCase(), summary: op.summary || '', tag: (op.tags && op.tags[0]) || 'General' });
+    }
+  }
+  render('');
+});
+document.getElementById('filter').addEventListener('input', e => render(e.target.value.toLowerCase()));
+function render(q) {
+  const root = document.getElementById('list');
+  root.innerHTML = '';
+  all.filter(x => !q || x.path.toLowerCase().includes(q) || x.summary.toLowerCase().includes(q) || x.tag.toLowerCase().includes(q))
+     .forEach((ep, i) => {
+       const el = document.createElement('div');
+       el.className = 'ep';
+       el.innerHTML = `<div class="ep-head"><span class="m ${ep.method}">${ep.method}</span><span class="path">${ep.path}</span><span class="muted">${ep.summary}</span><span class="tag">${ep.tag}</span></div>
+         <div class="try" id="try-${i}">
+           <div class="bar"><input id="url-${i}" value="${ep.path}"/><button onclick="send(${i},'${ep.method}')">Send</button></div>
+           ${ep.method === 'POST' ? `<textarea id="body-${i}">{}</textarea>` : ''}
+           <pre id="out-${i}">Click Send to execute live request...</pre>
+         </div>`;
+       el.querySelector('.ep-head').onclick = () => document.getElementById('try-' + i).classList.toggle('open');
+       root.appendChild(el);
+     });
+}
+async function send(i, method) {
+  const url = document.getElementById('url-' + i).value;
+  const opts = { method, headers: {} };
+  const bodyEl = document.getElementById('body-' + i);
+  if (bodyEl) { opts.headers['Content-Type'] = 'application/json'; opts.body = bodyEl.value; }
+  const out = document.getElementById('out-' + i);
+  try {
+    const res = await fetch(url, opts);
+    const txt = await res.text();
+    out.textContent = `HTTP ${res.status}\n` + txt;
+  } catch (e) { out.textContent = String(e); }
+}
+</script>
+</body>
+</html>"#;
+
+async fn interactive_docs() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        DOCS_HTML,
+    )
+}

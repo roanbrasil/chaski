@@ -12,6 +12,7 @@ pub mod ingest_http;
 pub mod mcp_http;
 pub mod memory_http;
 pub mod obs_http;
+pub mod openapi_http;
 pub mod pipes_http;
 pub mod saga_http;
 pub mod scheduler_http;
@@ -268,6 +269,7 @@ where
             mcp_for_task,
             a2a_for_task,
         ))
+        .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
