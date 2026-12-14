@@ -12,6 +12,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Scale,
   Send,
   Server,
   ShieldAlert,
@@ -23,6 +24,7 @@ import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
 import { MemoryAndQueryView } from "./MemoryAndQueryV3";
 import { PipesAndSagasView } from "./PipesAndSagasV4";
 import { AgentPatternsV5View } from "./AgentPatternsV5";
+import { EvalAndBudgetsV6View } from "./EvalAndBudgetsV6";
 import {
   api,
   AgentCard,
@@ -52,6 +54,7 @@ type Page =
   | "memory_query"
   | "pipes_sagas"
   | "patterns_v5"
+  | "evals_budgets"
   | "ops";
 
 function formatBytes(bytes: number): string {
@@ -168,6 +171,12 @@ export default function App() {
             <Layers size={16} /> Patterns &amp; Context
           </button>
           <button
+            className={page === "evals_budgets" ? "active" : ""}
+            onClick={() => setPage("evals_budgets")}
+          >
+            <Scale size={16} /> Evals &amp; Budgets
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
@@ -225,6 +234,7 @@ export default function App() {
         {page === "memory_query" && <MemoryAndQueryView streams={streams} />}
         {page === "pipes_sagas" && <PipesAndSagasView />}
         {page === "patterns_v5" && <AgentPatternsV5View />}
+        {page === "evals_budgets" && <EvalAndBudgetsV6View />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>
