@@ -255,3 +255,223 @@ class ChaskiClient:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
         return self._request("POST", f"/admin/v1/dlq/{ns}/{st}/redrive", {})
+
+    def export_otlp_traces(
+        self, *, namespace: str | None = None, correlation_id: str = "", task_id: str = ""
+    ) -> dict[str, Any]:
+        params = urllib.parse.urlencode(
+            {
+                k: v
+                for k, v in {
+                    "namespace": namespace or self.namespace,
+                    "correlation_id": correlation_id,
+                    "task_id": task_id,
+                }.items()
+                if v
+            }
+        )
+        return self._request("GET", f"/admin/v1/traces/otlp?{params}")
+
+    # --- Vector Memory, Stream Query, Semantic Routing ---
+
+    def upsert_memory(
+        self,
+        agent_id: str,
+        content: str,
+        *,
+        memory_id: str | None = None,
+        session_id: str | None = None,
+        tags: list[str] | None = None,
+        ttl_ms: int | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "agent_id": agent_id,
+            "content": content,
+            "tags": tags or [],
+        }
+        if memory_id:
+            body["id"] = memory_id
+        if session_id:
+            body["session_id"] = session_id
+        if ttl_ms is not None:
+            body["ttl_ms"] = ttl_ms
+        return self._request("POST", "/admin/v1/memory", body)
+
+    def search_memory(
+        self,
+        query: str,
+        *,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        required_tags: list[str] | None = None,
+        top_k: int = 5,
+        min_similarity: float = 0.05,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "query": query,
+            "required_tags": required_tags or [],
+            "top_k": top_k,
+            "min_similarity": min_similarity,
+        }
+        if agent_id:
+            body["agent_id"] = agent_id
+        if session_id:
+            body["session_id"] = session_id
+        return self._request("POST", "/admin/v1/memory/search", body)
+
+    def delete_memory(self, memory_id: str) -> dict[str, Any]:
+        mid = urllib.parse.quote(memory_id, safe="")
+        return self._request("DELETE", f"/admin/v1/memory/{mid}")
+
+    def query_stream(
+        self,
+        stream: str,
+        *,
+        event_type: str | None = None,
+        sender: str | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        group_by: str | None = None,
+        limit: int = 100,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        body: dict[str, Any] = {"filters": filters or [], "limit": limit}
+        if event_type:
+            body["event_type"] = event_type
+        if sender:
+            body["sender"] = sender
+        if group_by:
+            body["group_by"] = group_by
+        return self._request("POST", f"/v1/namespaces/{ns}/streams/{st}/query", body)
+
+    def route_semantic(
+        self, intent: str, *, min_similarity: float = 0.15, namespace: str | None = None
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/agents/route/semantic",
+            {
+                "namespace": namespace or self.namespace,
+                "intent": intent,
+                "min_similarity": min_similarity,
+            },
+        )
+
+    # --- Schedules, Event Pipes & Sagas ---
+
+    def create_schedule(
+        self,
+        stream: str,
+        event_type: str,
+        *,
+        cron: str | None = None,
+        interval_ms: int = 0,
+        payload: Any = None,
+        max_runs: int | None = None,
+        schedule_id: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "stream": stream,
+            "event_type": event_type,
+            "interval_ms": interval_ms,
+            "payload": payload if payload is not None else {},
+        }
+        if schedule_id:
+            body["id"] = schedule_id
+        if cron:
+            body["cron"] = cron
+        if max_runs is not None:
+            body["max_runs"] = max_runs
+        return self._request("POST", "/admin/v1/schedules", body)
+
+    def list_schedules(self, *, namespace: str | None = None) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/admin/v1/schedules?namespace={ns}")
+
+    def trigger_schedule(self, schedule_id: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(schedule_id, safe="")
+        return self._request("POST", f"/admin/v1/schedules/{sid}/trigger", {})
+
+    def delete_schedule(self, schedule_id: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(schedule_id, safe="")
+        return self._request("DELETE", f"/admin/v1/schedules/{sid}")
+
+    def create_pipe(
+        self,
+        source_stream: str,
+        target_stream: str,
+        *,
+        pipe_id: str | None = None,
+        event_type_filter: str | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        override_event_type: str | None = None,
+        add_headers: dict[str, str] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "source_stream": source_stream,
+            "target_stream": target_stream,
+            "filters": filters or [],
+            "add_headers": add_headers or {},
+        }
+        if pipe_id:
+            body["id"] = pipe_id
+        if event_type_filter:
+            body["event_type_filter"] = event_type_filter
+        if override_event_type:
+            body["override_event_type"] = override_event_type
+        return self._request("POST", "/admin/v1/pipes", body)
+
+    def list_pipes(self, *, namespace: str | None = None) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/admin/v1/pipes?namespace={ns}")
+
+    def delete_pipe(self, pipe_id: str) -> dict[str, Any]:
+        pid = urllib.parse.quote(pipe_id, safe="")
+        return self._request("DELETE", f"/admin/v1/pipes/{pid}")
+
+    def start_saga(
+        self,
+        name: str,
+        steps: list[dict[str, Any]],
+        *,
+        saga_id: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "name": name,
+            "steps": steps,
+        }
+        if saga_id:
+            body["id"] = saga_id
+        return self._request("POST", "/admin/v1/sagas", body)
+
+    def get_saga(self, saga_id: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(saga_id, safe="")
+        return self._request("GET", f"/admin/v1/sagas/{sid}")
+
+    def complete_saga_step(
+        self, saga_id: str, step_name: str, output: Any = None
+    ) -> dict[str, Any]:
+        sid = urllib.parse.quote(saga_id, safe="")
+        st = urllib.parse.quote(step_name, safe="")
+        return self._request("POST", f"/admin/v1/sagas/{sid}/step/{st}/complete", {"output": output})
+
+    def fail_saga_step(self, saga_id: str, step_name: str, reason: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(saga_id, safe="")
+        st = urllib.parse.quote(step_name, safe="")
+        return self._request("POST", f"/admin/v1/sagas/{sid}/step/{st}/fail", {"reason": reason})
+
+    def complete_saga_compensation(self, saga_id: str, step_name: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(saga_id, safe="")
+        st = urllib.parse.quote(step_name, safe="")
+        return self._request("POST", f"/admin/v1/sagas/{sid}/compensate/{st}/complete", {})
