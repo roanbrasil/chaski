@@ -16,6 +16,7 @@ pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
 pub mod pipes_http;
+pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
 pub mod schema_http;
@@ -32,7 +33,9 @@ use chaski_agents::{
     TaskManager, VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
-use chaski_core::{Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, now_ns};
+use chaski_core::{
+    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, ReflectionGuard, now_ns,
+};
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
     AiGateway, InMemorySemanticCache, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
@@ -90,6 +93,8 @@ pub struct RunningServer {
     pub windows: Arc<CoalescingWindowEngine>,
     /// Scatter-Gather / Fan-In Barrier Coordinator.
     pub gathers: Arc<GatherCoordinator>,
+    /// Schema-Guided Self-Correction / Reflection Guard.
+    pub reflection: Arc<ReflectionGuard>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -197,6 +202,7 @@ where
 
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
+    let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -234,6 +240,7 @@ where
     let sagas_for_task = Arc::clone(&sagas);
     let windows_for_task = Arc::clone(&windows);
     let gathers_for_task = Arc::clone(&gathers);
+    let reflection_for_task = Arc::clone(&reflection);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -253,10 +260,14 @@ where
             Arc::clone(&sec_for_task),
             Arc::clone(&pipes_for_task),
             Arc::clone(&windows_for_task),
+            Arc::clone(&reflection_for_task),
         )
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
+        .merge(reflection_http::build_reflection_router(
+            reflection_for_task,
+        ))
         .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
         .merge(context_http::build_context_router(
             Arc::clone(&broker_for_task),
@@ -332,6 +343,7 @@ where
         sagas,
         windows,
         gathers,
+        reflection,
         handle,
     })
 }

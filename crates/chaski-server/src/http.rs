@@ -15,8 +15,8 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
 use chaski_core::{
-    Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, StreamQuery, SubscriptionOptions,
-    query_stream,
+    Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, REPAIR_ATTEMPT_HEADER,
+    ReflectionGuard, StreamQuery, SubscriptionOptions, query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -31,6 +31,7 @@ struct AppState {
     security: Arc<SecurityManager>,
     pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
+    reflection: Arc<ReflectionGuard>,
     started_at: Instant,
 }
 
@@ -41,6 +42,7 @@ pub fn build_router(
     security: Arc<SecurityManager>,
     pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
+    reflection: Arc<ReflectionGuard>,
 ) -> Router {
     let state = AppState {
         broker,
@@ -48,6 +50,7 @@ pub fn build_router(
         security,
         pipes,
         windows,
+        reflection,
         started_at: Instant::now(),
     };
 
@@ -314,6 +317,15 @@ async fn publish_event(
         body.traceparent
     };
 
+    let mut env_headers = body.headers;
+    if !env_headers.contains_key(REPAIR_ATTEMPT_HEADER)
+        && let Some(val) = headers
+            .get(REPAIR_ATTEMPT_HEADER)
+            .and_then(|v| v.to_str().ok())
+    {
+        env_headers.insert(REPAIR_ATTEMPT_HEADER.to_owned(), val.to_owned());
+    }
+
     let mut env = CloudEventEnvelope {
         id: body.id,
         source: body.source,
@@ -324,7 +336,7 @@ async fn publish_event(
         correlation_id: body.correlation_id,
         causation_id: body.causation_id,
         traceparent,
-        headers: body.headers,
+        headers: env_headers,
         payload: Bytes::from(payload_bytes),
         ..Default::default()
     };
@@ -333,11 +345,28 @@ async fn publish_event(
         stamp_verified_sender(&mut env, &principal);
     }
 
-    let out = state
-        .broker
-        .publish(&ns, &stream, env.clone())
-        .await
-        .map_err(|e| HttpError(e).into_response())?;
+    let out = match state.broker.publish(&ns, &stream, env.clone()).await {
+        Ok(out) => out,
+        Err(BrokerError::SchemaValidation(msg)) => {
+            let expected_schema = resolve_expected_schema(&state.schema_registry, &ns, &stream);
+            if let Ok(Some(outcome)) = state
+                .reflection
+                .handle_validation_failure(&ns, &stream, &env, &msg, expected_schema)
+                .await
+            {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": msg,
+                        "reflection": outcome,
+                    })),
+                )
+                    .into_response());
+            }
+            return Err(HttpError(BrokerError::SchemaValidation(msg)).into_response());
+        }
+        Err(e) => return Err(HttpError(e).into_response()),
+    };
     if !out.deduplicated {
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
@@ -354,6 +383,22 @@ async fn publish_event(
             "deduplicated": out.deduplicated,
         })),
     ))
+}
+
+fn resolve_expected_schema(
+    registry: &SchemaRegistry,
+    ns: &str,
+    stream: &str,
+) -> Option<serde_json::Value> {
+    let ns_subject = format!("{ns}/{stream}-value");
+    let plain_subject = format!("{stream}-value");
+    let registered = registry
+        .get_latest(&ns_subject)
+        .or_else(|_| registry.get_latest(&plain_subject))
+        .ok()?;
+    serde_json::from_str::<serde_json::Value>(&registered.schema)
+        .ok()
+        .or(Some(serde_json::Value::String(registered.schema)))
 }
 
 async fn query_stream_events(
