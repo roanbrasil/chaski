@@ -47,6 +47,14 @@ async fn openapi_31_spec_and_interactive_docs_e2e() {
         "/a2a",
         "/admin/v1/traces/otlp",
         "/admin/v1/cluster/status",
+        "/admin/v1/windows",
+        "/admin/v1/gathers",
+        "/admin/v1/context/compile",
+        "/admin/v1/reflection/policies",
+        "/admin/v1/evals/compare",
+        "/admin/v1/evals/history",
+        "/admin/v1/budgets",
+        "/admin/v1/budgets/{id}/reserve",
     ] {
         assert!(
             paths.contains_key(expected),
