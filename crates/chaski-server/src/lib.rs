@@ -6,6 +6,7 @@ pub mod ai_http;
 pub mod auth_http;
 pub mod cluster_http;
 pub mod config;
+pub mod context_http;
 pub mod gather_http;
 pub mod grpc;
 pub mod http;
@@ -251,7 +252,13 @@ where
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
-        .merge(saga_http::build_saga_router(sagas_for_task))
+        .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
+        .merge(context_http::build_context_router(
+            Arc::clone(&broker_for_task),
+            Arc::clone(&mem_for_task),
+            Arc::clone(&tasks_for_task),
+            sagas_for_task,
+        ))
         .merge(schema_http::build_schema_router(Arc::clone(
             &schema_for_task,
         )))
