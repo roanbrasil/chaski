@@ -12,6 +12,7 @@ pub mod eval_http;
 pub mod gather_http;
 pub mod grpc;
 pub mod http;
+pub mod inbox_http;
 pub mod ingest_http;
 pub mod mcp_http;
 pub mod memory_http;
@@ -36,7 +37,8 @@ use chaski_agents::{
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
-    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, ReflectionGuard, now_ns,
+    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore, ReflectionGuard,
+    now_ns,
 };
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
@@ -209,6 +211,7 @@ where
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
+    let inbox = Arc::new(InboxStore::new());
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -277,6 +280,10 @@ where
         ))
         .merge(eval_http::build_eval_router(Arc::clone(&broker_for_task)))
         .merge(budget_http::build_budget_router(budgets_for_task))
+        .merge(inbox_http::build_inbox_router(
+            Arc::clone(&broker_for_task),
+            inbox,
+        ))
         .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
         .merge(context_http::build_context_router(
             Arc::clone(&broker_for_task),
