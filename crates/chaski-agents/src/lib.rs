@@ -26,7 +26,10 @@ pub use memory::{
     MEMORY_AUDIT_STREAM, MemoryEntry, MemorySearchHit, MemorySearchQuery, UpsertMemoryRequest,
     VectorMemoryStore,
 };
-pub use registry::{AgentCard, AgentRegistry, CapabilitySpec, RoutingStrategy, SemanticRouter};
+pub use registry::{
+    AgentCard, AgentCircuitSnapshot, AgentRegistry, CapabilitySpec, CircuitState, RoutingStrategy,
+    SemanticRouter,
+};
 pub use saga::{
     SAGAS_STREAM, SagaOrchestrator, SagaRecord, SagaStatus, SagaStepDef, SagaStepState,
     SagaStepStatus, StartSagaRequest,
