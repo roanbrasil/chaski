@@ -6,85 +6,126 @@
 
 <p align="center">
   <strong>An open-source event broker built for AI agents, written in Rust.</strong><br/>
-  <em>One self-hosted binary for Event-Driven Agentic Architecture.</em>
+  <em>One self-hosted binary for Event-Driven Agentic Architecture (EDAA).</em>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
-  <img src="https://img.shields.io/badge/version-0.1.0-green.svg" alt="Version: 0.1.0" />
+  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v0.9.0-green.svg" alt="Release: v0.9.0" /></a>
 </p>
 
 ---
 
-## Vision
+## Why Chaski?
 
-**Chaski** is a single, self-hosted Rust binary that gives a fleet of AI agents everything they need to communicate reliably, safely, and observably:
+Agents are easy to write. The hard part of a multi-agent system is the **substrate between them**: durable logs, contract enforcement, deduplication, cost protection, human-in-the-loop approvals, saga compensation, and replayable evaluations.
 
-- **Durable Event Log** — Append-only partitioned streams, consumer groups, ack/nack, visibility timeouts, dead-letter streams, delayed delivery, key compaction, replay, and request-reply.
-- **Contract-First Schema Registry** — JSON Schema, Avro, and Protobuf validation on every publish, compatibility enforcement, PII field markers, and a Confluent-compatible REST API.
-- **Agent Runtime Layer** — Agent cards, capability-based routing, task lifecycle state machines, loop/budget/deadline interceptors, Human-in-the-Loop (HITL) approval streams, and shared versioned KV/object state.
-- **Built-in AI Gateway** — OpenAI-compatible HTTP endpoint with multi-provider routing (OpenAI, Anthropic, Ollama, vLLM), fallbacks, circuit breakers, virtual keys, token/cost budget enforcement, caching, and guardrails.
-- **Native Protocol Gateways** — Bidirectional **A2A v1.0** and **MCP 2026-07-28** server & client/proxy gateways.
-- **Embedded Web Console** — Real-time web UI compiled directly into the binary for streams, task causation graphs, HITL approvals, schemas, agents, and LLM spend.
-- **Security & Observability** — mTLS, JWT/OIDC, RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, OpenTelemetry tracing, Prometheus metrics, and task replay.
+**Chaski** ships all of that in **one self-hosted, air-gap-ready Rust binary** with zero telemetry:
 
-## Core Principles
+| Layer | Capabilities |
+|---|---|
+| **Durable Core Log** | Segmented append-only log with CRC32 framing, configurable `fsync`, key compaction, retention, consumer groups, visibility timeouts, per-group DLQ, idempotency payload-hash guard, outbox batch flush & consumer inbox dedup. |
+| **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, `CloudEvents` agent envelope, embedded **OpenAPI 3.1** (`/openapi.json`) and air-gap interactive Explorer (`/docs`). |
+| **Schema Registry & Governance** | **JSON Schema, Apache Avro & Protobuf** behind one `SchemaFormat` trait, Confluent-compatible REST API, compatibility modes (`BACKWARD`/`FORWARD`/`FULL` + `_TRANSITIVE`), PII markers, Consumer-Driven Contracts (CDC), Tool Schema Registry, and **Schema-Guided Self-Correction / Reflection Loop** (`chaski.schema.repair_requested`). |
+| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
+| **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, prompt-injection & PII guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy, and bidirectional **A2A `v1.0`** gateway. |
+| **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, and **Raft Clustering**. |
+| **Embedded Web Console v6** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, and evals & budgets. |
 
-- **Single binary, single node first** — Raft clustering is additive (Phase 10) without rewriting storage or upper layers.
-- **Contracts first** — No message enters a stream without passing schema validation (unless explicitly marked schemaless).
-- **Everything is an event** — LLM calls, MCP tool invocations, task transitions, and policy decisions are appended to auditable, replayable streams.
-- **Air-gap ready & zero telemetry** — Full support for local models (Ollama, vLLM) with zero phone-home.
-- **Untrusted payload boundary** — Prompt injections in message payloads can never alter broker routing, authz, or control flow.
+---
 
-## Documentation
+## Quick Start
 
-- [Architecture & System Design](docs/design/00-architecture.md)
-- [Implementation Roadmap](docs/design/01-roadmap.md)
-- [Phase 1 Benchmarks](docs/benchmarks/phase-1.md)
-
-## Quick Start (v0.1.0)
+### Option 1: Docker (GHCR)
 
 ```bash
-# Install the CLI + single-binary server from crates.io
-cargo install chaski-cli
+docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v0.9.0
+```
 
-# Start the broker (gRPC on :50051, HTTP/SSE/WS on :8080)
-chaski server --data-dir ./data
+Open:
+- **Web Console**: `http://127.0.0.1:8080/ui`
+- **Interactive OpenAPI 3.1 Explorer**: `http://127.0.0.1:8080/docs`
+- **Prometheus Metrics**: `http://127.0.0.1:8080/metrics`
 
-# In another terminal: create a stream, publish, and tail
+### Option 2: Prebuilt Binary or Cargo
+
+Download a prebuilt Linux (`x86_64`) or macOS (`aarch64`) archive + `.sha256` from [GitHub Releases](https://github.com/roanbrasil/chaski/releases), or build from source:
+
+```bash
+cargo run -p chaski-cli -- server --data-dir ./data
+```
+
+In another terminal:
+
+```bash
+# Streams & live tail
 chaski streams create tasks --partitions 2
-chaski streams publish tasks '{"goal":"analyze Q4 metrics"}' --key task-1
+chaski streams publish tasks '{"goal":"audit Q4 invoices"}' --key case-1
 chaski tail tasks --from-beginning
+
+# Query with JSON predicates & group_by
+chaski query tasks --group-by event_type
+
+# CI/CD Eval Drift Gate (exits non-zero if pass_rate < min_pass_rate)
+chaski eval compare --baseline triage.baseline --candidate triage.candidate --min-pass-rate 0.95
 ```
 
-Or run the self-contained Rust pub/sub + request-reply example:
+### Option 3: Run the EDAA Support-Triage Reference Demo
 
 ```bash
-cargo run -p chaski-client --example pubsub_reqrep
+python3 examples/edaa-support-triage/run_triage_demo.py
 ```
+
+Exercises Schema Reflection Loop, Two-Phase Budget Reservation (`402` fan-out guard), Event-Sourced Saga with LIFO reverse compensation, and Baseline vs Candidate Eval Drift Gate end-to-end.
+
+### Option 4: 3-Node Raft Cluster
+
+```bash
+docker compose -f deploy/docker-compose.cluster.yml up -d
+```
+
+See also [Helm Chart](deploy/helm/chaski/) and [Hardened Systemd Unit](deploy/systemd/chaski.service).
+
+---
+
+## SDKs
+
+- **Rust**: `crates/chaski-client` (async gRPC + streaming)
+- **Python (zero dependencies)**: `sdks/python/` (`ChaskiClient`)
+- **TypeScript / Node 20+ (zero dependencies)**: `sdks/typescript/` (`@chaski/sdk`)
+
+---
 
 ## Workspace Layout
 
 ```text
 crates/
 ├── chaski-proto        # Protobuf & gRPC definitions
-├── chaski-log          # Durable append-only log, storage traits & crash recovery
-├── chaski-core         # CloudEvents envelope, consumer groups & interceptors
-├── chaski-schema       # Schema registry (JSON Schema, Avro, Protobuf)
-├── chaski-agents       # Agent registry, capability router, Task FSM & HITL
-├── chaski-gateway-ai   # Built-in OpenAI-compatible AI Gateway
+├── chaski-log          # Durable append-only log, storage traits, Raft consensus
+├── chaski-core         # CloudEvents envelope, broker, query, pipes, windows, scheduler, reflection, evals, inbox
+├── chaski-schema       # Schema registry (JSON Schema, Avro, Protobuf) + CDC + Upcasters
+├── chaski-agents       # Agent registry + circuit breakers, Task FSM, HITL, Vector Memory, Sagas, Gathers, Budget Guard
+├── chaski-gateway-ai   # Built-in OpenAI-compatible AI Gateway + Semantic Cache + Guardrails
 ├── chaski-gateway-a2a  # Native A2A v1.0 gateway (server & client)
-├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (server & proxy)
-├── chaski-auth         # mTLS, JWT/OIDC, API keys, RBAC, namespaces & audit
-├── chaski-server       # Single-binary daemon + embedded Web Console
+├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (19 built-in tools + proxy)
+├── chaski-auth         # mTLS, JWT/OIDC, API keys, RBAC, namespaces & tamper-evident audit
+├── chaski-server       # Single-binary daemon + OpenAPI 3.1 + embedded Web Console v6
 ├── chaski-cli          # Operational CLI (`chaski`)
 └── chaski-client       # Official async Rust SDK
-web/                    # Embedded Web Console (React + TypeScript)
-sdks/                   # Python & TypeScript SDKs
-examples/               # Reference agentic patterns
-deploy/                 # Docker, Helm chart & systemd
+web/                    # Embedded Web Console v6 (React + TypeScript -> single-file HTML)
+sdks/                   # Zero-dependency Python & TypeScript SDKs
+examples/               # Runnable reference patterns (`edaa-support-triage`, `patterns/`, `seed_demo.sh`)
+docs/                   # Architecture design, roadmap & criterion benchmarks
+deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit & Prometheus config
 ```
+
+## Documentation
+
+- [Architecture & System Design](docs/design/00-architecture.md)
+- [Implementation Roadmap](docs/design/01-roadmap.md)
+- [Phase 1 Benchmarks](docs/benchmarks/phase-1.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
