@@ -119,9 +119,100 @@ pub trait SemanticRouter: Send + Sync {
     async fn select_agent(&self, intent: &str, candidates: &[AgentCard]) -> Option<String>;
 }
 
+/// Circuit breaker state for an individual registered agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitState {
+    /// Normal healthy routing.
+    #[default]
+    Closed,
+    /// Quarantined: skipped by capability and semantic routers until cooldown elapses.
+    Open,
+    /// Cooldown elapsed: eligible for probe traffic; closes on next success.
+    HalfOpen,
+}
+
+/// Public telemetry snapshot of an agent's health circuit breaker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCircuitSnapshot {
+    /// Namespace of the agent.
+    pub namespace: String,
+    /// Agent ID.
+    pub agent_id: String,
+    /// Current circuit breaker state (`closed`, `open`, or `half_open`).
+    pub state: CircuitState,
+    /// Consecutive failures since last success or reset.
+    pub consecutive_failures: u32,
+    /// Failure count threshold that trips the circuit open.
+    pub failure_threshold: u32,
+    /// Quarantine cooldown duration in milliseconds.
+    pub cooldown_ms: u64,
+    /// Timestamp (ns) when the circuit was opened (`0` when closed).
+    pub opened_at_ns: i64,
+    /// Cumulative failures recorded.
+    pub total_failures: u64,
+    /// Cumulative successes recorded.
+    pub total_successes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct AgentCircuit {
+    state: CircuitState,
+    consecutive_failures: u32,
+    failure_threshold: u32,
+    cooldown_ms: u64,
+    opened_at_ns: i64,
+    total_failures: u64,
+    total_successes: u64,
+}
+
+impl Default for AgentCircuit {
+    fn default() -> Self {
+        Self {
+            state: CircuitState::Closed,
+            consecutive_failures: 0,
+            failure_threshold: 3,
+            cooldown_ms: 30_000,
+            opened_at_ns: 0,
+            total_failures: 0,
+            total_successes: 0,
+        }
+    }
+}
+
+impl AgentCircuit {
+    fn effective_state(&mut self, current_ns: i64) -> CircuitState {
+        if self.state == CircuitState::Open {
+            let cooldown_ns = i64::try_from(self.cooldown_ms)
+                .unwrap_or(30_000)
+                .saturating_mul(1_000_000);
+            if current_ns.saturating_sub(self.opened_at_ns) >= cooldown_ns {
+                self.state = CircuitState::HalfOpen;
+            }
+        }
+        self.state
+    }
+
+    fn snapshot(&mut self, ns: &str, agent_id: &str, current_ns: i64) -> AgentCircuitSnapshot {
+        let state = self.effective_state(current_ns);
+        AgentCircuitSnapshot {
+            namespace: ns.to_owned(),
+            agent_id: agent_id.to_owned(),
+            state,
+            consecutive_failures: self.consecutive_failures,
+            failure_threshold: self.failure_threshold,
+            cooldown_ms: self.cooldown_ms,
+            opened_at_ns: self.opened_at_ns,
+            total_failures: self.total_failures,
+            total_successes: self.total_successes,
+        }
+    }
+}
+
 /// In-memory + thread-safe Agent Registry and Capability Router.
 pub struct AgentRegistry {
     agents: RwLock<HashMap<(String, String), AgentCard>>,
+    circuits: RwLock<HashMap<(String, String), AgentCircuit>>,
     rr: AtomicUsize,
     semantic_router: RwLock<Option<Arc<dyn SemanticRouter>>>,
 }
@@ -144,6 +235,7 @@ impl AgentRegistry {
     pub fn new() -> Self {
         Self {
             agents: RwLock::new(HashMap::new()),
+            circuits: RwLock::new(HashMap::new()),
             rr: AtomicUsize::new(0),
             semantic_router: RwLock::new(None),
         }
@@ -228,16 +320,22 @@ impl AgentRegistry {
         let current_ns = now_ns();
 
         let mut map = self.agents.write().await;
+        let mut circuits = self.circuits.write().await;
         let mut eligible: Vec<String> = map
             .values()
             .filter(|a| {
+                let circuit_ok = circuits
+                    .get_mut(&(a.namespace.clone(), a.agent_id.clone()))
+                    .is_none_or(|c| c.effective_state(current_ns) != CircuitState::Open);
                 a.namespace == ns
                     && a.is_healthy(current_ns)
                     && a.has_capacity()
+                    && circuit_ok
                     && a.capabilities.iter().any(|c| c.name == capability)
             })
             .map(|a| a.agent_id.clone())
             .collect();
+        drop(circuits);
         eligible.sort();
 
         if eligible.is_empty() {
@@ -293,8 +391,14 @@ impl AgentRegistry {
         let current_ns = now_ns();
         let candidates: Vec<AgentCard> = {
             let map = self.agents.read().await;
+            let mut circuits = self.circuits.write().await;
             map.values()
-                .filter(|a| a.namespace == ns && a.is_healthy(current_ns) && a.has_capacity())
+                .filter(|a| {
+                    let circuit_ok = circuits
+                        .get_mut(&(a.namespace.clone(), a.agent_id.clone()))
+                        .is_none_or(|c| c.effective_state(current_ns) != CircuitState::Open);
+                    a.namespace == ns && a.is_healthy(current_ns) && a.has_capacity() && circuit_ok
+                })
                 .cloned()
                 .collect()
         };
@@ -318,5 +422,111 @@ impl AgentRegistry {
         if let Some(card) = map.get_mut(&(ns, agent_id.to_owned())) {
             card.in_flight = card.in_flight.saturating_sub(1);
         }
+    }
+
+    /// Records a failed execution for `(namespace, agent_id)` and trips its circuit open once
+    /// `consecutive_failures >= threshold`.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::AgentNotFound`] if the agent is not registered.
+    pub async fn record_failure(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+        threshold: Option<u32>,
+        cooldown_ms: Option<u64>,
+    ) -> AgentResult<AgentCircuitSnapshot> {
+        let ns = normalize_namespace(namespace);
+        let key = (ns.clone(), agent_id.to_owned());
+        if !self.agents.read().await.contains_key(&key) {
+            return Err(AgentError::AgentNotFound(agent_id.to_owned()));
+        }
+        let now = now_ns();
+        let mut circuits = self.circuits.write().await;
+        let circuit = circuits.entry(key).or_default();
+        if let Some(t) = threshold
+            && t > 0
+        {
+            circuit.failure_threshold = t;
+        }
+        if let Some(c) = cooldown_ms
+            && c > 0
+        {
+            circuit.cooldown_ms = c;
+        }
+        circuit.consecutive_failures = circuit.consecutive_failures.saturating_add(1);
+        circuit.total_failures = circuit.total_failures.saturating_add(1);
+        if circuit.consecutive_failures >= circuit.failure_threshold {
+            circuit.state = CircuitState::Open;
+            circuit.opened_at_ns = now;
+        }
+        Ok(circuit.snapshot(&ns, agent_id, now))
+    }
+
+    /// Records a successful execution for `(namespace, agent_id)`, closing the circuit if open/half-open.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::AgentNotFound`] if the agent is not registered.
+    pub async fn record_success(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+    ) -> AgentResult<AgentCircuitSnapshot> {
+        let ns = normalize_namespace(namespace);
+        let key = (ns.clone(), agent_id.to_owned());
+        if !self.agents.read().await.contains_key(&key) {
+            return Err(AgentError::AgentNotFound(agent_id.to_owned()));
+        }
+        let now = now_ns();
+        let mut circuits = self.circuits.write().await;
+        let circuit = circuits.entry(key).or_default();
+        circuit.consecutive_failures = 0;
+        circuit.state = CircuitState::Closed;
+        circuit.opened_at_ns = 0;
+        circuit.total_successes = circuit.total_successes.saturating_add(1);
+        Ok(circuit.snapshot(&ns, agent_id, now))
+    }
+
+    /// Manually resets an agent's circuit breaker back to [`CircuitState::Closed`].
+    ///
+    /// # Errors
+    /// Returns [`AgentError::AgentNotFound`] if the agent is not registered.
+    pub async fn reset_circuit(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+    ) -> AgentResult<AgentCircuitSnapshot> {
+        let ns = normalize_namespace(namespace);
+        let key = (ns.clone(), agent_id.to_owned());
+        if !self.agents.read().await.contains_key(&key) {
+            return Err(AgentError::AgentNotFound(agent_id.to_owned()));
+        }
+        let now = now_ns();
+        let mut circuits = self.circuits.write().await;
+        let circuit = circuits.entry(key).or_default();
+        circuit.consecutive_failures = 0;
+        circuit.state = CircuitState::Closed;
+        circuit.opened_at_ns = 0;
+        Ok(circuit.snapshot(&ns, agent_id, now))
+    }
+
+    /// Returns the current circuit breaker snapshot for `(namespace, agent_id)`.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::AgentNotFound`] if the agent is not registered.
+    pub async fn circuit_status(
+        &self,
+        namespace: &str,
+        agent_id: &str,
+    ) -> AgentResult<AgentCircuitSnapshot> {
+        let ns = normalize_namespace(namespace);
+        let key = (ns.clone(), agent_id.to_owned());
+        if !self.agents.read().await.contains_key(&key) {
+            return Err(AgentError::AgentNotFound(agent_id.to_owned()));
+        }
+        let now = now_ns();
+        let mut circuits = self.circuits.write().await;
+        let circuit = circuits.entry(key).or_default();
+        Ok(circuit.snapshot(&ns, agent_id, now))
     }
 }

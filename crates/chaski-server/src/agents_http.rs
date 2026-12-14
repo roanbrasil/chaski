@@ -47,6 +47,22 @@ pub fn build_agents_router(
             "/admin/v1/agents/{ns}/{agent_id}/heartbeat",
             post(agent_heartbeat),
         )
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}/circuit",
+            get(agent_circuit_status),
+        )
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}/health/failure",
+            post(agent_record_failure),
+        )
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}/health/success",
+            post(agent_record_success),
+        )
+        .route(
+            "/admin/v1/agents/{ns}/{agent_id}/circuit/reset",
+            post(agent_circuit_reset),
+        )
         .route("/admin/v1/agents/route", post(route_capability))
         .route(
             "/admin/v1/agents/route/semantic",
@@ -139,6 +155,51 @@ async fn agent_heartbeat(
         .heartbeat(&ns, &agent_id, body.in_flight)
         .await?;
     Ok(Json(card))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CircuitFailureBody {
+    #[serde(default)]
+    threshold: Option<u32>,
+    #[serde(default)]
+    cooldown_ms: Option<u64>,
+}
+
+async fn agent_circuit_status(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+) -> Result<Json<chaski_agents::AgentCircuitSnapshot>, AgentHttpError> {
+    let snap = state.registry.circuit_status(&ns, &agent_id).await?;
+    Ok(Json(snap))
+}
+
+async fn agent_record_failure(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+    body: Option<Json<CircuitFailureBody>>,
+) -> Result<Json<chaski_agents::AgentCircuitSnapshot>, AgentHttpError> {
+    let b = body.map(|j| j.0).unwrap_or_default();
+    let snap = state
+        .registry
+        .record_failure(&ns, &agent_id, b.threshold, b.cooldown_ms)
+        .await?;
+    Ok(Json(snap))
+}
+
+async fn agent_record_success(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+) -> Result<Json<chaski_agents::AgentCircuitSnapshot>, AgentHttpError> {
+    let snap = state.registry.record_success(&ns, &agent_id).await?;
+    Ok(Json(snap))
+}
+
+async fn agent_circuit_reset(
+    State(state): State<AgentsState>,
+    Path((ns, agent_id)): Path<(String, String)>,
+) -> Result<Json<chaski_agents::AgentCircuitSnapshot>, AgentHttpError> {
+    let snap = state.registry.reset_circuit(&ns, &agent_id).await?;
+    Ok(Json(snap))
 }
 
 #[derive(Debug, Deserialize)]
