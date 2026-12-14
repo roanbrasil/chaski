@@ -708,3 +708,69 @@ class ChaskiClient:
             f"/admin/v1/budgets/{bid}/release",
             {"reservation_id": reservation_id},
         )
+
+    # --- Outbox Batch Flush, Consumer Inbox & Agent Circuit Breakers ---
+
+    def outbox_flush(
+        self, stream: str, events: list[dict[str, Any]], *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        return self._request("POST", f"/v1/namespaces/{ns}/streams/{st}/outbox/flush", {"events": events})
+
+    def inbox_claim(
+        self,
+        consumer_group: str,
+        event_id: str,
+        *,
+        source: str = "",
+        ttl_ms: int = 86400000,
+    ) -> dict[str, Any]:
+        grp = urllib.parse.quote(consumer_group, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/inbox/{grp}/claim",
+            {"source": source, "event_id": event_id, "ttl_ms": ttl_ms},
+        )
+
+    def inbox_stats(self, consumer_group: str) -> dict[str, Any]:
+        grp = urllib.parse.quote(consumer_group, safe="")
+        return self._request("GET", f"/admin/v1/inbox/{grp}/stats")
+
+    def agent_circuit_status(
+        self, agent_id: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        aid = urllib.parse.quote(agent_id, safe="")
+        return self._request("GET", f"/admin/v1/agents/{ns}/{aid}/circuit")
+
+    def agent_record_failure(
+        self,
+        agent_id: str,
+        *,
+        threshold: int | None = None,
+        cooldown_ms: int | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        aid = urllib.parse.quote(agent_id, safe="")
+        body: dict[str, Any] = {}
+        if threshold is not None:
+            body["threshold"] = threshold
+        if cooldown_ms is not None:
+            body["cooldown_ms"] = cooldown_ms
+        return self._request("POST", f"/admin/v1/agents/{ns}/{aid}/health/failure", body)
+
+    def agent_record_success(
+        self, agent_id: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        aid = urllib.parse.quote(agent_id, safe="")
+        return self._request("POST", f"/admin/v1/agents/{ns}/{aid}/health/success", {})
+
+    def agent_reset_circuit(
+        self, agent_id: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        aid = urllib.parse.quote(agent_id, safe="")
+        return self._request("POST", f"/admin/v1/agents/{ns}/{aid}/circuit/reset", {})

@@ -461,6 +461,55 @@ async fn openapi_spec() -> Json<Value> {
             "Release unused budget reservation back to pool",
             "200",
         ),
+        (
+            "/v1/namespaces/{ns}/streams/{stream}/outbox/flush",
+            "post",
+            "Streams & Query",
+            "Idempotent batch publish of transactional outbox rows",
+            "200",
+        ),
+        (
+            "/admin/v1/inbox/{consumer_group}/claim",
+            "post",
+            "Streams & Query",
+            "Atomically claim (source, event_id) in consumer deduplication inbox",
+            "200",
+        ),
+        (
+            "/admin/v1/inbox/{consumer_group}/stats",
+            "get",
+            "Streams & Query",
+            "Live consumer inbox deduplication stats",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/{ns}/{agent_id}/circuit",
+            "get",
+            "Agents, Tasks & HITL",
+            "Inspect per-agent health circuit breaker state",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/{ns}/{agent_id}/health/failure",
+            "post",
+            "Agents, Tasks & HITL",
+            "Record agent failure (auto-quarantines when threshold reached)",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/{ns}/{agent_id}/health/success",
+            "post",
+            "Agents, Tasks & HITL",
+            "Record agent success and close circuit breaker",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/{ns}/{agent_id}/circuit/reset",
+            "post",
+            "Agents, Tasks & HITL",
+            "Manually reset agent circuit breaker to closed",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

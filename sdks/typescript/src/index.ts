@@ -485,4 +485,59 @@ export class ChaskiClient {
       reservation_id: reservationId,
     });
   }
+
+  // --- Outbox Batch Flush, Consumer Inbox & Agent Circuit Breakers ---
+
+  outboxFlush(
+    stream: string,
+    events: Record<string, unknown>[],
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const st = encodeURIComponent(stream);
+    return this.request("POST", `/v1/namespaces/${ns}/streams/${st}/outbox/flush`, { events });
+  }
+
+  inboxClaim(
+    consumerGroup: string,
+    opts: { event_id: string; source?: string; ttl_ms?: number }
+  ): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/inbox/${encodeURIComponent(consumerGroup)}/claim`,
+      opts
+    );
+  }
+
+  inboxStats(consumerGroup: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/inbox/${encodeURIComponent(consumerGroup)}/stats`);
+  }
+
+  agentCircuitStatus(agentId: string, namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const aid = encodeURIComponent(agentId);
+    return this.request("GET", `/admin/v1/agents/${ns}/${aid}/circuit`);
+  }
+
+  agentRecordFailure(
+    agentId: string,
+    opts: { threshold?: number; cooldown_ms?: number } = {},
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const aid = encodeURIComponent(agentId);
+    return this.request("POST", `/admin/v1/agents/${ns}/${aid}/health/failure`, opts);
+  }
+
+  agentRecordSuccess(agentId: string, namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const aid = encodeURIComponent(agentId);
+    return this.request("POST", `/admin/v1/agents/${ns}/${aid}/health/success`, {});
+  }
+
+  agentResetCircuit(agentId: string, namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const aid = encodeURIComponent(agentId);
+    return this.request("POST", `/admin/v1/agents/${ns}/${aid}/circuit/reset`, {});
+  }
 }
