@@ -472,7 +472,125 @@ export const api = {
       `/admin/v1/sagas/${encodeURIComponent(id)}/compensate/${encodeURIComponent(step)}/complete`,
       { method: "POST" }
     ),
+  listWindows: () => reqJson<{ windows: CoalescingWindowRule[] }>("/admin/v1/windows"),
+  createWindow: (body: {
+    namespace?: string;
+    source_stream: string;
+    target_stream: string;
+    max_events?: number;
+    max_wait_ms?: number;
+    debounce_ms?: number;
+    event_type_filter?: string;
+  }) =>
+    reqJson<CoalescingWindowRule>("/admin/v1/windows", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteWindow: (id: string) =>
+    reqJson<{ deleted: boolean }>(`/admin/v1/windows/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listGathers: () => reqJson<{ gathers: GatherBarrier[] }>("/admin/v1/gathers"),
+  createGather: (body: {
+    namespace?: string;
+    target_stream: string;
+    expected_contributors: string[];
+    policy?: { mode: string; required?: number };
+    timeout_ms?: number;
+  }) =>
+    reqJson<GatherBarrier>("/admin/v1/gathers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  contributeGather: (id: string, contributor: string, payload: unknown) =>
+    reqJson<GatherBarrier>(`/admin/v1/gathers/${encodeURIComponent(id)}/contribute`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ contributor, payload }),
+    }),
+  compileContext: (body: {
+    namespace?: string;
+    stream?: string;
+    agent_id?: string;
+    query?: string;
+    max_tokens?: number;
+    recent_limit?: number;
+    memory_top_k?: number;
+    include_tasks?: boolean;
+    include_sagas?: boolean;
+  }) =>
+    reqJson<CompiledContextPack>("/admin/v1/context/compile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  listReflectionPolicies: () =>
+    reqJson<{ policies: ReflectionPolicy[] }>("/admin/v1/reflection/policies"),
+  registerReflectionPolicy: (body: {
+    namespace?: string;
+    source_stream: string;
+    repair_stream: string;
+    max_repair_attempts?: number;
+    dlq_stream?: string;
+  }) =>
+    reqJson<ReflectionPolicy>("/admin/v1/reflection/policies", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteReflectionPolicy: (ns: string, stream: string) =>
+    reqJson<{ deleted: boolean }>(
+      `/admin/v1/reflection/policies/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}`,
+      { method: "DELETE" }
+    ),
 };
+
+export interface CoalescingWindowRule {
+  id: string;
+  namespace: string;
+  source_stream: string;
+  target_stream: string;
+  max_events: number;
+  max_wait_ms: number;
+  debounce_ms: number;
+  event_type_filter?: string;
+  flushed_batches: number;
+  coalesced_events: number;
+}
+
+export interface GatherBarrier {
+  id: string;
+  namespace: string;
+  target_stream: string;
+  expected_contributors: string[];
+  status: string;
+  contributions: Record<string, unknown>;
+  deadline_ns: number;
+}
+
+export interface CompiledContextPack {
+  namespace: string;
+  max_tokens: number;
+  estimated_tokens: number;
+  truncated_items: number;
+  sections: {
+    kind: string;
+    source: string;
+    estimated_tokens: number;
+    content: unknown;
+  }[];
+  rendered_prompt: string;
+}
+
+export interface ReflectionPolicy {
+  namespace: string;
+  source_stream: string;
+  repair_stream: string;
+  max_repair_attempts: number;
+  dlq_stream: string;
+}
 
 export interface EventPipeRule {
   id: string;

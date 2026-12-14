@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   GitBranch,
+  Layers,
   Pause,
   Play,
   Plus,
@@ -21,6 +22,7 @@ import {
 import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
 import { MemoryAndQueryView } from "./MemoryAndQueryV3";
 import { PipesAndSagasView } from "./PipesAndSagasV4";
+import { AgentPatternsV5View } from "./AgentPatternsV5";
 import {
   api,
   AgentCard,
@@ -49,6 +51,7 @@ type Page =
   | "schedules"
   | "memory_query"
   | "pipes_sagas"
+  | "patterns_v5"
   | "ops";
 
 function formatBytes(bytes: number): string {
@@ -159,11 +162,35 @@ export default function App() {
             <GitBranch size={16} /> Pipes &amp; Sagas
           </button>
           <button
+            className={page === "patterns_v5" ? "active" : ""}
+            onClick={() => setPage("patterns_v5")}
+          >
+            <Layers size={16} /> Patterns &amp; Context
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
             <Server size={16} /> Cluster, Burst &amp; CDC
           </button>
+          <a
+            href="/docs"
+            target="_blank"
+            rel="noreferrer"
+            className="nav-link"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "8px 12px",
+              color: "inherit",
+              textDecoration: "none",
+              opacity: 0.85,
+              fontSize: 13,
+            }}
+          >
+            <FileCode2 size={16} /> OpenAPI Explorer ↗
+          </a>
         </nav>
 
         <div className="status-pill">
@@ -197,6 +224,7 @@ export default function App() {
         {page === "schedules" && <SchedulesView />}
         {page === "memory_query" && <MemoryAndQueryView streams={streams} />}
         {page === "pipes_sagas" && <PipesAndSagasView />}
+        {page === "patterns_v5" && <AgentPatternsV5View />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>
