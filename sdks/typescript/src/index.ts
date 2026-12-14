@@ -158,4 +158,162 @@ export class ChaskiClient {
   topology(): Promise<{ nodes: Record<string, unknown>[]; edges: Record<string, unknown>[] }> {
     return this.request("GET", "/admin/v1/topology");
   }
+
+  exportOtlpTraces(correlationId = "", taskId = ""): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams({ namespace: this.namespace });
+    if (correlationId) params.set("correlation_id", correlationId);
+    if (taskId) params.set("task_id", taskId);
+    return this.request("GET", `/admin/v1/traces/otlp?${params.toString()}`);
+  }
+
+  upsertMemory(body: {
+    id?: string;
+    namespace?: string;
+    agent_id: string;
+    session_id?: string;
+    content: string;
+    tags?: string[];
+    ttl_ms?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/memory", {
+      namespace: this.namespace,
+      ...body,
+    });
+  }
+
+  searchMemory(body: {
+    namespace?: string;
+    agent_id?: string;
+    session_id?: string;
+    query: string;
+    required_tags?: string[];
+    top_k?: number;
+    min_similarity?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/memory/search", {
+      namespace: this.namespace,
+      ...body,
+    });
+  }
+
+  deleteMemory(memoryId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/admin/v1/memory/${encodeURIComponent(memoryId)}`);
+  }
+
+  queryStream(
+    stream: string,
+    query: {
+      event_type?: string;
+      sender?: string;
+      filters?: { path: string; op: string; value?: unknown }[];
+      group_by?: string;
+      limit?: number;
+    },
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const st = encodeURIComponent(stream);
+    return this.request("POST", `/v1/namespaces/${ns}/streams/${st}/query`, query);
+  }
+
+  routeSemantic(intent: string, minSimilarity = 0.15): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/agents/route/semantic", {
+      namespace: this.namespace,
+      intent,
+      min_similarity: minSimilarity,
+    });
+  }
+
+  createSchedule(body: {
+    id?: string;
+    namespace?: string;
+    stream: string;
+    event_type: string;
+    cron?: string;
+    interval_ms?: number;
+    max_runs?: number;
+    payload?: unknown;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/schedules", {
+      namespace: this.namespace,
+      ...body,
+    });
+  }
+
+  listSchedules(): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/schedules?namespace=${encodeURIComponent(this.namespace)}`);
+  }
+
+  triggerSchedule(scheduleId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/admin/v1/schedules/${encodeURIComponent(scheduleId)}/trigger`, {});
+  }
+
+  deleteSchedule(scheduleId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/admin/v1/schedules/${encodeURIComponent(scheduleId)}`);
+  }
+
+  createPipe(body: {
+    id?: string;
+    namespace?: string;
+    source_stream: string;
+    target_stream: string;
+    event_type_filter?: string;
+    filters?: { path: string; op: string; value?: unknown }[];
+    override_event_type?: string;
+    add_headers?: Record<string, string>;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/pipes", {
+      namespace: this.namespace,
+      ...body,
+    });
+  }
+
+  listPipes(): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/pipes?namespace=${encodeURIComponent(this.namespace)}`);
+  }
+
+  deletePipe(pipeId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/admin/v1/pipes/${encodeURIComponent(pipeId)}`);
+  }
+
+  startSaga(
+    name: string,
+    steps: { name: string; action: string; compensation?: string; payload?: unknown }[],
+    sagaId?: string
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/sagas", {
+      id: sagaId,
+      namespace: this.namespace,
+      name,
+      steps,
+    });
+  }
+
+  getSaga(sagaId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/sagas/${encodeURIComponent(sagaId)}`);
+  }
+
+  completeSagaStep(sagaId: string, stepName: string, output: unknown = null): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/sagas/${encodeURIComponent(sagaId)}/step/${encodeURIComponent(stepName)}/complete`,
+      { output }
+    );
+  }
+
+  failSagaStep(sagaId: string, stepName: string, reason: string): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/sagas/${encodeURIComponent(sagaId)}/step/${encodeURIComponent(stepName)}/fail`,
+      { reason }
+    );
+  }
+
+  completeSagaCompensation(sagaId: string, stepName: string): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/sagas/${encodeURIComponent(sagaId)}/compensate/${encodeURIComponent(stepName)}/complete`,
+      {}
+    );
+  }
 }
