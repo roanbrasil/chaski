@@ -18,6 +18,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 pub mod schema_http;
 pub mod ui;
+pub mod windows_http;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -29,7 +30,7 @@ use chaski_agents::{
     VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
-use chaski_core::{Broker, EventPipeEngine, EventScheduler, now_ns};
+use chaski_core::{Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, now_ns};
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
     AiGateway, InMemorySemanticCache, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
@@ -83,6 +84,8 @@ pub struct RunningServer {
     pub pipes: Arc<EventPipeEngine>,
     /// Event-Sourced Saga Orchestrator (`_sys.sagas`).
     pub sagas: Arc<SagaOrchestrator>,
+    /// Event Coalescing, Debouncing & Windowed Micro-Batching Engine.
+    pub windows: Arc<CoalescingWindowEngine>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -183,9 +186,11 @@ where
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     let _ = sagas.rebuild_from_log("default").await;
+    let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
 
     spawn_timeout_watcher(&task_manager);
     spawn_scheduler_loop(&scheduler);
+    spawn_windows_flush_loop(&windows);
 
     let grpc_listener = TcpListener::bind(config.grpc_addr).await?;
     let grpc_addr = grpc_listener.local_addr()?;
@@ -217,6 +222,7 @@ where
     let mem_for_task = Arc::clone(&memory_store);
     let pipes_for_task = Arc::clone(&pipes);
     let sagas_for_task = Arc::clone(&sagas);
+    let windows_for_task = Arc::clone(&windows);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -235,8 +241,10 @@ where
             Arc::clone(&schema_for_task),
             Arc::clone(&sec_for_task),
             Arc::clone(&pipes_for_task),
+            Arc::clone(&windows_for_task),
         )
         .merge(pipes_http::build_pipes_router(pipes_for_task))
+        .merge(windows_http::build_windows_router(windows_for_task))
         .merge(saga_http::build_saga_router(sagas_for_task))
         .merge(schema_http::build_schema_router(Arc::clone(
             &schema_for_task,
@@ -304,8 +312,24 @@ where
         memory_store,
         pipes,
         sagas,
+        windows,
         handle,
     })
+}
+
+fn spawn_windows_flush_loop(windows: &Arc<CoalescingWindowEngine>) {
+    let weak_win = Arc::downgrade(windows);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(w) = weak_win.upgrade() else {
+                break;
+            };
+            let _ = w.tick_flush(now_ns()).await;
+        }
+    });
 }
 
 fn spawn_scheduler_loop(scheduler: &Arc<EventScheduler>) {

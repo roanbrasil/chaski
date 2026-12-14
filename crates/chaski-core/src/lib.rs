@@ -10,6 +10,7 @@ pub mod otlp;
 pub mod pipes;
 pub mod query;
 pub mod scheduler;
+pub mod windows;
 
 pub use broker::{
     Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, SchemaValidator, StreamSummary,
@@ -33,4 +34,7 @@ pub use query::{
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
     TIMERS_AUDIT_STREAM, parse_schedule_expr,
+};
+pub use windows::{
+    CoalescingWindowEngine, CoalescingWindowRule, CreateWindowRequest, FlushedBatch,
 };
