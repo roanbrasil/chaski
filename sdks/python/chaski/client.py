@@ -475,3 +475,129 @@ class ChaskiClient:
         sid = urllib.parse.quote(saga_id, safe="")
         st = urllib.parse.quote(step_name, safe="")
         return self._request("POST", f"/admin/v1/sagas/{sid}/compensate/{st}/complete", {})
+
+    # --- Coalescing Windows, Scatter-Gather, Context Compiler & Reflection ---
+
+    def create_window(
+        self,
+        source_stream: str,
+        target_stream: str,
+        *,
+        max_events: int = 10,
+        max_wait_ms: int = 5000,
+        debounce_ms: int = 0,
+        event_type_filter: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "source_stream": source_stream,
+            "target_stream": target_stream,
+            "max_events": max_events,
+            "max_wait_ms": max_wait_ms,
+            "debounce_ms": debounce_ms,
+        }
+        if event_type_filter:
+            body["event_type_filter"] = event_type_filter
+        return self._request("POST", "/admin/v1/windows", body)
+
+    def list_windows(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/windows")
+
+    def delete_window(self, window_id: str) -> dict[str, Any]:
+        wid = urllib.parse.quote(window_id, safe="")
+        return self._request("DELETE", f"/admin/v1/windows/{wid}")
+
+    def create_gather(
+        self,
+        target_stream: str,
+        expected_contributors: list[str],
+        *,
+        policy: dict[str, Any] | None = None,
+        timeout_ms: int = 30000,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "target_stream": target_stream,
+            "expected_contributors": expected_contributors,
+            "timeout_ms": timeout_ms,
+        }
+        if policy:
+            body["policy"] = policy
+        return self._request("POST", "/admin/v1/gathers", body)
+
+    def list_gathers(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/gathers")
+
+    def get_gather(self, gather_id: str) -> dict[str, Any]:
+        gid = urllib.parse.quote(gather_id, safe="")
+        return self._request("GET", f"/admin/v1/gathers/{gid}")
+
+    def contribute_gather(
+        self, gather_id: str, contributor: str, payload: Any
+    ) -> dict[str, Any]:
+        gid = urllib.parse.quote(gather_id, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/gathers/{gid}/contribute",
+            {"contributor": contributor, "payload": payload},
+        )
+
+    def compile_context(
+        self,
+        *,
+        stream: str | None = None,
+        agent_id: str | None = None,
+        query: str | None = None,
+        max_tokens: int = 2048,
+        recent_limit: int = 20,
+        memory_top_k: int = 5,
+        include_tasks: bool = True,
+        include_sagas: bool = True,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "max_tokens": max_tokens,
+            "recent_limit": recent_limit,
+            "memory_top_k": memory_top_k,
+            "include_tasks": include_tasks,
+            "include_sagas": include_sagas,
+        }
+        if stream:
+            body["stream"] = stream
+        if agent_id:
+            body["agent_id"] = agent_id
+        if query:
+            body["query"] = query
+        return self._request("POST", "/admin/v1/context/compile", body)
+
+    def register_reflection_policy(
+        self,
+        source_stream: str,
+        repair_stream: str,
+        *,
+        max_repair_attempts: int = 3,
+        dlq_stream: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "source_stream": source_stream,
+            "repair_stream": repair_stream,
+            "max_repair_attempts": max_repair_attempts,
+        }
+        if dlq_stream:
+            body["dlq_stream"] = dlq_stream
+        return self._request("POST", "/admin/v1/reflection/policies", body)
+
+    def list_reflection_policies(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/reflection/policies")
+
+    def delete_reflection_policy(
+        self, source_stream: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(source_stream, safe="")
+        return self._request("DELETE", f"/admin/v1/reflection/policies/{ns}/{st}")

@@ -67,6 +67,29 @@ class TestPythonSdkParity(unittest.TestCase):
                 "/admin/v1/sagas/sg1/compensate/s1/complete",
             )
             self.assertIn("/admin/v1/traces/otlp", client.export_otlp_traces(correlation_id="c1")["path"])
+            self.assertEqual(client.create_window("raw", "batch")["path"], "/admin/v1/windows")
+            self.assertEqual(client.list_windows()["path"], "/admin/v1/windows")
+            self.assertEqual(client.delete_window("w1")["path"], "/admin/v1/windows/w1")
+            self.assertEqual(client.create_gather("out", ["a", "b"])["path"], "/admin/v1/gathers")
+            self.assertEqual(client.list_gathers()["path"], "/admin/v1/gathers")
+            self.assertEqual(client.get_gather("g1")["path"], "/admin/v1/gathers/g1")
+            self.assertEqual(
+                client.contribute_gather("g1", "a", {"ok": True})["path"],
+                "/admin/v1/gathers/g1/contribute",
+            )
+            self.assertEqual(
+                client.compile_context(stream="orders", max_tokens=512)["path"],
+                "/admin/v1/context/compile",
+            )
+            self.assertEqual(
+                client.register_reflection_policy("orders", "orders.repair")["path"],
+                "/admin/v1/reflection/policies",
+            )
+            self.assertEqual(client.list_reflection_policies()["path"], "/admin/v1/reflection/policies")
+            self.assertEqual(
+                client.delete_reflection_policy("orders")["path"],
+                "/admin/v1/reflection/policies/acme/orders",
+            )
         finally:
             srv.shutdown()
             srv.server_close()
