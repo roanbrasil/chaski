@@ -9,6 +9,7 @@ pub mod observability;
 pub mod otlp;
 pub mod pipes;
 pub mod query;
+pub mod reflection;
 pub mod scheduler;
 pub mod windows;
 
@@ -30,6 +31,10 @@ pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule, PipeForwardOu
 pub use query::{
     FieldFilter, FilterOp, QueriedEvent, StreamQuery, StreamQueryResponse, eval_field_filter,
     query_stream,
+};
+pub use reflection::{
+    REPAIR_ATTEMPT_HEADER, REPAIR_EXHAUSTED_EVENT_TYPE, REPAIR_REQUESTED_EVENT_TYPE,
+    ReflectionGuard, ReflectionOutcome, ReflectionPolicy,
 };
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
