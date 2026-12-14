@@ -12,6 +12,7 @@ authors.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chaski-core.workspace = true
+chaski-log.workspace = true
 chaski-proto.workspace = true
 redb.workspace = true
 serde.workspace = true

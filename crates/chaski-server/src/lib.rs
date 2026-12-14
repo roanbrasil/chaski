@@ -13,6 +13,7 @@ pub mod mcp_http;
 pub mod memory_http;
 pub mod obs_http;
 pub mod pipes_http;
+pub mod saga_http;
 pub mod scheduler_http;
 pub mod schema_http;
 pub mod ui;
@@ -23,7 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, TaskManager, VectorMemoryStore,
+    AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, SagaOrchestrator, TaskManager,
+    VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{Broker, EventPipeEngine, EventScheduler, now_ns};
@@ -78,6 +80,8 @@ pub struct RunningServer {
     pub memory_store: Arc<VectorMemoryStore>,
     /// Declarative stream-to-stream Event Pipe engine.
     pub pipes: Arc<EventPipeEngine>,
+    /// Event-Sourced Saga Orchestrator (`_sys.sagas`).
+    pub sagas: Arc<SagaOrchestrator>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -176,6 +180,8 @@ where
 
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
+    let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
+    let _ = sagas.rebuild_from_log("default").await;
 
     spawn_timeout_watcher(&task_manager);
     spawn_scheduler_loop(&scheduler);
@@ -209,6 +215,7 @@ where
     let sched_for_task = Arc::clone(&scheduler);
     let mem_for_task = Arc::clone(&memory_store);
     let pipes_for_task = Arc::clone(&pipes);
+    let sagas_for_task = Arc::clone(&sagas);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -229,6 +236,7 @@ where
             Arc::clone(&pipes_for_task),
         )
         .merge(pipes_http::build_pipes_router(pipes_for_task))
+        .merge(saga_http::build_saga_router(sagas_for_task))
         .merge(schema_http::build_schema_router(Arc::clone(
             &schema_for_task,
         )))
@@ -293,6 +301,7 @@ where
         scheduler,
         memory_store,
         pipes,
+        sagas,
         handle,
     })
 }

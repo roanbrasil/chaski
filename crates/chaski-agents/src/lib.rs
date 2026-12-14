@@ -5,6 +5,7 @@ pub mod error;
 pub mod interceptors;
 pub mod memory;
 pub mod registry;
+pub mod saga;
 pub mod semantic;
 pub mod state;
 pub mod tasks;
@@ -19,6 +20,10 @@ pub use memory::{
     VectorMemoryStore,
 };
 pub use registry::{AgentCard, AgentRegistry, CapabilitySpec, RoutingStrategy, SemanticRouter};
+pub use saga::{
+    SAGAS_STREAM, SagaOrchestrator, SagaRecord, SagaStatus, SagaStepDef, SagaStepState,
+    SagaStepStatus, StartSagaRequest,
+};
 pub use semantic::{
     CosineSemanticRouter, DEFAULT_VECTOR_DIM, EmbedderFn, SemanticRouteMatch, cosine_similarity,
     hash_embed,
