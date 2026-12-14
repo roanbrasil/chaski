@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use chaski_agents::{
-    AgentRegistry, MemorySearchQuery, SagaOrchestrator, StartSagaRequest, TaskManager,
-    UpsertMemoryRequest, VectorMemoryStore,
+    AgentRegistry, BudgetGuard, MemorySearchQuery, ReserveBudgetRequest, SagaOrchestrator,
+    SettleBudgetRequest, StartSagaRequest, TaskManager, UpsertMemoryRequest, VectorMemoryStore,
 };
 use chaski_core::{
-    Broker, CreatePipeRequest, CreateScheduleRequest, EventPipeEngine, EventScheduler, StreamQuery,
-    normalize_namespace, now_ns, query_stream,
+    Broker, CreatePipeRequest, CreateScheduleRequest, EvalCompareRequest, EventPipeEngine,
+    EventScheduler, StreamQuery, normalize_namespace, now_ns, query_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -62,6 +62,7 @@ pub struct McpGateway {
     sagas: Arc<SagaOrchestrator>,
     scheduler: Arc<EventScheduler>,
     pipes: Arc<EventPipeEngine>,
+    budgets: Arc<BudgetGuard>,
     proxy: Arc<McpProxy>,
     triggers: Arc<WebhookTriggerManager>,
     guardrails: RwLock<Vec<Arc<dyn McpGuardrail>>>,
@@ -86,6 +87,7 @@ impl McpGateway {
         let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
         let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
         let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
+        let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
         let (notifications, _) = broadcast::channel(256);
         Self {
             broker,
@@ -96,6 +98,7 @@ impl McpGateway {
             sagas,
             scheduler,
             pipes,
+            budgets,
             proxy,
             triggers,
             guardrails: RwLock::new(Vec::new()),
@@ -111,6 +114,13 @@ impl McpGateway {
     #[must_use]
     pub fn with_memory_store(mut self, memory_store: Arc<VectorMemoryStore>) -> Self {
         self.memory_store = memory_store;
+        self
+    }
+
+    /// Attaches a shared [`BudgetGuard`] so MCP budget tools share state with REST APIs.
+    #[must_use]
+    pub fn with_budget_guard(mut self, budgets: Arc<BudgetGuard>) -> Self {
+        self.budgets = budgets;
         self
     }
 
@@ -513,6 +523,68 @@ impl McpGateway {
                 }),
                 true,
             ),
+            make_tool(
+                "chaski_eval_compare",
+                "Run a baseline-vs-candidate semantic drift evaluation and release gate (persisted to _sys.evals).",
+                json!({
+                    "type": "object",
+                    "required": ["baseline_stream", "candidate_stream"],
+                    "properties": {
+                        "namespace": { "type": "string" },
+                        "name": { "type": "string" },
+                        "baseline_stream": { "type": "string" },
+                        "candidate_stream": { "type": "string" },
+                        "event_type": { "type": "string" },
+                        "ignore_fields": { "type": "array", "items": { "type": "string" } },
+                        "min_pass_rate": { "type": "number" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_budget_reserve",
+                "Atomically reserve estimated USD/tokens against a two-phase BudgetGuard before fan-out calls.",
+                json!({
+                    "type": "object",
+                    "required": ["budget_id"],
+                    "properties": {
+                        "budget_id": { "type": "string" },
+                        "reservation_id": { "type": "string" },
+                        "estimated_usd": { "type": "number" },
+                        "estimated_tokens": { "type": "integer" },
+                        "ttl_ms": { "type": "integer" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_budget_settle",
+                "Settle an active budget reservation with actual observed USD and token usage.",
+                json!({
+                    "type": "object",
+                    "required": ["budget_id", "reservation_id"],
+                    "properties": {
+                        "budget_id": { "type": "string" },
+                        "reservation_id": { "type": "string" },
+                        "actual_usd": { "type": "number" },
+                        "actual_tokens": { "type": "integer" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_budget_release",
+                "Release an unused budget reservation back to the available pool.",
+                json!({
+                    "type": "object",
+                    "required": ["budget_id", "reservation_id"],
+                    "properties": {
+                        "budget_id": { "type": "string" },
+                        "reservation_id": { "type": "string" }
+                    }
+                }),
+                false,
+            ),
         ]
     }
 
@@ -646,6 +718,10 @@ impl McpGateway {
             "chaski_schedule_list" => self.tool_schedule_list(&args).await,
             "chaski_pipe_create" => self.tool_pipe_create(ctx, &args).await,
             "chaski_pipe_list" => self.tool_pipe_list(&args).await,
+            "chaski_eval_compare" => self.tool_eval_compare(ctx, &args).await,
+            "chaski_budget_reserve" => self.tool_budget_reserve(&args).await,
+            "chaski_budget_settle" => self.tool_budget_settle(&args).await,
+            "chaski_budget_release" => self.tool_budget_release(&args).await,
             other => Err(McpError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -979,6 +1055,64 @@ impl McpGateway {
             .filter(|s| !s.is_empty());
         let pipes = self.pipes.list(ns).await;
         Ok(ToolCallResult::ok_json(json!({ "pipes": pipes })))
+    }
+
+    async fn tool_eval_compare(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let mut req: EvalCompareRequest = serde_json::from_value(args.clone()).map_err(|e| {
+            McpError::InvalidParams(format!("invalid chaski_eval_compare args: {e}"))
+        })?;
+        if req.namespace.trim().is_empty() {
+            req.namespace = normalize_namespace(&ctx.namespace);
+        }
+        let report = run_eval_compare(&self.broker, &req).await?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(report)?))
+    }
+
+    async fn tool_budget_reserve(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let budget_id = args
+            .get("budget_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'budget_id'".to_owned()))?;
+        let req: ReserveBudgetRequest = serde_json::from_value(args.clone()).map_err(|e| {
+            McpError::InvalidParams(format!("invalid chaski_budget_reserve args: {e}"))
+        })?;
+        match self.budgets.reserve(budget_id, req).await {
+            Ok(res) => Ok(ToolCallResult::ok_json(serde_json::to_value(res)?)),
+            Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
+        }
+    }
+
+    async fn tool_budget_settle(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let budget_id = args
+            .get("budget_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'budget_id'".to_owned()))?;
+        let req: SettleBudgetRequest = serde_json::from_value(args.clone()).map_err(|e| {
+            McpError::InvalidParams(format!("invalid chaski_budget_settle args: {e}"))
+        })?;
+        match self.budgets.settle(budget_id, req).await {
+            Ok(snap) => Ok(ToolCallResult::ok_json(serde_json::to_value(snap)?)),
+            Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
+        }
+    }
+
+    async fn tool_budget_release(&self, args: &Value) -> McpResult<ToolCallResult> {
+        let budget_id = args
+            .get("budget_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'budget_id'".to_owned()))?;
+        let reservation_id = args
+            .get("reservation_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpError::InvalidParams("missing 'reservation_id'".to_owned()))?;
+        match self.budgets.release(budget_id, reservation_id).await {
+            Ok(snap) => Ok(ToolCallResult::ok_json(serde_json::to_value(snap)?)),
+            Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
+        }
     }
 
     async fn handle_resources_list(&self, _ctx: &RequestContext) -> McpResult<Value> {

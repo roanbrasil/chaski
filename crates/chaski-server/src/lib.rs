@@ -159,6 +159,7 @@ where
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     let _ = sagas.rebuild_from_log("default").await;
+    let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
     let mcp_gateway = Arc::new(
         McpGateway::new(
@@ -168,6 +169,7 @@ where
             Arc::clone(&task_manager),
         )
         .with_memory_store(Arc::clone(&memory_store))
+        .with_budget_guard(Arc::clone(&budgets))
         .with_workflow_engines(
             Arc::clone(&sagas),
             Arc::clone(&scheduler),
@@ -207,7 +209,6 @@ where
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
-    let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
