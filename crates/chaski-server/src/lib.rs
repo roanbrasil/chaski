@@ -7,6 +7,7 @@ pub mod auth_http;
 pub mod cluster_http;
 pub mod config;
 pub mod context_http;
+pub mod eval_http;
 pub mod gather_http;
 pub mod grpc;
 pub mod http;
@@ -268,6 +269,7 @@ where
         .merge(reflection_http::build_reflection_router(
             reflection_for_task,
         ))
+        .merge(eval_http::build_eval_router(Arc::clone(&broker_for_task)))
         .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
         .merge(context_http::build_context_router(
             Arc::clone(&broker_for_task),

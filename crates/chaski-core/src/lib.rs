@@ -3,6 +3,7 @@
 pub mod broker;
 pub mod envelope;
 pub mod error;
+pub mod eval;
 pub mod journal;
 pub mod key_shared;
 pub mod observability;
@@ -19,6 +20,10 @@ pub use broker::{
 };
 pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, now_ns};
 pub use error::{BrokerError, BrokerResult};
+pub use eval::{
+    CaseDrift, EVAL_COMPLETED_EVENT_TYPE, EVALS_AUDIT_STREAM, EvalCompareRequest, EvalReport,
+    FieldDiff, list_eval_history, run_eval_compare,
+};
 pub use journal::{ExecutionJournal, JournalStep};
 pub use key_shared::KeySharedDispatcher;
 pub use observability::{
