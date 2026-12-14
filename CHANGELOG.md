@@ -5,6 +5,17 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-14
+
+### General Availability
+Chaski `v1.0.0` marks the first stable General Availability release of the single-binary **Event-Driven Agentic Architecture (EDAA)** runtime in Rust (`Apache-2.0`, zero `unsafe`, air-gap ready).
+
+### Added since `v0.9.0`
+- **Complete v1.0 SDK & OpenAPI 3.1 Parity (`sdks/python`, `sdks/typescript`, `chaski-server`)** (`#124`)
+  - Added typed wrappers and OpenAPI 3.1 paths for Outbox Batch Flush (`outbox_flush`), Consumer Inbox Deduplication (`inbox_claim`, `inbox_stats`), and Agent Health Circuit Breakers (`agent_circuit_status`, `agent_record_failure`, `agent_record_success`, `agent_reset_circuit`).
+- **v1.0.0 GA Release Cut (`#125`)**
+  - Unified `1.0.0` versioning across all 12 Rust crates, Python SDK, TypeScript SDK, Helm Chart, 3-node Raft Docker Compose, and `README.md`, with automated multi-platform binaries (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) + SHA-256 checksums + GHCR Docker image (`ghcr.io/roanbrasil/chaski:v1.0.0`).
+
 ## [0.9.0] - 2026-12-14
 
 ### Added
