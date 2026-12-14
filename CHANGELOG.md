@@ -5,6 +5,20 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-14
+
+### Added
+- **Broker-Managed Outbox Batch Flush & Consumer Inbox Deduplication (`chaski-core`, `chaski-server`)** (`#116`)
+  - `POST /v1/namespaces/{ns}/streams/{stream}/outbox/flush` for idempotent batch publishing of transactional outbox rows with per-item `published`/`deduplicated`/`error` reporting.
+  - `InboxStore` exposed via `POST /admin/v1/inbox/{consumer_group}/claim` and `GET /admin/v1/inbox/{consumer_group}/stats` for TTL-bounded `(source, event_id)` duplicate absorption.
+- **Agent-Level Health Circuit Breakers & Auto-Quarantine (`chaski-agents`, `chaski-server`)** (`#117`)
+  - Per-agent `CircuitState::{Closed, Open, HalfOpen}` in `AgentRegistry` automatically skipping quarantined agents in `route_capability` and `route_semantic`.
+  - REST endpoints: `GET /admin/v1/agents/{ns}/{agent_id}/circuit`, `POST .../health/failure`, `POST .../health/success`, `POST .../circuit/reset`.
+- **Production Deployment Pack (`deploy/`)** (`#118`)
+  - Added 3-node Raft `deploy/docker-compose.cluster.yml` and updated Helm chart (`deploy/helm/chaski/`) to `0.9.0`.
+- **README.md Overhaul (`README.md`)** (`#119`)
+  - Updated root documentation with full v0.9.0 capability matrix, Docker/Binary/Cargo/Cluster quickstarts, EDAA Support-Triage demo, and SDKs.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added
