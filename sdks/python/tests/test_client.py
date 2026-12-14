@@ -110,6 +110,30 @@ class TestPythonSdkParity(unittest.TestCase):
                 client.release_budget("t1", "r1")["path"],
                 "/admin/v1/budgets/t1/release",
             )
+            self.assertEqual(
+                client.outbox_flush("orders", [{"id": "o1", "payload": {}}])["path"],
+                "/v1/namespaces/acme/streams/orders/outbox/flush",
+            )
+            self.assertEqual(
+                client.inbox_claim("workers", "e1", source="svc")["path"],
+                "/admin/v1/inbox/workers/claim",
+            )
+            self.assertEqual(client.inbox_stats("workers")["path"], "/admin/v1/inbox/workers/stats")
+            self.assertEqual(
+                client.agent_circuit_status("a1")["path"], "/admin/v1/agents/acme/a1/circuit"
+            )
+            self.assertEqual(
+                client.agent_record_failure("a1", threshold=2)["path"],
+                "/admin/v1/agents/acme/a1/health/failure",
+            )
+            self.assertEqual(
+                client.agent_record_success("a1")["path"],
+                "/admin/v1/agents/acme/a1/health/success",
+            )
+            self.assertEqual(
+                client.agent_reset_circuit("a1")["path"],
+                "/admin/v1/agents/acme/a1/circuit/reset",
+            )
         finally:
             srv.shutdown()
             srv.server_close()
