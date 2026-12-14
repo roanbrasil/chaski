@@ -5,6 +5,16 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-13
+
+### Added
+- **Native MCP Tools for Vector Memory & Stream Query (`chaski-gateway-mcp`, `chaski-server`)**
+  - Added `chaski_memory_upsert`, `chaski_memory_search`, and `chaski_query_stream` as built-in MCP `2026-07-28` server tools sharing the live `VectorMemoryStore` with REST APIs.
+- **Declarative Event Pipes & Stream Routing Rules (`chaski-core`, `chaski-server`)**
+  - `EventPipeEngine` routing matching events from `source_stream` to `target_stream` by `event_type` (exact or wildcard prefix like `billing.*`) and JSON payload predicates (`FieldFilter`).
+  - Preserves `causation_id`, `correlation_id`, `traceparent`, stamps deterministic derived IDs, supports `override_event_type` + `add_headers`, and enforces self-loop rejection + `max_hops` anti-loop protection.
+  - REST API (`GET/POST /admin/v1/pipes`, `DELETE /admin/v1/pipes/{id}`) hooked live into HTTP event publishing.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
