@@ -2,6 +2,7 @@
 //! action-bound HITL approvals, and shared KV/Object state for Chaski.
 
 pub mod error;
+pub mod gather;
 pub mod interceptors;
 pub mod memory;
 pub mod registry;
@@ -11,6 +12,7 @@ pub mod state;
 pub mod tasks;
 
 pub use error::{AgentError, AgentResult};
+pub use gather::{CreateGatherRequest, GatherBarrier, GatherCoordinator, GatherStatus};
 pub use interceptors::{
     BudgetInterceptor, DeadlineInterceptor, Interceptor, InterceptorChain, InterceptorContext,
     LoopDetectionInterceptor, PiiAction, PiiPolicyInterceptor, RateLimitInterceptor,

@@ -6,6 +6,7 @@ pub mod ai_http;
 pub mod auth_http;
 pub mod cluster_http;
 pub mod config;
+pub mod gather_http;
 pub mod grpc;
 pub mod http;
 pub mod ingest_http;
@@ -26,8 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore, SagaOrchestrator, TaskManager,
-    VectorMemoryStore,
+    AgentRegistry, CosineSemanticRouter, GatherCoordinator, KvStore, ObjectStore, SagaOrchestrator,
+    TaskManager, VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, now_ns};
@@ -86,6 +87,8 @@ pub struct RunningServer {
     pub sagas: Arc<SagaOrchestrator>,
     /// Event Coalescing, Debouncing & Windowed Micro-Batching Engine.
     pub windows: Arc<CoalescingWindowEngine>,
+    /// Scatter-Gather / Fan-In Barrier Coordinator.
+    pub gathers: Arc<GatherCoordinator>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -187,8 +190,9 @@ where
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     let _ = sagas.rebuild_from_log("default").await;
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
+    let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
 
-    spawn_timeout_watcher(&task_manager);
+    spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
     spawn_windows_flush_loop(&windows);
 
@@ -223,6 +227,7 @@ where
     let pipes_for_task = Arc::clone(&pipes);
     let sagas_for_task = Arc::clone(&sagas);
     let windows_for_task = Arc::clone(&windows);
+    let gathers_for_task = Arc::clone(&gathers);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -245,6 +250,7 @@ where
         )
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
+        .merge(gather_http::build_gather_router(gathers_for_task))
         .merge(saga_http::build_saga_router(sagas_for_task))
         .merge(schema_http::build_schema_router(Arc::clone(
             &schema_for_task,
@@ -313,6 +319,7 @@ where
         pipes,
         sagas,
         windows,
+        gathers,
         handle,
     })
 }
@@ -347,16 +354,21 @@ fn spawn_scheduler_loop(scheduler: &Arc<EventScheduler>) {
     });
 }
 
-fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>) {
+fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>, gathers: &Arc<GatherCoordinator>) {
     let weak_tasks = Arc::downgrade(task_manager);
+    let weak_gathers = Arc::downgrade(gathers);
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
         loop {
             tick.tick().await;
+            let now = now_ns();
             let Some(tm) = weak_tasks.upgrade() else {
                 break;
             };
-            let _ = tm.sweep_timeouts(now_ns()).await;
+            let _ = tm.sweep_timeouts(now).await;
+            if let Some(g) = weak_gathers.upgrade() {
+                let _ = g.sweep_timeouts(now).await;
+            }
         }
     });
 }
