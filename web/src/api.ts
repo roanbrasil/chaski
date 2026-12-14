@@ -545,7 +545,119 @@ export const api = {
       `/admin/v1/reflection/policies/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}`,
       { method: "DELETE" }
     ),
+  runEvalCompare: (body: {
+    namespace?: string;
+    name?: string;
+    baseline_stream: string;
+    candidate_stream: string;
+    event_type?: string;
+    ignore_fields?: string[];
+    min_pass_rate?: number;
+  }) =>
+    reqJson<EvalReport>("/admin/v1/evals/compare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  listEvalHistory: (namespace = "default", limit = 30) =>
+    reqJson<{ count: number; reports: EvalReport[] }>(
+      `/admin/v1/evals/history?namespace=${encodeURIComponent(namespace)}&limit=${limit}`
+    ),
+  listBudgets: () => reqJson<{ budgets: BudgetSnapshot[] }>("/admin/v1/budgets"),
+  upsertBudget: (body: {
+    budget_id: string;
+    namespace?: string;
+    max_usd?: number;
+    max_tokens?: number;
+  }) =>
+    reqJson<BudgetSnapshot>("/admin/v1/budgets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  reserveBudget: (
+    budgetId: string,
+    body: {
+      reservation_id?: string;
+      estimated_usd?: number;
+      estimated_tokens?: number;
+      ttl_ms?: number;
+    }
+  ) =>
+    reqJson<BudgetReservation>(`/admin/v1/budgets/${encodeURIComponent(budgetId)}/reserve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  settleBudget: (
+    budgetId: string,
+    body: { reservation_id: string; actual_usd?: number; actual_tokens?: number }
+  ) =>
+    reqJson<BudgetSnapshot>(`/admin/v1/budgets/${encodeURIComponent(budgetId)}/settle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  releaseBudget: (budgetId: string, reservation_id: string) =>
+    reqJson<BudgetSnapshot>(`/admin/v1/budgets/${encodeURIComponent(budgetId)}/release`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reservation_id }),
+    }),
 };
+
+export interface EvalFieldDiff {
+  field: string;
+  baseline: unknown;
+  candidate: unknown;
+}
+
+export interface EvalCaseDrift {
+  case_key: string;
+  kind: string;
+  changed_fields: EvalFieldDiff[];
+}
+
+export interface EvalReport {
+  eval_id: string;
+  name: string;
+  namespace: string;
+  baseline_stream: string;
+  candidate_stream: string;
+  total_cases: number;
+  matched_cases: number;
+  drifted_cases: number;
+  missing_in_candidate: number;
+  extra_in_candidate: number;
+  pass_rate: number;
+  min_pass_rate: number;
+  gate_passed: boolean;
+  drifts: EvalCaseDrift[];
+  evaluated_at_ns: number;
+}
+
+export interface BudgetSnapshot {
+  budget_id: string;
+  namespace: string;
+  max_usd: number;
+  max_tokens: number;
+  spent_usd: number;
+  spent_tokens: number;
+  reserved_usd: number;
+  reserved_tokens: number;
+  available_usd: number;
+  available_tokens: number;
+  active_reservations: number;
+}
+
+export interface BudgetReservation {
+  reservation_id: string;
+  budget_id: string;
+  estimated_usd: number;
+  estimated_tokens: number;
+  created_at_ns: number;
+  expires_at_ns: number;
+}
 
 export interface CoalescingWindowRule {
   id: string;
