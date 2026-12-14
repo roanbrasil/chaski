@@ -4,6 +4,7 @@ pub mod a2a_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
+pub mod budget_http;
 pub mod cluster_http;
 pub mod config;
 pub mod context_http;
@@ -30,8 +31,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, CosineSemanticRouter, GatherCoordinator, KvStore, ObjectStore, SagaOrchestrator,
-    TaskManager, VectorMemoryStore,
+    AgentRegistry, BudgetGuard, CosineSemanticRouter, GatherCoordinator, KvStore, ObjectStore,
+    SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
@@ -96,6 +97,8 @@ pub struct RunningServer {
     pub gathers: Arc<GatherCoordinator>,
     /// Schema-Guided Self-Correction / Reflection Guard.
     pub reflection: Arc<ReflectionGuard>,
+    /// Two-Phase Budget Reservation & Settlement Guard (`_sys.budgets`).
+    pub budgets: Arc<BudgetGuard>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
@@ -204,6 +207,7 @@ where
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
+    let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -242,6 +246,7 @@ where
     let windows_for_task = Arc::clone(&windows);
     let gathers_for_task = Arc::clone(&gathers);
     let reflection_for_task = Arc::clone(&reflection);
+    let budgets_for_task = Arc::clone(&budgets);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
         let grpc_future = TonicServer::builder()
@@ -270,6 +275,7 @@ where
             reflection_for_task,
         ))
         .merge(eval_http::build_eval_router(Arc::clone(&broker_for_task)))
+        .merge(budget_http::build_budget_router(budgets_for_task))
         .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
         .merge(context_http::build_context_router(
             Arc::clone(&broker_for_task),
@@ -346,6 +352,7 @@ where
         windows,
         gathers,
         reflection,
+        budgets,
         handle,
     })
 }

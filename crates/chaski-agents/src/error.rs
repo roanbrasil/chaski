@@ -64,6 +64,18 @@ pub enum AgentError {
     #[error("object not found: {0}")]
     ObjectNotFound(String),
 
+    /// Budget account not found.
+    #[error("budget not found: {0}")]
+    BudgetNotFound(String),
+
+    /// Budget reservation not found.
+    #[error("reservation not found: {0}")]
+    ReservationNotFound(String),
+
+    /// Budget limit exceeded during reservation.
+    #[error("budget exceeded: {0}")]
+    BudgetExceeded(String),
+
     /// Underlying `redb` store error.
     #[error("state store error: {0}")]
     Store(String),
