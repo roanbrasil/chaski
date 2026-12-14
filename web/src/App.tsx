@@ -5,6 +5,7 @@ import {
   Clock,
   Database,
   FileCode2,
+  GitBranch,
   Pause,
   Play,
   Plus,
@@ -19,6 +20,7 @@ import {
 } from "lucide-react";
 import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
 import { MemoryAndQueryView } from "./MemoryAndQueryV3";
+import { PipesAndSagasView } from "./PipesAndSagasV4";
 import {
   api,
   AgentCard,
@@ -46,6 +48,7 @@ type Page =
   | "obs"
   | "schedules"
   | "memory_query"
+  | "pipes_sagas"
   | "ops";
 
 function formatBytes(bytes: number): string {
@@ -150,6 +153,12 @@ export default function App() {
             <Brain size={16} /> Memory &amp; Query
           </button>
           <button
+            className={page === "pipes_sagas" ? "active" : ""}
+            onClick={() => setPage("pipes_sagas")}
+          >
+            <GitBranch size={16} /> Pipes &amp; Sagas
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
@@ -162,7 +171,7 @@ export default function App() {
             <span className={`dot ${online ? "ok" : "err"}`} />
             {online ? "Broker Online" : "Disconnected"}
           </span>
-          <span className="mono muted">v{overview?.version ?? "0.4.0"}</span>
+          <span className="mono muted">v{overview?.version ?? "0.5.0"}</span>
         </div>
       </aside>
 
@@ -187,6 +196,7 @@ export default function App() {
         {page === "obs" && <ObservabilityView streams={streams} />}
         {page === "schedules" && <SchedulesView />}
         {page === "memory_query" && <MemoryAndQueryView streams={streams} />}
+        {page === "pipes_sagas" && <PipesAndSagasView />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>

@@ -427,7 +427,81 @@ export const api = {
         body: JSON.stringify(body),
       }
     ),
+  listPipes: () => reqJson<{ pipes: EventPipeRule[] }>("/admin/v1/pipes"),
+  createPipe: (body: {
+    source_stream: string;
+    target_stream: string;
+    event_type_filter?: string;
+    override_event_type?: string;
+  }) =>
+    reqJson<EventPipeRule>("/admin/v1/pipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deletePipe: (id: string) =>
+    reqJson<{ deleted: boolean }>(`/admin/v1/pipes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listSagas: () => reqJson<{ sagas: SagaRecord[] }>("/admin/v1/sagas"),
+  startSaga: (body: {
+    name: string;
+    steps: { name: string; action: string; compensation?: string }[];
+  }) =>
+    reqJson<SagaRecord>("/admin/v1/sagas", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  completeSagaStep: (id: string, step: string) =>
+    reqJson<SagaRecord>(
+      `/admin/v1/sagas/${encodeURIComponent(id)}/step/${encodeURIComponent(step)}/complete`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) }
+    ),
+  failSagaStep: (id: string, step: string, reason: string) =>
+    reqJson<SagaRecord>(
+      `/admin/v1/sagas/${encodeURIComponent(id)}/step/${encodeURIComponent(step)}/fail`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      }
+    ),
+  completeSagaCompensation: (id: string, step: string) =>
+    reqJson<SagaRecord>(
+      `/admin/v1/sagas/${encodeURIComponent(id)}/compensate/${encodeURIComponent(step)}/complete`,
+      { method: "POST" }
+    ),
 };
+
+export interface EventPipeRule {
+  id: string;
+  namespace: string;
+  source_stream: string;
+  target_stream: string;
+  event_type_filter?: string;
+  override_event_type?: string;
+  max_hops: number;
+  enabled: boolean;
+  forwarded_count: number;
+}
+
+export interface SagaRecord {
+  id: string;
+  namespace: string;
+  name: string;
+  status: string;
+  current_step_index: number;
+  pending_compensations: string[];
+  error?: string;
+  steps: {
+    name: string;
+    action: string;
+    compensation?: string;
+    status: string;
+    error?: string;
+  }[];
+}
 
 export interface MemoryEntry {
   id: string;
