@@ -5,6 +5,20 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-14
+
+### Added
+- **Web Console v6 (`web/`)** (`#105`)
+  - Added **Evals & Budgets** tab (`web/src/EvalAndBudgetsV6.tsx`) with interactive Baseline-vs-Candidate Eval Drift Gate runner, field-level diff table, `_sys.evals` history viewer, and Two-Phase Budget Guard live Reserve/Settle/Release dashboard (`web/dist/index.html` 327.79 kB, 92.76 kB gzip).
+- **Native MCP Tools for Eval Drift Gate & Two-Phase Budget Guard (`chaski-gateway-mcp`, `chaski-server`)** (`#106`)
+  - Added `chaski_eval_compare`, `chaski_budget_reserve`, `chaski_budget_settle`, and `chaski_budget_release` as built-in MCP `2026-07-28` server tools sharing the live `BudgetGuard` with REST APIs.
+- **Python & TypeScript SDK Parity (`sdks/python`, `sdks/typescript`)** (`#107`)
+  - Added typed wrappers for `eval_compare`, `eval_history`, `upsert_budget`, `list_budgets`, `get_budget`, `reserve_budget`, `settle_budget`, and `release_budget`.
+- **Embedded OpenAPI 3.1 Spec Sync (`chaski-server`)** (`#108`)
+  - Updated `GET /openapi.json` and `GET /docs` with all v0.6–v0.8 endpoints (`/admin/v1/windows`, `/admin/v1/gathers`, `/admin/v1/context/compile`, `/admin/v1/reflection/policies`, `/admin/v1/evals/*`, `/admin/v1/budgets/*`).
+- **EDAA Support-Triage Reference Example (`examples/edaa-support-triage/`)** (`#109`)
+  - Added runnable zero-dependency Python workflow (`run_triage_demo.py` + `README.md`) and integrated Rust E2E test (`edaa_support_triage_e2e.rs`) combining Schema Reflection, Two-Phase Budget Guard, Event-Sourced Saga with reverse compensation, and Eval Drift Gate.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
