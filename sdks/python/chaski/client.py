@@ -601,3 +601,110 @@ class ChaskiClient:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(source_stream, safe="")
         return self._request("DELETE", f"/admin/v1/reflection/policies/{ns}/{st}")
+
+    # --- Eval Drift Gate & Two-Phase Budget Guard ---
+
+    def eval_compare(
+        self,
+        baseline_stream: str,
+        candidate_stream: str,
+        *,
+        name: str = "",
+        event_type: str | None = None,
+        compare_fields: list[str] | None = None,
+        ignore_fields: list[str] | None = None,
+        min_pass_rate: float = 1.0,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "name": name,
+            "baseline_stream": baseline_stream,
+            "candidate_stream": candidate_stream,
+            "compare_fields": compare_fields or [],
+            "ignore_fields": ignore_fields or [],
+            "min_pass_rate": min_pass_rate,
+        }
+        if event_type:
+            body["event_type"] = event_type
+        return self._request("POST", "/admin/v1/evals/compare", body)
+
+    def eval_history(
+        self, *, limit: int = 50, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/admin/v1/evals/history?namespace={ns}&limit={limit}")
+
+    def upsert_budget(
+        self,
+        budget_id: str,
+        *,
+        max_usd: float = 0.0,
+        max_tokens: int = 0,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/budgets",
+            {
+                "budget_id": budget_id,
+                "namespace": namespace or self.namespace,
+                "max_usd": max_usd,
+                "max_tokens": max_tokens,
+            },
+        )
+
+    def list_budgets(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/budgets")
+
+    def get_budget(self, budget_id: str) -> dict[str, Any]:
+        bid = urllib.parse.quote(budget_id, safe="")
+        return self._request("GET", f"/admin/v1/budgets/{bid}")
+
+    def reserve_budget(
+        self,
+        budget_id: str,
+        *,
+        reservation_id: str = "",
+        estimated_usd: float = 0.0,
+        estimated_tokens: int = 0,
+        ttl_ms: int = 60000,
+    ) -> dict[str, Any]:
+        bid = urllib.parse.quote(budget_id, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/budgets/{bid}/reserve",
+            {
+                "reservation_id": reservation_id,
+                "estimated_usd": estimated_usd,
+                "estimated_tokens": estimated_tokens,
+                "ttl_ms": ttl_ms,
+            },
+        )
+
+    def settle_budget(
+        self,
+        budget_id: str,
+        reservation_id: str,
+        *,
+        actual_usd: float = 0.0,
+        actual_tokens: int = 0,
+    ) -> dict[str, Any]:
+        bid = urllib.parse.quote(budget_id, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/budgets/{bid}/settle",
+            {
+                "reservation_id": reservation_id,
+                "actual_usd": actual_usd,
+                "actual_tokens": actual_tokens,
+            },
+        )
+
+    def release_budget(self, budget_id: str, reservation_id: str) -> dict[str, Any]:
+        bid = urllib.parse.quote(budget_id, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/budgets/{bid}/release",
+            {"reservation_id": reservation_id},
+        )

@@ -90,6 +90,26 @@ class TestPythonSdkParity(unittest.TestCase):
                 client.delete_reflection_policy("orders")["path"],
                 "/admin/v1/reflection/policies/acme/orders",
             )
+            self.assertEqual(
+                client.eval_compare("base", "cand", min_pass_rate=0.95)["path"],
+                "/admin/v1/evals/compare",
+            )
+            self.assertIn("/admin/v1/evals/history", client.eval_history()["path"])
+            self.assertEqual(client.upsert_budget("t1", max_usd=5.0)["path"], "/admin/v1/budgets")
+            self.assertEqual(client.list_budgets()["path"], "/admin/v1/budgets")
+            self.assertEqual(client.get_budget("t1")["path"], "/admin/v1/budgets/t1")
+            self.assertEqual(
+                client.reserve_budget("t1", reservation_id="r1", estimated_usd=0.5)["path"],
+                "/admin/v1/budgets/t1/reserve",
+            )
+            self.assertEqual(
+                client.settle_budget("t1", "r1", actual_usd=0.2)["path"],
+                "/admin/v1/budgets/t1/settle",
+            )
+            self.assertEqual(
+                client.release_budget("t1", "r1")["path"],
+                "/admin/v1/budgets/t1/release",
+            )
         finally:
             srv.shutdown()
             srv.server_close()

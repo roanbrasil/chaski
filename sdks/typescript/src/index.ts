@@ -417,4 +417,72 @@ export class ChaskiClient {
     const st = encodeURIComponent(sourceStream);
     return this.request("DELETE", `/admin/v1/reflection/policies/${ns}/${st}`);
   }
+
+  // --- Eval Drift Gate & Two-Phase Budget Guard ---
+
+  evalCompare(opts: {
+    baseline_stream: string;
+    candidate_stream: string;
+    name?: string;
+    event_type?: string;
+    compare_fields?: string[];
+    ignore_fields?: string[];
+    min_pass_rate?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/evals/compare", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  evalHistory(limit = 50, namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("GET", `/admin/v1/evals/history?namespace=${ns}&limit=${limit}`);
+  }
+
+  upsertBudget(opts: {
+    budget_id: string;
+    max_usd?: number;
+    max_tokens?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/budgets", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listBudgets(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/budgets");
+  }
+
+  getBudget(budgetId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/budgets/${encodeURIComponent(budgetId)}`);
+  }
+
+  reserveBudget(
+    budgetId: string,
+    opts: {
+      reservation_id?: string;
+      estimated_usd?: number;
+      estimated_tokens?: number;
+      ttl_ms?: number;
+    }
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", `/admin/v1/budgets/${encodeURIComponent(budgetId)}/reserve`, opts);
+  }
+
+  settleBudget(
+    budgetId: string,
+    opts: { reservation_id: string; actual_usd?: number; actual_tokens?: number }
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", `/admin/v1/budgets/${encodeURIComponent(budgetId)}/settle`, opts);
+  }
+
+  releaseBudget(budgetId: string, reservationId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/admin/v1/budgets/${encodeURIComponent(budgetId)}/release`, {
+      reservation_id: reservationId,
+    });
+  }
 }
