@@ -127,6 +127,105 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Manage event coalescing & debounce micro-batching windows.
+    Window {
+        #[command(subcommand)]
+        action: WindowAction,
+    },
+    /// Manage scatter-gather / fan-in barriers.
+    Gather {
+        #[command(subcommand)]
+        action: GatherAction,
+    },
+    /// Manage schema-guided self-correction / reflection policies.
+    Reflection {
+        #[command(subcommand)]
+        action: ReflectionAction,
+    },
+    /// Run baseline-vs-candidate regression evaluations & CI release gates.
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WindowAction {
+    /// List active coalescing windows.
+    List,
+    /// Create a coalescing window rule.
+    Create {
+        source_stream: String,
+        target_stream: String,
+        #[arg(long, default_value_t = 10)]
+        max_events: usize,
+        #[arg(long, default_value_t = 5000)]
+        max_wait_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        debounce_ms: u64,
+        #[arg(long)]
+        event_type: Option<String>,
+    },
+    /// Delete a coalescing window rule.
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum GatherAction {
+    /// List scatter-gather barriers.
+    List,
+    /// Open a new scatter-gather barrier.
+    Create {
+        target_stream: String,
+        /// Comma-separated expected contributor IDs.
+        #[arg(long)]
+        contributors: String,
+        #[arg(long, default_value_t = 30000)]
+        timeout_ms: u64,
+    },
+    /// Inspect a scatter-gather barrier.
+    Get { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReflectionAction {
+    /// List schema reflection policies.
+    List,
+    /// Register a schema reflection policy for a stream.
+    Create {
+        source_stream: String,
+        repair_stream: String,
+        #[arg(long, default_value_t = 3)]
+        max_repair_attempts: u32,
+        #[arg(long)]
+        dlq_stream: Option<String>,
+    },
+    /// Delete a schema reflection policy.
+    Delete { source_stream: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalAction {
+    /// Compare a baseline stream against a candidate stream (exits non-zero if CI gate fails).
+    Compare {
+        #[arg(long)]
+        baseline: String,
+        #[arg(long)]
+        candidate: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long = "ignore-field")]
+        ignore_fields: Vec<String>,
+        #[arg(long, default_value_t = 1.0)]
+        min_pass_rate: f64,
+    },
+    /// List historical evaluation reports from `_sys.evals`.
+    History {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -530,8 +629,231 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
+
+        Commands::Window { action } => {
+            handle_window_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Gather { action } => {
+            handle_gather_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Reflection { action } => {
+            handle_reflection_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Eval { action } => {
+            handle_eval_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn handle_window_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: WindowAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        WindowAction::List => {
+            client
+                .get(format!("{base}/admin/v1/windows"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        WindowAction::Create {
+            source_stream,
+            target_stream,
+            max_events,
+            max_wait_ms,
+            debounce_ms,
+            event_type,
+        } => {
+            client
+                .post(format!("{base}/admin/v1/windows"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "source_stream": source_stream,
+                    "target_stream": target_stream,
+                    "max_events": max_events,
+                    "max_wait_ms": max_wait_ms,
+                    "debounce_ms": debounce_ms,
+                    "event_type_filter": event_type,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        WindowAction::Delete { id } => {
+            client
+                .delete(format!("{base}/admin/v1/windows/{id}"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
+async fn handle_gather_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: GatherAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        GatherAction::List => {
+            client
+                .get(format!("{base}/admin/v1/gathers"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        GatherAction::Create {
+            target_stream,
+            contributors,
+            timeout_ms,
+        } => {
+            let expected: Vec<String> = contributors
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            client
+                .post(format!("{base}/admin/v1/gathers"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "target_stream": target_stream,
+                    "expected_contributors": expected,
+                    "timeout_ms": timeout_ms,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        GatherAction::Get { id } => {
+            client
+                .get(format!("{base}/admin/v1/gathers/{id}"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
+async fn handle_reflection_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: ReflectionAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        ReflectionAction::List => {
+            client
+                .get(format!("{base}/admin/v1/reflection/policies"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ReflectionAction::Create {
+            source_stream,
+            repair_stream,
+            max_repair_attempts,
+            dlq_stream,
+        } => {
+            client
+                .post(format!("{base}/admin/v1/reflection/policies"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "source_stream": source_stream,
+                    "repair_stream": repair_stream,
+                    "max_repair_attempts": max_repair_attempts,
+                    "dlq_stream": dlq_stream.unwrap_or_default(),
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        ReflectionAction::Delete { source_stream } => {
+            client
+                .delete(format!(
+                    "{base}/admin/v1/reflection/policies/{namespace}/{source_stream}"
+                ))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
+async fn handle_eval_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: EvalAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    match action {
+        EvalAction::Compare {
+            baseline,
+            candidate,
+            name,
+            event_type,
+            ignore_fields,
+            min_pass_rate,
+        } => {
+            let body: serde_json::Value = client
+                .post(format!("{base}/admin/v1/evals/compare"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "name": name,
+                    "baseline_stream": baseline,
+                    "candidate_stream": candidate,
+                    "event_type": event_type,
+                    "ignore_fields": ignore_fields,
+                    "min_pass_rate": min_pass_rate,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+            if body.get("gate_passed").and_then(serde_json::Value::as_bool) != Some(true) {
+                anyhow::bail!("evaluation CI gate failed (gate_passed != true)");
+            }
+        }
+        EvalAction::History { limit } => {
+            let body: serde_json::Value = client
+                .get(format!(
+                    "{base}/admin/v1/evals/history?namespace={namespace}&limit={limit}"
+                ))
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&body)?);
+        }
+    }
     Ok(())
 }
 
