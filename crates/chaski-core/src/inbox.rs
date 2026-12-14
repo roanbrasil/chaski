@@ -18,10 +18,10 @@ use crate::envelope::now_ns;
 /// Request to atomically claim an event in a consumer group's deduplication inbox.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboxClaimRequest {
-    /// CloudEvents `source` attribute.
+    /// `CloudEvents` `source` attribute.
     #[serde(default)]
     pub source: String,
-    /// CloudEvents `id` attribute.
+    /// `CloudEvents` `id` attribute.
     pub event_id: String,
     /// Optional deduplication retention window in milliseconds (defaults to 24h).
     #[serde(default = "default_inbox_ttl_ms")]
