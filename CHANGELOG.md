@@ -5,6 +5,20 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-14
+
+### Added
+- **Web Console v5 (`web/`)** (`#94`)
+  - Added **Patterns & Context** tab (`web/src/AgentPatternsV5.tsx`) for managing Event Coalescing Windows, Scatter-Gather Barriers, Schema Reflection Policies, and testing the Token-Budgeted Context Compiler interactively, plus direct OpenAPI Explorer (`/docs`) sidebar shortcut (`web/dist/index.html` 318.57 kB, 90.98 kB gzip).
+- **Python & TypeScript SDK Parity (`sdks/python`, `sdks/typescript`)** (`#95`)
+  - Added typed wrappers for Coalescing Windows, Scatter-Gather Barriers, Context Engineering Compiler, and Schema Reflection Policies.
+- **Agentic Evaluation & Regression Replay Harness (`chaski-core`, `chaski-server`)** (`#96`)
+  - `run_eval_compare` and `list_eval_history` comparing `baseline_stream` vs `candidate_stream` grouped by case key with field-level semantic drift detection, `pass_rate` CI gating (`min_pass_rate`), and `_sys.evals` audit trail (`POST /admin/v1/evals/compare`, `GET /admin/v1/evals/history`).
+- **Event-Driven Two-Phase Budget Reservation & Settlement Guard (`chaski-agents`, `chaski-server`)** (`#97`)
+  - `BudgetGuard` supporting atomic `reserve` (`402 Payment Required` on breach), `settle`, `release`, and TTL expiry so parallel fan-out agents cannot overrun USD/token caps, with full audit events on `_sys.budgets` (`/admin/v1/budgets/*`).
+- **CLI Support for Agentic Patterns & CI Eval Gate (`chaski-cli`)** (`#98`)
+  - Added `chaski window {list,create,delete}`, `chaski gather {list,create,get}`, `chaski reflection {list,create,delete}`, and `chaski eval {compare,history}` (exiting non-zero when `gate_passed != true`).
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
