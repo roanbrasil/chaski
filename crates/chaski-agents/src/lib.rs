@@ -1,6 +1,7 @@
 //! Agent registry, capability routing, A2A-aligned Task FSM, interceptors,
 //! action-bound HITL approvals, and shared KV/Object state for Chaski.
 
+pub mod budget;
 pub mod error;
 pub mod gather;
 pub mod interceptors;
@@ -11,6 +12,10 @@ pub mod semantic;
 pub mod state;
 pub mod tasks;
 
+pub use budget::{
+    BUDGETS_AUDIT_STREAM, BudgetGuard, BudgetReservation, BudgetSnapshot, CreateBudgetRequest,
+    ReserveBudgetRequest, SettleBudgetRequest,
+};
 pub use error::{AgentError, AgentResult};
 pub use gather::{CreateGatherRequest, GatherBarrier, GatherCoordinator, GatherStatus};
 pub use interceptors::{

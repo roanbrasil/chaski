@@ -470,7 +470,10 @@ impl IntoResponse for AgentHttpError {
             AgentError::AgentNotFound(_)
             | AgentError::TaskNotFound(_)
             | AgentError::ApprovalNotFound(_)
-            | AgentError::ObjectNotFound(_) => StatusCode::NOT_FOUND,
+            | AgentError::ObjectNotFound(_)
+            | AgentError::BudgetNotFound(_)
+            | AgentError::ReservationNotFound(_) => StatusCode::NOT_FOUND,
+            AgentError::BudgetExceeded(_) => StatusCode::PAYMENT_REQUIRED,
             AgentError::NoHealthyAgent(_) => StatusCode::SERVICE_UNAVAILABLE,
             AgentError::InvalidTransition { .. }
             | AgentError::CasConflict { .. }
