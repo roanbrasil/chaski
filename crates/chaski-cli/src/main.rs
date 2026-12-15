@@ -147,6 +147,71 @@ enum Commands {
         #[command(subcommand)]
         action: EvalAction,
     },
+    /// Manage outbound HTTP push webhook subscriptions.
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookAction,
+    },
+    /// Export and restore portable NDJSON stream snapshots.
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotAction,
+    },
+    /// Manage weighted canary / A/B version traffic-splitting policies.
+    Canary {
+        #[command(subcommand)]
+        action: CanaryAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum WebhookAction {
+    /// List outbound webhook subscriptions.
+    List,
+    /// Create an outbound webhook push subscription.
+    Create {
+        source_stream: String,
+        target_url: String,
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long, default_value = "")]
+        secret: String,
+        #[arg(long, default_value_t = 3)]
+        max_retries: u32,
+    },
+    /// Delete an outbound webhook subscription.
+    Delete { id: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotAction {
+    /// Export stream events as portable NDJSON (stdout or `--out` file).
+    Export {
+        stream: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Restore an NDJSON snapshot file into a stream.
+    Restore {
+        stream: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CanaryAction {
+    /// List canary traffic-splitting policies.
+    List,
+    /// Set weighted canary traffic split (JSON map of version -> weight).
+    Set {
+        capability: String,
+        /// JSON object mapping agent versions to integer weights (e.g. `'{"1.0.0":80,"2.0.0":20}'`).
+        #[arg(long)]
+        weights: String,
+    },
+    /// Delete a canary policy for a capability.
+    Delete { capability: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -645,8 +710,166 @@ async fn main() -> anyhow::Result<()> {
         Commands::Eval { action } => {
             handle_eval_action(&cli.http_endpoint, &cli.namespace, action).await?;
         }
+
+        Commands::Webhook { action } => {
+            handle_webhook_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Snapshot { action } => {
+            handle_snapshot_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::Canary { action } => {
+            handle_canary_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
     }
 
+    Ok(())
+}
+
+async fn handle_webhook_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: WebhookAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        WebhookAction::List => {
+            client
+                .get(format!("{base}/admin/v1/webhooks"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        WebhookAction::Create {
+            source_stream,
+            target_url,
+            event_type,
+            secret,
+            max_retries,
+        } => {
+            client
+                .post(format!("{base}/admin/v1/webhooks"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "source_stream": source_stream,
+                    "target_url": target_url,
+                    "event_type_filter": event_type,
+                    "signing_secret": secret,
+                    "max_retries": max_retries,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        WebhookAction::Delete { id } => {
+            client
+                .delete(format!("{base}/admin/v1/webhooks/{id}"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
+async fn handle_snapshot_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: SnapshotAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    match action {
+        SnapshotAction::Export { stream, out } => {
+            let ndjson = client
+                .get(format!(
+                    "{base}/admin/v1/streams/{namespace}/{stream}/snapshot"
+                ))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await?;
+            if let Some(path) = out {
+                std::fs::write(&path, &ndjson)?;
+                println!(
+                    "Exported {} lines to {}",
+                    ndjson.lines().count(),
+                    path.display()
+                );
+            } else {
+                print!("{ndjson}");
+            }
+        }
+        SnapshotAction::Restore { stream, file } => {
+            let ndjson = std::fs::read_to_string(&file)?;
+            let resp: serde_json::Value = client
+                .post(format!(
+                    "{base}/admin/v1/streams/{namespace}/{stream}/restore"
+                ))
+                .header("content-type", "application/x-ndjson")
+                .body(ndjson)
+                .send()
+                .await?
+                .json()
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_canary_action(
+    http_endpoint: &str,
+    namespace: &str,
+    action: CanaryAction,
+) -> anyhow::Result<()> {
+    let base = http_endpoint.trim_end_matches('/');
+    let client = reqwest::Client::new();
+    let body: serde_json::Value = match action {
+        CanaryAction::List => {
+            client
+                .get(format!("{base}/admin/v1/agents/canary"))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        CanaryAction::Set {
+            capability,
+            weights,
+        } => {
+            let parsed: serde_json::Value = serde_json::from_str(&weights)?;
+            client
+                .post(format!("{base}/admin/v1/agents/canary"))
+                .json(&serde_json::json!({
+                    "namespace": namespace,
+                    "capability": capability,
+                    "version_weights": parsed,
+                }))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+        CanaryAction::Delete { capability } => {
+            client
+                .delete(format!(
+                    "{base}/admin/v1/agents/canary/{namespace}/{capability}"
+                ))
+                .send()
+                .await?
+                .json()
+                .await?
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
