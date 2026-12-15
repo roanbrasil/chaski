@@ -343,6 +343,41 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/asyncapi.json",
+            "get",
+            "Discovery & Contracts",
+            "Generate live AsyncAPI 3.0.0 specification of active streams and schemas",
+            "200",
+        ),
+        (
+            "/v1/asyncapi/import",
+            "post",
+            "Discovery & Contracts",
+            "Import an AsyncAPI 3.0 / 2.x JSON spec to provision streams and schemas",
+            "200",
+        ),
+        (
+            "/llmapi.json",
+            "get",
+            "Discovery & Contracts",
+            "Unified LLMAPI 1.0 manifest (MCP tools, agents, channels, schemas & security)",
+            "200",
+        ),
+        (
+            "/llms.txt",
+            "get",
+            "Discovery & Contracts",
+            "Compact llms.txt Markdown discovery index for LLMs and autonomous agents",
+            "200",
+        ),
+        (
+            "/llms-full.txt",
+            "get",
+            "Discovery & Contracts",
+            "Full llms-full.txt Markdown reference with schemas, MCP tools & curl examples",
+            "200",
+        ),
+        (
             "/admin/v1/causation",
             "get",
             "Observability & OTLP",
@@ -662,7 +697,10 @@ const DOCS_HTML: &str = r#"<!doctype html>
   <div class="muted" id="desc">Loading /openapi.json...</div>
   <div class="bar">
     <input id="filter" placeholder="Filter endpoints by path, tag, or summary..."/>
-    <a class="btn" href="/openapi.json" target="_blank">Raw OpenAPI 3.1 JSON</a>
+    <a class="btn" href="/openapi.json" target="_blank">OpenAPI 3.1 JSON</a>
+    <a class="btn" href="/asyncapi.json" target="_blank">AsyncAPI 3.0 JSON</a>
+    <a class="btn" href="/llmapi.json" target="_blank">LLMAPI 1.0 JSON</a>
+    <a class="btn" href="/llms.txt" target="_blank">llms.txt</a>
     <a class="btn" href="/ui" style="background:#334155">Web Console</a>
   </div>
   <div id="list"></div>
