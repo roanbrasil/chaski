@@ -42,6 +42,14 @@ export class ChaskiClient {
     this.namespace = opts.namespace ?? "default";
   }
 
+  private headers(): Record<string, string> {
+    const h: Record<string, string> = { Accept: "application/json" };
+    if (this.apiKey) h["Authorization"] = `Bearer ${this.apiKey}`;
+    if (this.agentId) h["X-Chaski-Agent-Id"] = this.agentId;
+    if (this.namespace) h["X-Chaski-Namespace"] = this.namespace;
+    return h;
+  }
+
   private async request<T>(
     method: string,
     path: string,
@@ -539,5 +547,81 @@ export class ChaskiClient {
     const ns = encodeURIComponent(namespace ?? this.namespace);
     const aid = encodeURIComponent(agentId);
     return this.request("POST", `/admin/v1/agents/${ns}/${aid}/circuit/reset`, {});
+  }
+
+  // --- Outbound Webhooks, Stream Snapshots & Canary Routing ---
+
+  createWebhook(opts: {
+    id?: string;
+    source_stream: string;
+    target_url: string;
+    event_type_filter?: string;
+    signing_secret?: string;
+    max_retries?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/webhooks", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listWebhooks(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/webhooks");
+  }
+
+  deleteWebhook(webhookId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/admin/v1/webhooks/${encodeURIComponent(webhookId)}`);
+  }
+
+  async exportSnapshot(stream: string, namespace?: string): Promise<string> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const st = encodeURIComponent(stream);
+    const res = await fetch(`${this.baseUrl}/admin/v1/streams/${ns}/${st}/snapshot`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Chaski HTTP ${res.status}: ${await res.text()}`);
+    }
+    return res.text();
+  }
+
+  async restoreSnapshot(
+    stream: string,
+    ndjson: string,
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const st = encodeURIComponent(stream);
+    const res = await fetch(`${this.baseUrl}/admin/v1/streams/${ns}/${st}/restore`, {
+      method: "POST",
+      headers: { ...this.headers(), "Content-Type": "application/x-ndjson" },
+      body: ndjson,
+    });
+    if (!res.ok) {
+      throw new Error(`Chaski HTTP ${res.status}: ${await res.text()}`);
+    }
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  setCanaryPolicy(opts: {
+    capability: string;
+    version_weights: Record<string, number>;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/agents/canary", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listCanaryPolicies(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/agents/canary");
+  }
+
+  deleteCanaryPolicy(capability: string, namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const cap = encodeURIComponent(capability);
+    return this.request("DELETE", `/admin/v1/agents/canary/${ns}/${cap}`);
   }
 }

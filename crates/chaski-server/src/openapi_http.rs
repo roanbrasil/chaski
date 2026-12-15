@@ -510,6 +510,62 @@ async fn openapi_spec() -> Json<Value> {
             "Manually reset agent circuit breaker to closed",
             "200",
         ),
+        (
+            "/admin/v1/webhooks",
+            "get",
+            "Webhooks & Snapshots",
+            "List outbound HTTP push webhook subscriptions",
+            "200",
+        ),
+        (
+            "/admin/v1/webhooks",
+            "post",
+            "Webhooks & Snapshots",
+            "Create outbound HTTP push webhook subscription (HMAC-SHA256 signed)",
+            "201",
+        ),
+        (
+            "/admin/v1/webhooks/{id}",
+            "delete",
+            "Webhooks & Snapshots",
+            "Delete outbound webhook subscription",
+            "200",
+        ),
+        (
+            "/admin/v1/streams/{ns}/{name}/snapshot",
+            "get",
+            "Webhooks & Snapshots",
+            "Export stream events as portable NDJSON archive",
+            "200",
+        ),
+        (
+            "/admin/v1/streams/{ns}/{name}/restore",
+            "post",
+            "Webhooks & Snapshots",
+            "Idempotently restore NDJSON snapshot archive into a stream",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/canary",
+            "get",
+            "Agents, Tasks & HITL",
+            "List weighted canary / A/B version traffic-splitting policies",
+            "200",
+        ),
+        (
+            "/admin/v1/agents/canary",
+            "post",
+            "Agents, Tasks & HITL",
+            "Set weighted canary traffic-splitting policy by agent version",
+            "201",
+        ),
+        (
+            "/admin/v1/agents/canary/{ns}/{capability}",
+            "delete",
+            "Agents, Tasks & HITL",
+            "Delete canary traffic-splitting policy",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);
