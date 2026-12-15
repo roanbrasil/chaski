@@ -5,6 +5,16 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+- **Native Outbound Webhook Push Subscriptions (`chaski-server`)** (`#128`)
+  - `OutboundWebhookEngine` delivering stream events via HTTP `POST` with wildcard `event_type_filter`, anti-replay `X-Chaski-Signature-256` (`t=<ts>,v1=<hmac>`) signing, exponential backoff retries, and live delivery telemetry (`GET/POST /admin/v1/webhooks`, `DELETE /admin/v1/webhooks/{id}`).
+- **Stream Snapshots & Portable NDJSON Restore API (`chaski-server`)** (`#129`)
+  - `GET /admin/v1/streams/{ns}/{name}/snapshot` (`application/x-ndjson`) and idempotent `POST /admin/v1/streams/{ns}/{name}/restore` preserving full `CloudEvents` metadata, headers, and payload for disaster recovery, migration, and golden eval datasets.
+- **Weighted Canary & A/B Traffic Splitting by Agent Version (`chaski-agents`, `chaski-server`)** (`#130`)
+  - `CanaryPolicy` with GCD-reduced smooth weighted version routing in `AgentRegistry::route_capability` (respecting circuit breakers and concurrency caps), exposed at `GET/POST /admin/v1/agents/canary` and `DELETE /admin/v1/agents/canary/{ns}/{capability}`.
+
 ## [1.0.0] - 2026-12-14
 
 ### General Availability
