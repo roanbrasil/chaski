@@ -26,9 +26,9 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 | Layer | Capabilities |
 |---|---|
 | **Durable Core Log** | Segmented append-only log with CRC32 framing, configurable `fsync`, key compaction, retention, consumer groups, visibility timeouts, per-group DLQ, idempotency payload-hash guard, outbox batch flush & consumer inbox dedup. |
-| **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, `CloudEvents` agent envelope, embedded **OpenAPI 3.1** (`/openapi.json`) and air-gap interactive Explorer (`/docs`). |
+| **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, **Outbound Signed Webhooks** (HMAC-SHA256 `X-Chaski-Signature-256` with retries & DLQ), **Portable NDJSON Stream Snapshots & Restore**, `CloudEvents` agent envelope, embedded **OpenAPI 3.1** (`/openapi.json`) and air-gap interactive Explorer (`/docs`). |
 | **Schema Registry & Governance** | **JSON Schema, Apache Avro & Protobuf** behind one `SchemaFormat` trait, Confluent-compatible REST API, compatibility modes (`BACKWARD`/`FORWARD`/`FULL` + `_TRANSITIVE`), PII markers, Consumer-Driven Contracts (CDC), Tool Schema Registry, and **Schema-Guided Self-Correction / Reflection Loop** (`chaski.schema.repair_requested`). |
-| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
+| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers**, **Weighted Canary / A/B Version Splitting** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
 | **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, prompt-injection & PII guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy, and bidirectional **A2A `v1.0`** gateway. |
 | **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, and **Raft Clustering**. |
 | **Embedded Web Console v7** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, evals & budgets, outbound webhooks, canary splits & stream snapshots. |
@@ -83,6 +83,11 @@ chaski query tasks --group-by event_type
 
 # CI/CD Eval Drift Gate (exits non-zero if pass_rate < min_pass_rate)
 chaski eval compare --baseline triage.baseline --candidate triage.candidate --min-pass-rate 0.95
+
+# Outbound signed webhooks, weighted canary routing & portable stream snapshots
+chaski webhook create tasks https://example.com/hook --secret s3cr3t
+chaski canary set support.triage --weights '{"1.0.0":80,"2.0.0":20}'
+chaski snapshot export tasks --out tasks.ndjson
 ```
 
 ### Option 3: Run the EDAA Support-Triage Reference Demo
@@ -117,17 +122,17 @@ See also [Helm Chart](deploy/helm/chaski/) and [Hardened Systemd Unit](deploy/sy
 crates/
 ├── chaski-proto        # Protobuf & gRPC definitions
 ├── chaski-log          # Durable append-only log, storage traits, Raft consensus
-├── chaski-core         # CloudEvents envelope, broker, query, pipes, windows, scheduler, reflection, evals, inbox
+├── chaski-core         # CloudEvents envelope, broker, query, pipes, windows, scheduler, reflection, evals, inbox, snapshots
 ├── chaski-schema       # Schema registry (JSON Schema, Avro, Protobuf) + CDC + Upcasters
-├── chaski-agents       # Agent registry + circuit breakers, Task FSM, HITL, Vector Memory, Sagas, Gathers, Budget Guard
+├── chaski-agents       # Agent registry + circuit breakers + canary splits, Task FSM, HITL, Vector Memory, Sagas, Gathers, Budget Guard
 ├── chaski-gateway-ai   # Built-in OpenAI-compatible AI Gateway + Semantic Cache + Guardrails
 ├── chaski-gateway-a2a  # Native A2A v1.0 gateway (server & client)
 ├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (19 built-in tools + proxy)
 ├── chaski-auth         # mTLS, JWT/OIDC, API keys, RBAC, namespaces & tamper-evident audit
-├── chaski-server       # Single-binary daemon + OpenAPI 3.1 + embedded Web Console v6
+├── chaski-server       # Single-binary daemon + outbound webhooks + OpenAPI 3.1 + embedded Web Console v7
 ├── chaski-cli          # Operational CLI (`chaski`)
 └── chaski-client       # Official async Rust SDK
-web/                    # Embedded Web Console v6 (React + TypeScript -> single-file HTML)
+web/                    # Embedded Web Console v7 (React + TypeScript -> single-file HTML)
 sdks/                   # Zero-dependency Python & TypeScript SDKs
 examples/               # Runnable reference patterns (`edaa-support-triage`, `patterns/`, `seed_demo.sh`)
 docs/                   # Architecture design, roadmap & criterion benchmarks
