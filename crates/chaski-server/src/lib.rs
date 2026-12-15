@@ -8,6 +8,7 @@ pub mod budget_http;
 pub mod cluster_http;
 pub mod config;
 pub mod context_http;
+pub mod discovery_http;
 pub mod eval_http;
 pub mod gather_http;
 pub mod grpc;
@@ -316,6 +317,13 @@ where
             sec_for_task.egress(),
         ))
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
+        .merge(discovery_http::build_discovery_router(
+            Arc::clone(&broker_for_task),
+            Arc::clone(&schema_for_task),
+            Arc::clone(&agents_for_task),
+            Arc::clone(&mcp_for_task),
+            Arc::clone(&sec_for_task),
+        ))
         .merge(auth_http::build_auth_router(sec_for_task))
         .merge(cluster_http::build_cluster_router(raft_for_task))
         .merge(scheduler_http::build_scheduler_router(sched_for_task))
