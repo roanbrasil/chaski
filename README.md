@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
-  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.0.0-green.svg" alt="Release: v1.0.0" /></a>
+  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.1.0-green.svg" alt="Release: v1.1.0" /></a>
 </p>
 
 ---
@@ -40,7 +40,7 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 ### Option 1: Docker (GHCR)
 
 ```bash
-docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v1.0.0
+docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v1.1.0
 ```
 
 Open:
