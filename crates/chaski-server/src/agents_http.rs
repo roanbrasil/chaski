@@ -68,6 +68,14 @@ pub fn build_agents_router(
             "/admin/v1/agents/route/semantic",
             post(route_semantic_intent),
         )
+        .route(
+            "/admin/v1/agents/canary",
+            get(list_canary_policies).post(set_canary_policy),
+        )
+        .route(
+            "/admin/v1/agents/canary/{ns}/{capability}",
+            axum::routing::delete(delete_canary_policy),
+        )
         .route("/admin/v1/tasks", get(list_tasks).post(submit_task))
         .route("/admin/v1/tasks/{task_id}", get(get_task))
         .route(
@@ -200,6 +208,35 @@ async fn agent_circuit_reset(
 ) -> Result<Json<chaski_agents::AgentCircuitSnapshot>, AgentHttpError> {
     let snap = state.registry.reset_circuit(&ns, &agent_id).await?;
     Ok(Json(snap))
+}
+
+async fn list_canary_policies(State(state): State<AgentsState>) -> impl IntoResponse {
+    let policies = state.registry.list_canary_policies().await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "policies": policies })),
+    )
+}
+
+async fn set_canary_policy(
+    State(state): State<AgentsState>,
+    Json(policy): Json<chaski_agents::CanaryPolicy>,
+) -> (StatusCode, Json<chaski_agents::CanaryPolicy>) {
+    let saved = state.registry.set_canary_policy(policy).await;
+    (StatusCode::CREATED, Json(saved))
+}
+
+async fn delete_canary_policy(
+    State(state): State<AgentsState>,
+    Path((ns, capability)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let deleted = state.registry.delete_canary_policy(&ns, &capability).await;
+    let status = if deleted {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (status, Json(serde_json::json!({ "deleted": deleted })))
 }
 
 #[derive(Debug, Deserialize)]

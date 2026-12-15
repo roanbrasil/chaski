@@ -27,8 +27,8 @@ pub use memory::{
     VectorMemoryStore,
 };
 pub use registry::{
-    AgentCard, AgentCircuitSnapshot, AgentRegistry, CapabilitySpec, CircuitState, RoutingStrategy,
-    SemanticRouter,
+    AgentCard, AgentCircuitSnapshot, AgentRegistry, CanaryPolicy, CapabilitySpec, CircuitState,
+    RoutingStrategy, SemanticRouter,
 };
 pub use saga::{
     SAGAS_STREAM, SagaOrchestrator, SagaRecord, SagaStatus, SagaStepDef, SagaStepState,

@@ -209,11 +209,25 @@ impl AgentCircuit {
     }
 }
 
+/// Weighted canary / A/B traffic-splitting policy by agent `version` for a capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryPolicy {
+    /// Tenant namespace (defaults to `"default"`).
+    #[serde(default = "default_ns")]
+    pub namespace: String,
+    /// Target capability name (e.g. `"support.triage"`).
+    pub capability: String,
+    /// Map of agent `version` -> relative traffic weight (e.g. `{"1.0.0": 80, "2.0.0-canary": 20}`).
+    pub version_weights: BTreeMap<String, u32>,
+}
+
 /// In-memory + thread-safe Agent Registry and Capability Router.
 pub struct AgentRegistry {
     agents: RwLock<HashMap<(String, String), AgentCard>>,
     circuits: RwLock<HashMap<(String, String), AgentCircuit>>,
+    canaries: RwLock<HashMap<(String, String), CanaryPolicy>>,
     rr: AtomicUsize,
+    canary_tick: AtomicUsize,
     semantic_router: RwLock<Option<Arc<dyn SemanticRouter>>>,
 }
 
@@ -236,7 +250,9 @@ impl AgentRegistry {
         Self {
             agents: RwLock::new(HashMap::new()),
             circuits: RwLock::new(HashMap::new()),
+            canaries: RwLock::new(HashMap::new()),
             rr: AtomicUsize::new(0),
+            canary_tick: AtomicUsize::new(0),
             semantic_router: RwLock::new(None),
         }
     }
@@ -309,6 +325,7 @@ impl AgentRegistry {
     ///
     /// # Errors
     /// Returns [`AgentError::NoHealthyAgent`] if no eligible agent exists.
+    #[allow(clippy::too_many_lines)]
     pub async fn route_capability(
         &self,
         namespace: &str,
@@ -340,6 +357,59 @@ impl AgentRegistry {
 
         if eligible.is_empty() {
             return Err(AgentError::NoHealthyAgent(capability.to_owned()));
+        }
+
+        // Apply weighted canary / A/B version splitting if configured for `(ns, capability)`.
+        let canary_policy = self
+            .canaries
+            .read()
+            .await
+            .get(&(ns.clone(), capability.to_owned()))
+            .cloned();
+        if let Some(policy) = canary_policy {
+            let mut active_buckets: Vec<(String, u32)> = policy
+                .version_weights
+                .iter()
+                .filter(|(ver, weight)| {
+                    **weight > 0
+                        && eligible.iter().any(|id| {
+                            map.get(&(ns.clone(), id.clone()))
+                                .is_some_and(|card| card.version == **ver)
+                        })
+                })
+                .map(|(ver, weight)| (ver.clone(), *weight))
+                .collect();
+
+            if !active_buckets.is_empty() {
+                let g = active_buckets
+                    .iter()
+                    .fold(0u32, |acc, (_, w)| gcd_u32(acc, *w))
+                    .max(1);
+                for (_, w) in &mut active_buckets {
+                    *w /= g;
+                }
+                let total_weight: usize = active_buckets
+                    .iter()
+                    .map(|(_, w)| usize::try_from(*w).unwrap_or(1))
+                    .sum();
+                if total_weight > 0 {
+                    let mut ticket =
+                        self.canary_tick.fetch_add(1, Ordering::Relaxed) % total_weight;
+                    let mut selected_ver = active_buckets[0].0.clone();
+                    for (ver, w) in &active_buckets {
+                        let w_usize = usize::try_from(*w).unwrap_or(1);
+                        if ticket < w_usize {
+                            selected_ver.clone_from(ver);
+                            break;
+                        }
+                        ticket -= w_usize;
+                    }
+                    eligible.retain(|id| {
+                        map.get(&(ns.clone(), id.clone()))
+                            .is_some_and(|card| card.version == selected_ver)
+                    });
+                }
+            }
         }
 
         let chosen_id = match strategy {
@@ -529,4 +599,42 @@ impl AgentRegistry {
         let circuit = circuits.entry(key).or_default();
         Ok(circuit.snapshot(&ns, agent_id, now))
     }
+
+    /// Registers or replaces a weighted [`CanaryPolicy`] for `(namespace, capability)`.
+    pub async fn set_canary_policy(&self, mut policy: CanaryPolicy) -> CanaryPolicy {
+        policy.namespace = normalize_namespace(&policy.namespace);
+        let key = (policy.namespace.clone(), policy.capability.clone());
+        self.canaries.write().await.insert(key, policy.clone());
+        policy
+    }
+
+    /// Lists all configured canary traffic-splitting policies.
+    pub async fn list_canary_policies(&self) -> Vec<CanaryPolicy> {
+        let mut list: Vec<CanaryPolicy> = self.canaries.read().await.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.namespace
+                .cmp(&b.namespace)
+                .then_with(|| a.capability.cmp(&b.capability))
+        });
+        list
+    }
+
+    /// Deletes a canary traffic-splitting policy for `(namespace, capability)`.
+    pub async fn delete_canary_policy(&self, namespace: &str, capability: &str) -> bool {
+        let ns = normalize_namespace(namespace);
+        self.canaries
+            .write()
+            .await
+            .remove(&(ns, capability.to_owned()))
+            .is_some()
+    }
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
 }
