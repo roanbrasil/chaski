@@ -5,6 +5,16 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-14
+
+### Added
+- **Web Console v7 (`web/`)** (`#135`)
+  - Added **Webhooks & Canary** tab (`web/src/WebhooksAndCanaryV7.tsx`) for managing Outbound HTTP Push Webhooks (with live delivered/failed counts), Weighted Canary A/B Version Splits, and Portable NDJSON Stream Snapshot export & idempotent restore (`web/dist/index.html` 336.11 kB, 94.39 kB gzip).
+- **Python & TypeScript SDK + OpenAPI 3.1 Parity (`sdks/`, `chaski-server`)** (`#136`)
+  - Added typed wrappers and OpenAPI 3.1 endpoints for Outbound Webhooks (`create_webhook`, `list_webhooks`, `delete_webhook`), Stream Snapshots (`export_snapshot`, `restore_snapshot`), and Canary Policies (`set_canary_policy`, `list_canary_policies`, `delete_canary_policy`).
+- **CLI Commands for Webhooks, Snapshots & Canary Splits (`chaski-cli`)** (`#137`)
+  - Added `chaski webhook {list,create,delete}`, `chaski snapshot {export,restore}`, and `chaski canary {list,set,delete}`.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added
