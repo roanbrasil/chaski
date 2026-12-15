@@ -9,17 +9,21 @@
 
 | Phase | Milestone | Primary Crates / Dirs | Status |
 | :---: | :--- | :--- | :--- |
-| **0** | Architecture, Roadmap, Workspace Skeleton & CI | `docs/design/`, `Cargo.toml`, `.github/` | **In Progress (Awaiting Approval)** |
-| **1** | Core Log, gRPC, HTTP/SSE, CLI & Rust Client | `chaski-proto`, `chaski-log`, `chaski-core`, `chaski-server`, `chaski-cli`, `chaski-client` | Planned |
-| **2** | Contract-First Schema Registry | `chaski-schema` | Planned |
-| **3** | Agent Layer, Task FSM, Interceptors & HITL | `chaski-agents`, `chaski-core` | Planned |
-| **4** | Built-in AI Gateway | `chaski-gateway-ai` | Planned |
-| **5** | Native MCP Gateway (`2026-07-28`) | `chaski-gateway-mcp` | Planned |
-| **6** | Native A2A Gateway (`v1.0`) | `chaski-gateway-a2a` | Planned |
-| **7** | Security: AuthN, RBAC, Namespaces & Audit | `chaski-auth` | Planned |
-| **8** | Observability, Causation Graph & Replay | `chaski-server`, `chaski-core`, `chaski-cli` | Planned |
-| **9** | Web Console, Python & TS SDKs, Patterns & Deploy | `web/`, `sdks/`, `examples/`, `deploy/` | Planned |
-| **10** | Raft Clustering & Replication | `chaski-log`, `chaski-server` | Planned |
+| **0** | Architecture, Roadmap, Workspace Skeleton & CI | `docs/design/`, `Cargo.toml`, `.github/` | **Done** (`v0.1.0`) |
+| **1** | Core Log, gRPC, HTTP/SSE, CLI & Rust Client | `chaski-proto`, `chaski-log`, `chaski-core`, `chaski-server`, `chaski-cli`, `chaski-client` | **Done** (`v0.2.0`) |
+| **2** | Contract-First Schema Registry | `chaski-schema` | **Done** (`v0.2.0`) |
+| **3** | Agent Layer, Task FSM, Interceptors & HITL | `chaski-agents`, `chaski-core` | **Done** (`v0.2.0`) |
+| **4** | Built-in AI Gateway | `chaski-gateway-ai` | **Done** (`v0.2.0`) |
+| **5** | Native MCP Gateway (`2026-07-28`) | `chaski-gateway-mcp` | **Done** (`v0.2.0`) |
+| **6** | Native A2A Gateway (`v1.0`) | `chaski-gateway-a2a` | **Done** (`v0.2.0`) |
+| **7** | Security: AuthN, RBAC, Namespaces & Audit | `chaski-auth` | **Done** (`v0.2.0`) |
+| **8** | Observability, Causation Graph & Replay | `chaski-server`, `chaski-core`, `chaski-cli` | **Done** (`v0.2.0`) |
+| **9** | Web Console, Python & TS SDKs, Patterns & Deploy | `web/`, `sdks/`, `examples/`, `deploy/` | **Done** (`v0.2.0`) |
+| **10** | Raft Clustering & Replication | `chaski-log`, `chaski-server` | **Done** (`v0.4.0`) |
+| **11** | Recurring Scheduler, Semantic Routing/Cache, OTLP Export, Vector Memory, Stream Query & Event Pipes | `chaski-core`, `chaski-agents`, `chaski-server` | **Done** (`v0.3.0`–`v0.5.0`) |
+| **12** | Event-Sourced Sagas, Coalescing Windows, Scatter-Gather, Context Compiler, Reflection Loop & OpenAPI 3.1 | `chaski-core`, `chaski-agents`, `chaski-server` | **Done** (`v0.6.0`) |
+| **13** | Eval Drift Gate, Two-Phase Budget Guard, Outbox/Inbox Dedup, Agent Circuit Breakers, Outbound Webhooks, Snapshots & Canary Splits | `chaski-core`, `chaski-agents`, `chaski-server`, `web/`, `sdks/` | **Done** (`v0.7.0`–`v1.2.0`) |
+| **14** | DAG Workflow Orchestrator & Versioned Prompt Registry (`#142`, `#143`, `#144`) | `chaski-agents`, `chaski-server`, `chaski-gateway-mcp` | **Next Up (`v1.3.0`)** |
 
 ---
 

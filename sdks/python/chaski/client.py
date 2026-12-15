@@ -521,16 +521,18 @@ class ChaskiClient:
     def create_gather(
         self,
         target_stream: str,
-        expected_contributors: list[str],
+        expected_sources: list[str],
         *,
+        correlation_id: str = "gather-default",
         policy: dict[str, Any] | None = None,
         timeout_ms: int = 30000,
         namespace: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "namespace": namespace or self.namespace,
+            "correlation_id": correlation_id,
             "target_stream": target_stream,
-            "expected_contributors": expected_contributors,
+            "expected_sources": expected_sources,
             "timeout_ms": timeout_ms,
         }
         if policy:
