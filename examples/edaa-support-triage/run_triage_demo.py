@@ -6,13 +6,12 @@ from __future__ import annotations
 import json
 import os
 import sys
-import urllib.error
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdks" / "python"))
 
-from chaski.client import ChaskiClient  # noqa: E402
+from chaski.client import ChaskiClient, ChaskiError  # noqa: E402
 
 
 def main() -> None:
@@ -28,8 +27,8 @@ def main() -> None:
     ]:
         try:
             client.create_stream(name, partitions=1, schemaless=schemaless)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 409:
+        except ChaskiError as exc:
+            if exc.status != 409:
                 raise
 
     schema = json.dumps(
@@ -51,19 +50,19 @@ def main() -> None:
     try:
         client.publish(
             "cases.classified",
+            "case.classified",
             {"case_id": "c1", "category": "billing"},  # missing severity
-            event_type="case.classified",
             source="agent://triage-v1",
             correlation_id="c1",
         )
-    except urllib.error.HTTPError as exc:
-        print(f"      Malformed output intercepted (HTTP {exc.code}) -> routed to cases.repair")
+    except ChaskiError as exc:
+        print(f"      Malformed output intercepted (HTTP {exc.status}) -> routed to cases.repair")
 
     # Self-corrected output succeeds
     client.publish(
         "cases.classified",
+        "case.classified",
         {"case_id": "c1", "category": "billing", "severity": "high"},
-        event_type="case.classified",
         source="agent://triage-v1",
         correlation_id="c1",
     )
@@ -74,8 +73,8 @@ def main() -> None:
     client.reserve_budget("triage-tenant", reservation_id="llm-1", estimated_usd=0.60, estimated_tokens=600)
     try:
         client.reserve_budget("triage-tenant", reservation_id="llm-2", estimated_usd=0.60, estimated_tokens=600)
-    except urllib.error.HTTPError as exc:
-        print(f"[2/4] Parallel fan-out budget overrun blocked (HTTP {exc.code})")
+    except ChaskiError as exc:
+        print(f"[2/4] Parallel fan-out budget overrun blocked (HTTP {exc.status})")
     settled = client.settle_budget("triage-tenant", "llm-1", actual_usd=0.18, actual_tokens=180)
     print(f"      Settled llm-1 -> available_tokens={settled['available_tokens']}")
 
@@ -101,9 +100,9 @@ def main() -> None:
 
     # 4. Baseline vs Candidate Eval Drift Gate
     for cid, cat in [("c1", "billing"), ("c2", "technical"), ("c3", "billing")]:
-        client.publish("cases.baseline", {"category": cat}, event_type="case.classified", correlation_id=cid)
+        client.publish("cases.baseline", "case.classified", {"category": cat}, correlation_id=cid)
     for cid, cat in [("c1", "billing"), ("c2", "technical"), ("c3", "technical")]:
-        client.publish("cases.candidate", {"category": cat}, event_type="case.classified", correlation_id=cid)
+        client.publish("cases.candidate", "case.classified", {"category": cat}, correlation_id=cid)
 
     report = client.eval_compare(
         "cases.baseline",
