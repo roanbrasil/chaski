@@ -19,12 +19,14 @@ import {
   Sparkles,
   Trash2,
   Users,
+  Webhook,
 } from "lucide-react";
 import { ClusterAndOpsView, SchedulesView } from "./ControlPlaneV2";
 import { MemoryAndQueryView } from "./MemoryAndQueryV3";
 import { PipesAndSagasView } from "./PipesAndSagasV4";
 import { AgentPatternsV5View } from "./AgentPatternsV5";
 import { EvalAndBudgetsV6View } from "./EvalAndBudgetsV6";
+import { WebhooksAndCanaryV7View } from "./WebhooksAndCanaryV7";
 import {
   api,
   AgentCard,
@@ -55,6 +57,7 @@ type Page =
   | "pipes_sagas"
   | "patterns_v5"
   | "evals_budgets"
+  | "webhooks_canary"
   | "ops";
 
 function formatBytes(bytes: number): string {
@@ -177,6 +180,12 @@ export default function App() {
             <Scale size={16} /> Evals &amp; Budgets
           </button>
           <button
+            className={page === "webhooks_canary" ? "active" : ""}
+            onClick={() => setPage("webhooks_canary")}
+          >
+            <Webhook size={16} /> Webhooks &amp; Canary
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
@@ -235,6 +244,7 @@ export default function App() {
         {page === "pipes_sagas" && <PipesAndSagasView />}
         {page === "patterns_v5" && <AgentPatternsV5View />}
         {page === "evals_budgets" && <EvalAndBudgetsV6View />}
+        {page === "webhooks_canary" && <WebhooksAndCanaryV7View />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>

@@ -604,7 +604,79 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ reservation_id }),
     }),
+  listWebhooks: () => reqJson<{ webhooks: OutboundWebhookRule[] }>("/admin/v1/webhooks"),
+  createWebhook: (body: {
+    id?: string;
+    namespace?: string;
+    source_stream: string;
+    target_url: string;
+    event_type_filter?: string;
+    signing_secret?: string;
+    max_retries?: number;
+  }) =>
+    reqJson<OutboundWebhookRule>("/admin/v1/webhooks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteWebhook: (id: string) =>
+    reqJson<{ deleted: boolean }>(`/admin/v1/webhooks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listCanaryPolicies: () => reqJson<{ policies: CanaryPolicy[] }>("/admin/v1/agents/canary"),
+  setCanaryPolicy: (body: {
+    namespace?: string;
+    capability: string;
+    version_weights: Record<string, number>;
+  }) =>
+    reqJson<CanaryPolicy>("/admin/v1/agents/canary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  deleteCanaryPolicy: (ns: string, capability: string) =>
+    reqJson<{ deleted: boolean }>(
+      `/admin/v1/agents/canary/${encodeURIComponent(ns)}/${encodeURIComponent(capability)}`,
+      { method: "DELETE" }
+    ),
+  exportSnapshot: async (ns: string, stream: string): Promise<string> => {
+    const res = await fetch(
+      `/admin/v1/streams/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}/snapshot`
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    return res.text();
+  },
+  restoreSnapshot: (ns: string, stream: string, ndjson: string) =>
+    reqJson<{ namespace: string; stream: string; restored: number; deduplicated: number; failed: number }>(
+      `/admin/v1/streams/${encodeURIComponent(ns)}/${encodeURIComponent(stream)}/restore`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-ndjson" },
+        body: ndjson,
+      }
+    ),
 };
+
+export interface OutboundWebhookRule {
+  id: string;
+  namespace: string;
+  source_stream: string;
+  target_url: string;
+  event_type_filter?: string;
+  signed: boolean;
+  max_retries: number;
+  timeout_ms: number;
+  delivered_count: number;
+  failed_count: number;
+  last_status?: number;
+  last_error?: string;
+}
+
+export interface CanaryPolicy {
+  namespace: string;
+  capability: string;
+  version_weights: Record<string, number>;
+}
 
 export interface EvalFieldDiff {
   field: string;
