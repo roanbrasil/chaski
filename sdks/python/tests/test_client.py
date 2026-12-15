@@ -134,6 +134,26 @@ class TestPythonSdkParity(unittest.TestCase):
                 client.agent_reset_circuit("a1")["path"],
                 "/admin/v1/agents/acme/a1/circuit/reset",
             )
+            self.assertEqual(
+                client.create_webhook("orders", "https://example.com/hook")["path"],
+                "/admin/v1/webhooks",
+            )
+            self.assertEqual(client.list_webhooks()["path"], "/admin/v1/webhooks")
+            self.assertEqual(client.delete_webhook("wh-1")["path"], "/admin/v1/webhooks/wh-1")
+            self.assertIn("/admin/v1/streams/acme/orders/snapshot", client.export_snapshot("orders"))
+            self.assertEqual(
+                client.restore_snapshot("orders", '{"id":"1","payload":{}}\n')["path"],
+                "/admin/v1/streams/acme/orders/restore",
+            )
+            self.assertEqual(
+                client.set_canary_policy("triage", {"1.0.0": 80, "2.0.0": 20})["path"],
+                "/admin/v1/agents/canary",
+            )
+            self.assertEqual(client.list_canary_policies()["path"], "/admin/v1/agents/canary")
+            self.assertEqual(
+                client.delete_canary_policy("triage")["path"],
+                "/admin/v1/agents/canary/acme/triage",
+            )
         finally:
             srv.shutdown()
             srv.server_close()

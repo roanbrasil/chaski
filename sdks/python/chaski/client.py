@@ -36,6 +36,16 @@ class ChaskiClient:
         self.namespace = namespace
         self.timeout = timeout
 
+    def _headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.agent_id:
+            headers["X-Chaski-Agent-Id"] = self.agent_id
+        if self.namespace:
+            headers["X-Chaski-Namespace"] = self.namespace
+        return headers
+
     def _request(
         self,
         method: str,
@@ -774,3 +784,82 @@ class ChaskiClient:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         aid = urllib.parse.quote(agent_id, safe="")
         return self._request("POST", f"/admin/v1/agents/{ns}/{aid}/circuit/reset", {})
+
+    # --- Outbound Webhooks, Stream Snapshots & Canary Routing ---
+
+    def create_webhook(
+        self,
+        source_stream: str,
+        target_url: str,
+        *,
+        webhook_id: str = "",
+        event_type_filter: str | None = None,
+        signing_secret: str = "",
+        max_retries: int = 3,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "id": webhook_id,
+            "namespace": namespace or self.namespace,
+            "source_stream": source_stream,
+            "target_url": target_url,
+            "signing_secret": signing_secret,
+            "max_retries": max_retries,
+        }
+        if event_type_filter:
+            body["event_type_filter"] = event_type_filter
+        return self._request("POST", "/admin/v1/webhooks", body)
+
+    def list_webhooks(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/webhooks")
+
+    def delete_webhook(self, webhook_id: str) -> dict[str, Any]:
+        wid = urllib.parse.quote(webhook_id, safe="")
+        return self._request("DELETE", f"/admin/v1/webhooks/{wid}")
+
+    def export_snapshot(self, stream: str, *, namespace: str | None = None) -> str:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        url = f"{self.base_url}/admin/v1/streams/{ns}/{st}/snapshot"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return resp.read().decode("utf-8")
+
+    def restore_snapshot(
+        self, stream: str, ndjson: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        url = f"{self.base_url}/admin/v1/streams/{ns}/{st}/restore"
+        hdrs = self._headers()
+        hdrs["Content-Type"] = "application/x-ndjson"
+        req = urllib.request.Request(url, data=ndjson.encode("utf-8"), headers=hdrs, method="POST")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def set_canary_policy(
+        self,
+        capability: str,
+        version_weights: dict[str, int],
+        *,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/agents/canary",
+            {
+                "namespace": namespace or self.namespace,
+                "capability": capability,
+                "version_weights": version_weights,
+            },
+        )
+
+    def list_canary_policies(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/agents/canary")
+
+    def delete_canary_policy(
+        self, capability: str, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        cap = urllib.parse.quote(capability, safe="")
+        return self._request("DELETE", f"/admin/v1/agents/canary/{ns}/{cap}")

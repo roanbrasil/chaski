@@ -58,6 +58,10 @@ async fn openapi_31_spec_and_interactive_docs_e2e() {
         "/v1/namespaces/{ns}/streams/{stream}/outbox/flush",
         "/admin/v1/inbox/{consumer_group}/claim",
         "/admin/v1/agents/{ns}/{agent_id}/circuit",
+        "/admin/v1/webhooks",
+        "/admin/v1/streams/{ns}/{name}/snapshot",
+        "/admin/v1/streams/{ns}/{name}/restore",
+        "/admin/v1/agents/canary",
     ] {
         assert!(
             paths.contains_key(expected),
