@@ -494,9 +494,9 @@ export const api = {
   listGathers: () => reqJson<{ gathers: GatherBarrier[] }>("/admin/v1/gathers"),
   createGather: (body: {
     namespace?: string;
+    correlation_id: string;
     target_stream: string;
-    expected_contributors: string[];
-    policy?: { mode: string; required?: number };
+    expected_sources: string[];
     timeout_ms?: number;
   }) =>
     reqJson<GatherBarrier>("/admin/v1/gathers", {
@@ -747,11 +747,13 @@ export interface CoalescingWindowRule {
 export interface GatherBarrier {
   id: string;
   namespace: string;
+  correlation_id: string;
   target_stream: string;
-  expected_contributors: string[];
+  expected_sources: string[];
+  expected_count: number;
   status: string;
   contributions: Record<string, unknown>;
-  deadline_ns: number;
+  deadline_ns?: number;
 }
 
 export interface CompiledContextPack {

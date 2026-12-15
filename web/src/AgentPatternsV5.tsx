@@ -90,8 +90,9 @@ export function AgentPatternsV5View() {
         .map((s) => s.trim())
         .filter(Boolean);
       await api.createGather({
+        correlation_id: `gather-${Date.now()}`,
         target_stream: gatherTarget,
-        expected_contributors: expected,
+        expected_sources: expected,
         timeout_ms: 30_000,
       });
       setMsg("Scatter-Gather barrier opened.");
@@ -274,8 +275,8 @@ export function AgentPatternsV5View() {
                   <td className="mono">{g.id.slice(0, 12)}</td>
                   <td className="mono">{g.target_stream}</td>
                   <td className="mono">
-                    {Object.keys(g.contributions).length} / {g.expected_contributors.length} (
-                    {g.expected_contributors.join(", ")})
+                    {Object.keys(g.contributions ?? {}).length} / {(g.expected_sources ?? []).length}{" "}
+                    ({(g.expected_sources ?? []).join(", ")})
                   </td>
                   <td>
                     <span className="badge">{g.status}</span>

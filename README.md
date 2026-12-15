@@ -31,7 +31,21 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 | **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
 | **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, prompt-injection & PII guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy, and bidirectional **A2A `v1.0`** gateway. |
 | **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, and **Raft Clustering**. |
-| **Embedded Web Console v6** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, and evals & budgets. |
+| **Embedded Web Console v7** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, evals & budgets, outbound webhooks, canary splits & stream snapshots. |
+
+---
+
+## Visual Tour (Embedded Web Console v7 & OpenAPI 3.1)
+
+| Streams & Live Tail (`/ui`) | Eval Drift Gate & Budget Guard (`/ui`) |
+|---|---|
+| ![Streams & Live Tail](assets/screenshots/01-streams-live-tail.png) | ![Eval Drift Gate & Budgets](assets/screenshots/04-evals-budgets.png) |
+
+| Outbound Webhooks, Canary Splits & Snapshots (`/ui`) | Air-Gap OpenAPI 3.1 Explorer (`/docs`) |
+|---|---|
+| ![Webhooks & Canary](assets/screenshots/05-webhooks-canary.png) | ![OpenAPI 3.1 Explorer](assets/screenshots/06-openapi-docs.png) |
+
+See the complete visual walkthrough in [Web Console v7 Guide](docs/guides/web-console.md).
 
 ---
 
@@ -122,6 +136,7 @@ deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit &
 
 ## Documentation
 
+- [Embedded Web Console v7 & API Explorer Guide](docs/guides/web-console.md)
 - [Architecture & System Design](docs/design/00-architecture.md)
 - [Implementation Roadmap](docs/design/01-roadmap.md)
 - [Phase 1 Benchmarks](docs/benchmarks/phase-1.md)
