@@ -10,6 +10,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use chaski_auth::EgressFirewall;
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
     WebhookTriggerConfig,
@@ -21,11 +22,12 @@ use tokio_stream::wrappers::BroadcastStream;
 #[derive(Clone)]
 struct McpState {
     gateway: Arc<McpGateway>,
+    egress: Arc<EgressFirewall>,
 }
 
 /// Builds the `/mcp` and `/admin/v1/mcp/*` Axum router.
-pub fn build_mcp_router(gateway: Arc<McpGateway>) -> Router {
-    let state = McpState { gateway };
+pub fn build_mcp_router(gateway: Arc<McpGateway>, egress: Arc<EgressFirewall>) -> Router {
+    let state = McpState { gateway, egress };
 
     Router::new()
         .route("/mcp", post(handle_mcp_post))
@@ -123,8 +125,21 @@ async fn list_servers(State(state): State<McpState>) -> Json<serde_json::Value> 
 async fn register_server(
     State(state): State<McpState>,
     Json(config): Json<UpstreamServerConfig>,
-) -> Result<(StatusCode, Json<serde_json::Value>), McpHttpError> {
-    let summary = state.gateway.register_upstream_http(config).await?;
+) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
+    if !config.allow_private_urls
+        && let Err(violation) = state.egress.validate_url(&config.endpoint).await
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": violation.to_string() })),
+        )
+            .into_response());
+    }
+    let summary = state
+        .gateway
+        .register_upstream_http(config)
+        .await
+        .map_err(|e| McpHttpError(e).into_response())?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(summary).unwrap_or_default()),

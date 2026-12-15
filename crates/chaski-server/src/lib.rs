@@ -214,7 +214,9 @@ where
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(InboxStore::new());
-    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::new());
+    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
+        security.egress(),
+    ));
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -309,7 +311,10 @@ where
             object_store,
         ))
         .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
-        .merge(mcp_http::build_mcp_router(Arc::clone(&mcp_for_task)))
+        .merge(mcp_http::build_mcp_router(
+            Arc::clone(&mcp_for_task),
+            sec_for_task.egress(),
+        ))
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(auth_http::build_auth_router(sec_for_task))
         .merge(cluster_http::build_cluster_router(raft_for_task))

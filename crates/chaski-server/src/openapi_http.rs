@@ -301,6 +301,27 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/admin/v1/auth/egress",
+            "get",
+            "Security & Audit",
+            "Get active SSRF & outbound egress firewall policy",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/egress",
+            "put",
+            "Security & Audit",
+            "Update SSRF & outbound egress firewall policy at runtime",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/egress/check",
+            "post",
+            "Security & Audit",
+            "Dry-run validate an outbound URL against the SSRF egress firewall",
+            "200",
+        ),
+        (
             "/admin/v1/causation",
             "get",
             "Observability & OTLP",

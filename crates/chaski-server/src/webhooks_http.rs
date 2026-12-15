@@ -13,6 +13,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
+use chaski_auth::EgressFirewall;
 use chaski_core::{normalize_namespace, now_ns};
 use chaski_gateway_mcp::sign_webhook_payload;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -93,6 +94,7 @@ struct StoredWebhook {
 #[derive(Debug)]
 pub struct OutboundWebhookEngine {
     client: reqwest::Client,
+    egress: Arc<EgressFirewall>,
     rules: RwLock<HashMap<String, StoredWebhook>>,
     seq: std::sync::atomic::AtomicU64,
 }
@@ -104,11 +106,23 @@ impl Default for OutboundWebhookEngine {
 }
 
 impl OutboundWebhookEngine {
-    /// Creates a new [`OutboundWebhookEngine`].
+    /// Creates a new [`OutboundWebhookEngine`] with default SSRF egress protection.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_egress(Arc::new(EgressFirewall::default()))
+    }
+
+    /// Creates a new [`OutboundWebhookEngine`] backed by a shared [`EgressFirewall`].
+    #[must_use]
+    pub fn with_egress(egress: Arc<EgressFirewall>) -> Self {
+        // Disable automatic HTTP redirects to prevent SSRF bypass via 3xx Location headers.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
+            egress,
             rules: RwLock::new(HashMap::new()),
             seq: std::sync::atomic::AtomicU64::new(1),
         }
@@ -117,7 +131,7 @@ impl OutboundWebhookEngine {
     /// Registers a new outbound webhook subscription.
     ///
     /// # Errors
-    /// Returns an error message if `source_stream` or `target_url` is invalid.
+    /// Returns an error message if `source_stream` or `target_url` is invalid or blocked by SSRF policy.
     pub async fn create(
         &self,
         req: CreateOutboundWebhookRequest,
@@ -125,9 +139,10 @@ impl OutboundWebhookEngine {
         if req.source_stream.trim().is_empty() {
             return Err("source_stream must not be empty".to_owned());
         }
-        if !req.target_url.starts_with("http://") && !req.target_url.starts_with("https://") {
-            return Err("target_url must start with http:// or https://".to_owned());
-        }
+        self.egress
+            .validate_url(&req.target_url)
+            .await
+            .map_err(|e| e.to_string())?;
         let id = if req.id.trim().is_empty() {
             let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             format!("wh-{n}")
@@ -222,6 +237,16 @@ impl OutboundWebhookEngine {
             let mut last_status = None;
             let mut last_err = None;
             let mut delivered = false;
+
+            if let Err(violation) = self.egress.validate_url(&target.rule.target_url).await {
+                let mut guard = self.rules.write().await;
+                if let Some(stored) = guard.get_mut(&target.rule.id) {
+                    stored.rule.last_status = None;
+                    stored.rule.last_error = Some(violation.to_string());
+                    stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
+                }
+                continue;
+            }
 
             for attempt in 1..=target.rule.max_retries {
                 let mut req = self
@@ -322,11 +347,15 @@ async fn create_webhook(
         .await
         .map(|rule| (StatusCode::CREATED, Json(rule)))
         .map_err(|msg| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": msg })),
-            )
-                .into_response()
+            let status = if msg.starts_with("SSRF blocked")
+                || msg.starts_with("egress host")
+                || msg.starts_with("HTTPS is required")
+            {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
         })
 }
 
