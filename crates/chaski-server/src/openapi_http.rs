@@ -322,6 +322,27 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/admin/v1/auth/guardrails",
+            "get",
+            "Security & Audit",
+            "Get active data-plane secret redaction & prompt-injection guardrail policy and stats",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/guardrails",
+            "put",
+            "Security & Audit",
+            "Update data-plane secret redaction & prompt-injection guardrail policy at runtime",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/guardrails/scan",
+            "post",
+            "Security & Audit",
+            "Dry-run scan text for leaked secrets and indirect prompt-injection patterns",
+            "200",
+        ),
+        (
             "/admin/v1/causation",
             "get",
             "Observability & OTLP",
