@@ -286,6 +286,27 @@ struct PublishEventBody {
     payload: serde_json::Value,
 }
 
+async fn inspect_dataplane_payload(
+    security: &SecurityManager,
+    stream: &str,
+    raw_payload: &[u8],
+) -> Result<(Vec<u8>, bool), Response> {
+    security
+        .inspect_event_payload(stream, raw_payload)
+        .await
+        .map(|scan| (scan.payload, scan.redacted))
+        .map_err(|violation| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": violation.to_string(),
+                    "guardrail": "blocked",
+                })),
+            )
+                .into_response()
+        })
+}
+
 async fn publish_event(
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
@@ -309,8 +330,10 @@ async fn publish_event(
         .await
         .map_err(|e| auth_err_to_response(&e))?;
 
-    let payload_bytes = serde_json::to_vec(&body.payload)
+    let raw_payload_bytes = serde_json::to_vec(&body.payload)
         .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())).into_response())?;
+    let (payload_bytes, secrets_redacted) =
+        inspect_dataplane_payload(&state.security, &stream, &raw_payload_bytes).await?;
 
     let traceparent = if body.traceparent.is_empty() {
         headers
@@ -323,6 +346,9 @@ async fn publish_event(
     };
 
     let mut env_headers = body.headers;
+    if secrets_redacted {
+        env_headers.insert("x-chaski-secrets-redacted".to_owned(), "true".to_owned());
+    }
     if !env_headers.contains_key(REPAIR_ATTEMPT_HEADER)
         && let Some(val) = headers
             .get(REPAIR_ATTEMPT_HEADER)

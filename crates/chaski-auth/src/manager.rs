@@ -14,6 +14,10 @@ use crate::error::{AuthError, AuthResult};
 use crate::governance::{
     PolicyChangeKind, PolicyEvent, metadata_change, publish_metadata_change, publish_policy_event,
 };
+use crate::guardrails::{
+    DataPlaneGuardrailPolicy, DataPlaneGuardrails, GuardrailScanResult, GuardrailStatsSnapshot,
+    GuardrailViolation,
+};
 use crate::identity::{
     ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, principal_from_mtls_subject,
 };
@@ -28,6 +32,7 @@ pub struct SecurityManager {
     rbac: RbacEngine,
     audit: AuditChain,
     egress: Arc<EgressFirewall>,
+    guardrails: Arc<DataPlaneGuardrails>,
     enforce_mode: AtomicBool,
 }
 
@@ -46,8 +51,62 @@ impl SecurityManager {
             rbac: RbacEngine::with_default_rules(),
             audit,
             egress: Arc::new(EgressFirewall::new(EgressPolicy::from_env())),
+            guardrails: Arc::new(DataPlaneGuardrails::new(
+                DataPlaneGuardrailPolicy::from_env(),
+            )),
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Returns the shared data-plane guardrails engine.
+    #[must_use]
+    pub fn guardrails(&self) -> Arc<DataPlaneGuardrails> {
+        Arc::clone(&self.guardrails)
+    }
+
+    /// Returns the active [`DataPlaneGuardrailPolicy`].
+    pub async fn guardrail_policy(&self) -> DataPlaneGuardrailPolicy {
+        self.guardrails.policy().await
+    }
+
+    /// Returns cumulative data-plane guardrail telemetry.
+    #[must_use]
+    pub fn guardrail_stats(&self) -> GuardrailStatsSnapshot {
+        self.guardrails.stats()
+    }
+
+    /// Updates the active [`DataPlaneGuardrailPolicy`] and records a tamper-evident audit entry.
+    pub async fn set_guardrail_policy(&self, policy: DataPlaneGuardrailPolicy, actor: &str) {
+        let reason = format!(
+            "secret_mode={:?}, prompt_injection_mode={:?}, exempt_streams={}",
+            policy.secret_mode,
+            policy.prompt_injection_mode,
+            policy.exempt_streams.len(),
+        );
+        self.guardrails.set_policy(policy).await;
+        self.audit
+            .append(
+                actor,
+                "guardrails.policy.update",
+                "default",
+                "dataplane_guardrails",
+                "",
+                "allow",
+                &reason,
+            )
+            .await;
+    }
+
+    /// Inspects an event payload before persistence according to active data-plane guardrails.
+    ///
+    /// # Errors
+    /// Returns [`GuardrailViolation`] if a guardrail rule blocks the payload.
+    pub async fn inspect_event_payload(
+        &self,
+        stream: &str,
+        payload: &[u8],
+    ) -> Result<GuardrailScanResult, GuardrailViolation> {
+        self.guardrails.inspect_event(stream, payload).await
     }
 
     /// Returns the shared SSRF & egress firewall instance.

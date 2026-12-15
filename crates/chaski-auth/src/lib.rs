@@ -14,6 +14,7 @@ pub mod audit;
 pub mod egress;
 pub mod error;
 pub mod governance;
+pub mod guardrails;
 pub mod identity;
 pub mod manager;
 pub mod rbac;
@@ -30,6 +31,11 @@ pub use error::{AuthError, AuthResult};
 pub use governance::{
     METADATA_CHANGES_STREAM, MetadataChangeEvent, POLICIES_STREAM, PolicyChangeKind, PolicyEvent,
     metadata_change, publish_metadata_change, publish_policy_event,
+};
+pub use guardrails::{
+    DataPlaneGuardrailPolicy, DataPlaneGuardrails, GuardrailMode, GuardrailScanResult,
+    GuardrailStatsSnapshot, GuardrailViolation, SecretKind, detect_prompt_injections,
+    scan_and_redact_secrets,
 };
 pub use identity::{
     ApiKeyRecord, ApiKeyStore, JwtClaims, JwtVerifier, Principal, PrincipalKind,

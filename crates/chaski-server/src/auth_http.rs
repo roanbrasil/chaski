@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_auth::{
-    AclRule, Action, AuthError, AuthzRequest, EgressPolicy, Principal, PrincipalKind,
-    SecurityManager,
+    AclRule, Action, AuthError, AuthzRequest, DataPlaneGuardrailPolicy, EgressPolicy, Principal,
+    PrincipalKind, SecurityManager,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,6 +40,11 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
             get(get_egress_policy).put(update_egress_policy),
         )
         .route("/admin/v1/auth/egress/check", post(check_egress_url))
+        .route(
+            "/admin/v1/auth/guardrails",
+            get(get_guardrail_policy).put(update_guardrail_policy),
+        )
+        .route("/admin/v1/auth/guardrails/scan", post(scan_guardrails))
         .with_state(state)
 }
 
@@ -242,6 +247,48 @@ async fn check_egress_url(
             "reason": err.to_string(),
         })),
     }
+}
+
+async fn get_guardrail_policy(State(state): State<AuthState>) -> Json<Value> {
+    let policy = state.security.guardrail_policy().await;
+    let telemetry = state.security.guardrail_stats();
+    Json(json!({
+        "policy": policy,
+        "stats": telemetry,
+    }))
+}
+
+async fn update_guardrail_policy(
+    State(state): State<AuthState>,
+    Json(policy): Json<DataPlaneGuardrailPolicy>,
+) -> Json<Value> {
+    state
+        .security
+        .set_guardrail_policy(policy, "admin:api")
+        .await;
+    let current = state.security.guardrail_policy().await;
+    let telemetry = state.security.guardrail_stats();
+    Json(json!({
+        "policy": current,
+        "stats": telemetry,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanGuardrailsBody {
+    text: String,
+}
+
+async fn scan_guardrails(
+    State(state): State<AuthState>,
+    Json(body): Json<ScanGuardrailsBody>,
+) -> Json<Value> {
+    let (secrets, injections, redacted_text) = state.security.guardrails().dry_run_scan(&body.text);
+    Json(json!({
+        "secrets_found": secrets,
+        "injections_found": injections,
+        "redacted_text": redacted_text,
+    }))
 }
 
 struct AuthHttpError(AuthError);
