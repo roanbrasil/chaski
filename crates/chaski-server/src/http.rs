@@ -24,6 +24,8 @@ use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::webhooks_http::OutboundWebhookEngine;
+
 #[derive(Clone)]
 struct AppState {
     broker: Arc<Broker>,
@@ -32,6 +34,7 @@ struct AppState {
     pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
+    webhooks: Arc<OutboundWebhookEngine>,
     started_at: Instant,
 }
 
@@ -43,6 +46,7 @@ pub fn build_router(
     pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
+    webhooks: Arc<OutboundWebhookEngine>,
 ) -> Router {
     let state = AppState {
         broker,
@@ -51,6 +55,7 @@ pub fn build_router(
         pipes,
         windows,
         reflection,
+        webhooks,
         started_at: Instant::now(),
     };
 
@@ -372,6 +377,10 @@ async fn publish_event(
         routed_env.id.clone_from(&out.message_id);
         let _ = state.pipes.route_event(&ns, &stream, &routed_env).await;
         let _ = state.windows.ingest_event(&ns, &stream, &routed_env).await;
+        state
+            .webhooks
+            .dispatch_event(&ns, &stream, &routed_env)
+            .await;
     }
     Ok((
         StatusCode::ACCEPTED,
