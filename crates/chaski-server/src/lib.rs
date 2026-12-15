@@ -23,6 +23,7 @@ pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
 pub mod schema_http;
+pub mod snapshot_http;
 pub mod ui;
 pub mod webhooks_http;
 pub mod windows_http;
@@ -288,6 +289,9 @@ where
             Arc::clone(&broker_for_task),
             inbox,
         ))
+        .merge(snapshot_http::build_snapshot_router(Arc::clone(
+            &broker_for_task,
+        )))
         .merge(saga_http::build_saga_router(Arc::clone(&sagas_for_task)))
         .merge(context_http::build_context_router(
             Arc::clone(&broker_for_task),
