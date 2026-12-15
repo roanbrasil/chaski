@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_auth::{
-    AclRule, Action, AuthError, AuthzRequest, Principal, PrincipalKind, SecurityManager,
+    AclRule, Action, AuthError, AuthzRequest, EgressPolicy, Principal, PrincipalKind,
+    SecurityManager,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,6 +35,11 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
         .route("/admin/v1/auth/audit/verify", get(verify_audit))
         .route("/admin/v1/auth/enforce", post(set_enforce))
         .route("/admin/v1/auth/check", post(check_authz))
+        .route(
+            "/admin/v1/auth/egress",
+            get(get_egress_policy).put(update_egress_policy),
+        )
+        .route("/admin/v1/auth/egress/check", post(check_egress_url))
         .with_state(state)
 }
 
@@ -197,6 +203,44 @@ async fn check_authz(
     match state.security.authorize(&body.principal, &req).await {
         Ok(()) => Json(json!({ "allowed": true })),
         Err(e) => Json(json!({ "allowed": false, "reason": e.to_string() })),
+    }
+}
+
+async fn get_egress_policy(State(state): State<AuthState>) -> Json<Value> {
+    let policy = state.security.egress_policy().await;
+    Json(serde_json::to_value(policy).unwrap_or_default())
+}
+
+async fn update_egress_policy(
+    State(state): State<AuthState>,
+    Json(policy): Json<EgressPolicy>,
+) -> Json<Value> {
+    state.security.set_egress_policy(policy, "admin:api").await;
+    let current = state.security.egress_policy().await;
+    Json(serde_json::to_value(current).unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckEgressBody {
+    url: String,
+}
+
+async fn check_egress_url(
+    State(state): State<AuthState>,
+    Json(body): Json<CheckEgressBody>,
+) -> Json<Value> {
+    match state.security.validate_egress_url(&body.url).await {
+        Ok(target) => Json(json!({
+            "allowed": true,
+            "scheme": target.scheme,
+            "host": target.host,
+            "port": target.port,
+            "resolved_ips": target.resolved_ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        })),
+        Err(err) => Json(json!({
+            "allowed": false,
+            "reason": err.to_string(),
+        })),
     }
 }
 

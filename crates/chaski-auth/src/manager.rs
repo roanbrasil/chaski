@@ -9,6 +9,7 @@ use serde_json::json;
 use tokio::sync::RwLock;
 
 use crate::audit::{AuditChain, AuditEntry, AuditVerifyReport};
+use crate::egress::{EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget};
 use crate::error::{AuthError, AuthResult};
 use crate::governance::{
     PolicyChangeKind, PolicyEvent, metadata_change, publish_metadata_change, publish_policy_event,
@@ -26,6 +27,7 @@ pub struct SecurityManager {
     jwt_verifier: RwLock<Option<JwtVerifier>>,
     rbac: RbacEngine,
     audit: AuditChain,
+    egress: Arc<EgressFirewall>,
     enforce_mode: AtomicBool,
 }
 
@@ -43,8 +45,55 @@ impl SecurityManager {
             jwt_verifier: RwLock::new(None),
             rbac: RbacEngine::with_default_rules(),
             audit,
+            egress: Arc::new(EgressFirewall::new(EgressPolicy::from_env())),
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Returns the shared SSRF & egress firewall instance.
+    #[must_use]
+    pub fn egress(&self) -> Arc<EgressFirewall> {
+        Arc::clone(&self.egress)
+    }
+
+    /// Returns the active [`EgressPolicy`].
+    pub async fn egress_policy(&self) -> EgressPolicy {
+        self.egress.policy().await
+    }
+
+    /// Updates the active [`EgressPolicy`] and records a tamper-evident audit entry.
+    pub async fn set_egress_policy(&self, policy: EgressPolicy, actor: &str) {
+        self.egress.set_policy(policy.clone()).await;
+        let reason = format!(
+            "enabled={}, allow_private_ips={}, require_https={}, allowed={}, blocked={}",
+            policy.enabled,
+            policy.allow_private_ips,
+            policy.require_https,
+            policy.allowed_hosts.len(),
+            policy.blocked_hosts.len(),
+        );
+        self.audit
+            .append(
+                actor,
+                "egress.policy.update",
+                "default",
+                "egress_firewall",
+                "",
+                "allow",
+                &reason,
+            )
+            .await;
+    }
+
+    /// Validates an outbound URL against the active SSRF & egress firewall.
+    ///
+    /// # Errors
+    /// Returns [`EgressViolation`] if the target URL violates egress policy.
+    pub async fn validate_egress_url(
+        &self,
+        raw_url: &str,
+    ) -> Result<ValidatedTarget, EgressViolation> {
+        self.egress.validate_url(raw_url).await
     }
 
     /// Returns whether strict authentication & RBAC enforcement is currently active.

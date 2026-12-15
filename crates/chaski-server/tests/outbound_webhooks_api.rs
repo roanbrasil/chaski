@@ -70,6 +70,51 @@ async fn outbound_webhook_delivers_signed_events_and_tracks_telemetry() {
         201
     );
 
+    // By default, SSRF egress firewall blocks cloud metadata & loopback targets.
+    assert_eq!(
+        client
+            .post(format!("{base}/admin/v1/webhooks"))
+            .json(&serde_json::json!({
+                "source_stream": "commerce",
+                "target_url": "http://169.254.169.254/latest/meta-data/"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/admin/v1/webhooks"))
+            .json(&serde_json::json!({
+                "source_stream": "commerce",
+                "target_url": format!("http://{hook_addr}/hook")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Explicitly allowlist local loopback for this E2E test via the egress policy API.
+    assert_eq!(
+        client
+            .put(format!("{base}/admin/v1/auth/egress"))
+            .json(&serde_json::json!({
+                "enabled": true,
+                "allow_private_ips": false,
+                "require_https": false,
+                "allowed_hosts": ["127.0.0.1"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
     let wh: serde_json::Value = client
         .post(format!("{base}/admin/v1/webhooks"))
         .json(&serde_json::json!({
@@ -158,6 +203,60 @@ async fn outbound_webhook_delivers_signed_events_and_tracks_telemetry() {
     );
 
     receiver_handle.abort();
+    let _ = tx.send(());
+    srv.handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn egress_firewall_check_and_policy_api() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.http_addr);
+    let client = reqwest::Client::new();
+
+    let policy: serde_json::Value = client
+        .get(format!("{base}/admin/v1/auth/egress"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(policy["enabled"], true);
+    assert_eq!(policy["allow_private_ips"], false);
+
+    let blocked: serde_json::Value = client
+        .post(format!("{base}/admin/v1/auth/egress/check"))
+        .json(&serde_json::json!({ "url": "http://169.254.169.254/latest/meta-data/" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blocked["allowed"], false);
+
+    let allowed: serde_json::Value = client
+        .post(format!("{base}/admin/v1/auth/egress/check"))
+        .json(&serde_json::json!({ "url": "https://1.1.1.1/hook" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(allowed["allowed"], true);
+
     let _ = tx.send(());
     srv.handle.await.unwrap().unwrap();
 }

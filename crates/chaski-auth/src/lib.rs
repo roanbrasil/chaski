@@ -11,6 +11,7 @@
 //!   **Live Policy-as-Events** (`_sys.policies`).
 
 pub mod audit;
+pub mod egress;
 pub mod error;
 pub mod governance;
 pub mod identity;
@@ -20,6 +21,10 @@ pub mod rbac;
 pub use audit::{
     AuditChain, AuditEntry, AuditVerifyReport, GENESIS_HASH, SECURITY_AUDIT_STREAM,
     verify_audit_chain,
+};
+pub use egress::{
+    EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget, host_matches_pattern,
+    is_forbidden_ip,
 };
 pub use error::{AuthError, AuthResult};
 pub use governance::{
