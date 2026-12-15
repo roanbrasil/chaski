@@ -24,6 +24,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 pub mod schema_http;
 pub mod ui;
+pub mod webhooks_http;
 pub mod windows_http;
 
 use std::future::Future;
@@ -212,6 +213,7 @@ where
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(InboxStore::new());
+    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::new());
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -271,7 +273,9 @@ where
             Arc::clone(&pipes_for_task),
             Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
+            Arc::clone(&webhooks),
         )
+        .merge(webhooks_http::build_webhooks_router(webhooks))
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
