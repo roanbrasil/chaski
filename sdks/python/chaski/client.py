@@ -865,3 +865,172 @@ class ChaskiClient:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         cap = urllib.parse.quote(capability, safe="")
         return self._request("DELETE", f"/admin/v1/agents/canary/{ns}/{cap}")
+
+    # --- DAG Workflow Orchestrator (v1.3.0) ---
+
+    def start_dag(
+        self,
+        name: str,
+        nodes: list[dict[str, Any]],
+        *,
+        dag_id: str = "",
+        correlation_id: str = "",
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/dags",
+            {
+                "id": dag_id,
+                "namespace": namespace or self.namespace,
+                "name": name,
+                "correlation_id": correlation_id,
+                "nodes": nodes,
+            },
+        )
+
+    def list_dags(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/dags")
+
+    def get_dag(self, dag_id: str) -> dict[str, Any]:
+        did = urllib.parse.quote(dag_id, safe="")
+        return self._request("GET", f"/admin/v1/dags/{did}")
+
+    def start_dag_node(self, dag_id: str, node_id: str) -> dict[str, Any]:
+        did = urllib.parse.quote(dag_id, safe="")
+        nid = urllib.parse.quote(node_id, safe="")
+        return self._request("POST", f"/admin/v1/dags/{did}/nodes/{nid}/start")
+
+    def complete_dag_node(
+        self, dag_id: str, node_id: str, output: Any = None
+    ) -> dict[str, Any]:
+        did = urllib.parse.quote(dag_id, safe="")
+        nid = urllib.parse.quote(node_id, safe="")
+        return self._request(
+            "POST", f"/admin/v1/dags/{did}/nodes/{nid}/complete", {"output": output}
+        )
+
+    def fail_dag_node(
+        self, dag_id: str, node_id: str, reason: str = "node failed"
+    ) -> dict[str, Any]:
+        did = urllib.parse.quote(dag_id, safe="")
+        nid = urllib.parse.quote(node_id, safe="")
+        return self._request(
+            "POST", f"/admin/v1/dags/{did}/nodes/{nid}/fail", {"reason": reason}
+        )
+
+    # --- Versioned Agent Prompt Registry (v1.3.0) ---
+
+    def register_prompt(
+        self,
+        name: str,
+        template: str,
+        *,
+        model_hint: str | None = None,
+        alias: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/prompts",
+            {
+                "namespace": namespace or self.namespace,
+                "name": name,
+                "template": template,
+                "model_hint": model_hint,
+                "alias": alias,
+                "metadata": metadata or {},
+            },
+        )
+
+    def list_prompts(self, *, namespace: str | None = None) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/admin/v1/prompts?namespace={ns}")
+
+    def resolve_prompt(
+        self, name: str, *, ref: str = "latest", namespace: str | None = None
+    ) -> dict[str, Any]:
+        nm = urllib.parse.quote(name, safe="")
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        rf = urllib.parse.quote(ref, safe="")
+        return self._request("GET", f"/admin/v1/prompts/{nm}?namespace={ns}&ref={rf}")
+
+    def set_prompt_alias(
+        self, name: str, alias: str, version: int, *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        nm = urllib.parse.quote(name, safe="")
+        al = urllib.parse.quote(alias, safe="")
+        return self._request(
+            "PUT",
+            f"/admin/v1/prompts/{nm}/aliases/{al}",
+            {"namespace": namespace or self.namespace, "version": version},
+        )
+
+    def render_prompt(
+        self,
+        name: str,
+        variables: dict[str, str],
+        *,
+        ref: str = "latest",
+        strict: bool = True,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        nm = urllib.parse.quote(name, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/prompts/{nm}/render",
+            {
+                "namespace": namespace or self.namespace,
+                "ref": ref,
+                "variables": variables,
+                "strict": strict,
+            },
+        )
+
+    # --- AsyncAPI 3.0 & LLMAPI Discovery (v1.3.0) ---
+
+    def export_asyncapi(
+        self, *, namespace: str | None = None, include_system: bool = False
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        inc = "true" if include_system else "false"
+        return self._request("GET", f"/asyncapi.json?namespace={ns}&include_system={inc}")
+
+    def import_asyncapi(
+        self, spec: dict[str, Any], *, namespace: str | None = None
+    ) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("POST", f"/v1/asyncapi/import?namespace={ns}", spec)
+
+    def get_llmapi(self, *, namespace: str | None = None) -> dict[str, Any]:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/llmapi.json?namespace={ns}")
+
+    def get_llms_txt(self, *, full: bool = False, namespace: str | None = None) -> str:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        path = "/llms-full.txt" if full else "/llms.txt"
+        url = f"{self.base_url}{path}?namespace={ns}"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return resp.read().decode("utf-8")
+
+    # --- SSRF Egress Firewall & Data-Plane Guardrails (v1.3.0) ---
+
+    def get_egress_policy(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/auth/egress")
+
+    def set_egress_policy(self, policy: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PUT", "/admin/v1/auth/egress", policy)
+
+    def check_egress_url(self, url: str) -> dict[str, Any]:
+        return self._request("POST", "/admin/v1/auth/egress/check", {"url": url})
+
+    def get_guardrails(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/auth/guardrails")
+
+    def set_guardrails(self, policy: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PUT", "/admin/v1/auth/guardrails", policy)
+
+    def scan_guardrails(self, text: str) -> dict[str, Any]:
+        return self._request("POST", "/admin/v1/auth/guardrails/scan", {"text": text})
