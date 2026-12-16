@@ -6,6 +6,7 @@ import {
   Database,
   FileCode2,
   GitBranch,
+  GitMerge,
   Layers,
   Pause,
   Play,
@@ -16,6 +17,7 @@ import {
   Send,
   Server,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Users,
@@ -27,6 +29,9 @@ import { PipesAndSagasView } from "./PipesAndSagasV4";
 import { AgentPatternsV5View } from "./AgentPatternsV5";
 import { EvalAndBudgetsV6View } from "./EvalAndBudgetsV6";
 import { WebhooksAndCanaryV7View } from "./WebhooksAndCanaryV7";
+import { ChaskiDbStudioV8View } from "./ChaskiDbStudioV8";
+import { DagsPromptsConnectV8View } from "./DagsPromptsConnectV8";
+import { SecurityDiscoveryV8View } from "./SecurityDiscoveryV8";
 import {
   api,
   AgentCard,
@@ -58,6 +63,9 @@ type Page =
   | "patterns_v5"
   | "evals_budgets"
   | "webhooks_canary"
+  | "chaskidb_v8"
+  | "dags_prompts_v8"
+  | "security_discovery_v8"
   | "ops";
 
 function formatBytes(bytes: number): string {
@@ -186,6 +194,24 @@ export default function App() {
             <Webhook size={16} /> Webhooks &amp; Canary
           </button>
           <button
+            className={page === "chaskidb_v8" ? "active" : ""}
+            onClick={() => setPage("chaskidb_v8")}
+          >
+            <Database size={16} /> ChaskiDB &amp; GraphRAG
+          </button>
+          <button
+            className={page === "dags_prompts_v8" ? "active" : ""}
+            onClick={() => setPage("dags_prompts_v8")}
+          >
+            <GitMerge size={16} /> DAGs, Prompts &amp; Connect
+          </button>
+          <button
+            className={page === "security_discovery_v8" ? "active" : ""}
+            onClick={() => setPage("security_discovery_v8")}
+          >
+            <ShieldCheck size={16} /> Security &amp; Discovery
+          </button>
+          <button
             className={page === "ops" ? "active" : ""}
             onClick={() => setPage("ops")}
           >
@@ -245,6 +271,9 @@ export default function App() {
         {page === "patterns_v5" && <AgentPatternsV5View />}
         {page === "evals_budgets" && <EvalAndBudgetsV6View />}
         {page === "webhooks_canary" && <WebhooksAndCanaryV7View />}
+        {page === "chaskidb_v8" && <ChaskiDbStudioV8View />}
+        {page === "dags_prompts_v8" && <DagsPromptsConnectV8View />}
+        {page === "security_discovery_v8" && <SecurityDiscoveryV8View />}
         {page === "ops" && <ClusterAndOpsView />}
       </main>
     </div>
