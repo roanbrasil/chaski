@@ -526,6 +526,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "chaski-db"
+version = "1.3.0"
+dependencies = [
+ "chaski-agents",
+ "chaski-core",
+ "chaski-log",
+ "chaski-proto",
+ "redb",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "chaski-gateway-a2a"
 version = "1.3.0"
 dependencies = [
@@ -649,6 +667,7 @@ dependencies = [
  "chaski-auth",
  "chaski-client",
  "chaski-core",
+ "chaski-db",
  "chaski-gateway-a2a",
  "chaski-gateway-ai",
  "chaski-gateway-mcp",

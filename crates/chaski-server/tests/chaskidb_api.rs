@@ -1,0 +1,185 @@
+//! E2E tests for **`ChaskiDB`** (`/v1/db/*`: Hybrid Vector + BM25 + Temporal Knowledge Graph + `GraphRAG`, `#160`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use axum::http::StatusCode;
+use chaski_server::{ServerConfig, spawn_server};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+#[tokio::test]
+async fn chaskidb_hybrid_search_temporal_graph_and_graphrag_e2e() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.http_addr);
+    let client = reqwest::Client::new();
+
+    // 1. Upsert 3 nodes: Customer -> Contract -> SLA Policy
+    for node in [
+        json!({
+            "id": "cust-globex",
+            "kind": "Customer",
+            "label": "Globex Industries",
+            "content": "Global manufacturing customer with platinum support plan",
+            "valid_from_ns": 100
+        }),
+        json!({
+            "id": "contract-2026",
+            "kind": "Contract",
+            "label": "Globex 2026 MSA",
+            "content": "Master service agreement covering mission-critical event brokers",
+            "valid_from_ns": 100
+        }),
+        json!({
+            "id": "sla-platinum",
+            "kind": "Policy",
+            "label": "Platinum SLA",
+            "content": "15-minute response time and automatic credit refund on P1 outage",
+            "valid_from_ns": 100
+        }),
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/db/nodes"))
+                .json(&node)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    // 2. Link edges: cust-globex -[SIGNED]-> contract-2026 -[INCLUDES]-> sla-platinum
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/db/edges"))
+            .json(&json!({
+                "from_id": "cust-globex",
+                "to_id": "contract-2026",
+                "relation": "SIGNED",
+                "valid_from_ns": 100
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/db/edges"))
+            .json(&json!({
+                "from_id": "contract-2026",
+                "to_id": "sla-platinum",
+                "relation": "INCLUDES",
+                "valid_from_ns": 100
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 3. Hybrid Vector + BM25 Search (RRF)
+    let search: Value = client
+        .post(format!("{base}/v1/db/search"))
+        .json(&json!({
+            "query": "Globex Industries platinum support",
+            "top_k": 2,
+            "at_time_ns": 200
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search["hits"][0]["node"]["id"], "cust-globex");
+
+    // 4. Multi-hop shortest path (2 hops: cust-globex -> contract-2026 -> sla-platinum)
+    let path: Value = client
+        .get(format!(
+            "{base}/v1/db/path?from=cust-globex&to=sla-platinum&at_time_ns=200"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(path["found"], true);
+    assert_eq!(
+        path["path"],
+        json!(["cust-globex", "contract-2026", "sla-platinum"])
+    );
+
+    // 5. Hybrid GraphRAG (vector+BM25 anchor -> 2-hop graph expansion -> token-budgeted context)
+    let rag: Value = client
+        .post(format!("{base}/v1/db/rag"))
+        .json(&json!({
+            "query": "Globex Industries",
+            "top_k": 1,
+            "max_hops": 2,
+            "max_tokens": 800,
+            "at_time_ns": 200
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ctx = rag["context_text"].as_str().unwrap();
+    assert!(ctx.contains("Globex Industries"));
+    assert!(ctx.contains("Globex 2026 MSA"));
+    assert!(ctx.contains("Platinum SLA"));
+    assert!(ctx.contains("SIGNED"));
+    assert!(ctx.contains("INCLUDES"));
+
+    // 6. Stats & delete
+    let stats: Value = client
+        .get(format!("{base}/v1/db/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stats["total_nodes"], 3);
+    assert_eq!(stats["total_edges"], 2);
+
+    assert_eq!(
+        client
+            .delete(format!("{base}/v1/db/nodes/contract-2026"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let after: Value = client
+        .get(format!("{base}/v1/db/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["total_nodes"], 2);
+    assert_eq!(after["total_edges"], 0);
+
+    let _ = tx.send(());
+    srv.handle.await.unwrap().unwrap();
+}

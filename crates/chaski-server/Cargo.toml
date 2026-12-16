@@ -16,6 +16,7 @@ bytes.workspace = true
 chaski-agents.workspace = true
 chaski-auth.workspace = true
 chaski-core.workspace = true
+chaski-db.workspace = true
 chaski-gateway-a2a.workspace = true
 chaski-gateway-ai.workspace = true
 chaski-gateway-mcp.workspace = true
