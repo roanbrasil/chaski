@@ -1112,6 +1112,13 @@ async fn openapi_spec() -> Json<Value> {
             "Dry-run evaluate a tool call against sandbox policies",
             "200",
         ),
+        (
+            "/v1/db/checkpoint",
+            "post",
+            "ChaskiDB",
+            "Persist in-memory HNSW v2 vector indices to redb for instant cold-boot recovery",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

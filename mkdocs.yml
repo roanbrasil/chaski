@@ -77,3 +77,4 @@ nav:
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Phase 1 Benchmarks: benchmarks/phase-1.md
+      - ChaskiDB HNSW v2 Benchmarks: benchmarks/chaskidb-hnsw.md

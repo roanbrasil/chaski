@@ -47,6 +47,7 @@ pub const CHASKIDB_AUDIT_STREAM: &str = "_sys.chaskidb";
 
 const NODES_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_nodes");
 const EDGES_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_edges");
+const HNSW_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_hnsw");
 const RRF_K: f32 = 60.0;
 
 /// Errors returned by [`ChaskiDb`].
@@ -561,16 +562,37 @@ impl ChaskiDb {
             let _ = write_txn
                 .open_table(EDGES_TABLE)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
+            let _ = write_txn
+                .open_table(HNSW_TABLE)
+                .map_err(|e| DbError::Storage(e.to_string()))?;
         }
         write_txn
             .commit()
             .map_err(|e| DbError::Storage(e.to_string()))?;
 
         let mut mem = DbMem::default();
+        let mut hnsw_restored = 0usize;
+        let mut hnsw_rebuilt = 0usize;
         let read_txn = db
             .begin_read()
             .map_err(|e| DbError::Storage(e.to_string()))?;
         {
+            // 1. Fast-load persisted HNSW graphs per namespace (avoids O(N log N) rebuild on boot!)
+            let hnsw_tbl = read_txn
+                .open_table(HNSW_TABLE)
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            for entry in hnsw_tbl
+                .iter()
+                .map_err(|e| DbError::Storage(e.to_string()))?
+            {
+                let (ns_key, val) = entry.map_err(|e| DbError::Storage(e.to_string()))?;
+                if let Ok(index) = serde_json::from_slice::<HnswIndex>(val.value()) {
+                    hnsw_restored += index.len();
+                    mem.hnsw_by_ns.insert(ns_key.value().to_owned(), index);
+                }
+            }
+
+            // 2. Load nodes and only incrementally upsert delta nodes missing from the HNSW snapshot
             let nodes_tbl = read_txn
                 .open_table(NODES_TABLE)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
@@ -580,10 +602,11 @@ impl ChaskiDb {
             {
                 let (_, val) = entry.map_err(|e| DbError::Storage(e.to_string()))?;
                 if let Ok(node) = serde_json::from_slice::<GraphNode>(val.value()) {
-                    mem.hnsw_by_ns
-                        .entry(node.namespace.clone())
-                        .or_default()
-                        .upsert(node.id.clone(), node.embedding.clone());
+                    let idx = mem.hnsw_by_ns.entry(node.namespace.clone()).or_default();
+                    if !idx.contains(&node.id) {
+                        idx.upsert(node.id.clone(), node.embedding.clone());
+                        hnsw_rebuilt += 1;
+                    }
                     mem.nodes
                         .insert((node.namespace.clone(), node.id.clone()), node);
                 }
@@ -607,6 +630,8 @@ impl ChaskiDb {
         info!(
             nodes = mem.nodes.len(),
             edges = mem.edges.len(),
+            hnsw_restored,
+            hnsw_rebuilt,
             "opened ChaskiDB with HNSW vector indices"
         );
 
@@ -616,6 +641,45 @@ impl ChaskiDb {
             mem: RwLock::new(mem),
             telemetry: DbTelemetry::default(),
         })
+    }
+
+    /// Persists all in-memory HNSW v2 vector indices (graph layers + SQ8/unit vectors) into
+    /// `chaskidb.redb` so subsequent restarts boot instantly without rebuilding the HNSW graph.
+    ///
+    /// Returns the total number of indexed vectors checkpointed.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Storage`] or [`DbError::Serialization`] if persistence fails.
+    pub async fn checkpoint_hnsw(&self) -> DbResult<usize> {
+        let snapshots: Vec<(String, Vec<u8>, usize)> = {
+            let mem = self.mem.read().await;
+            let mut out = Vec::with_capacity(mem.hnsw_by_ns.len());
+            for (ns, index) in &mem.hnsw_by_ns {
+                let bytes = serde_json::to_vec(index)?;
+                out.push((ns.clone(), bytes, index.len()));
+            }
+            out
+        };
+
+        let mut total_vectors = 0usize;
+        let write_txn = self
+            .db
+            .begin_write()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        {
+            let mut tbl = write_txn
+                .open_table(HNSW_TABLE)
+                .map_err(|e| DbError::Storage(e.to_string()))?;
+            for (ns, bytes, count) in &snapshots {
+                tbl.insert(ns.as_str(), bytes.as_slice())
+                    .map_err(|e| DbError::Storage(e.to_string()))?;
+                total_vectors += count;
+            }
+        }
+        write_txn
+            .commit()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(total_vectors)
     }
 
     /// Inserts or updates a [`GraphNode`], indexing into HNSW, persisting durably to `redb`,
