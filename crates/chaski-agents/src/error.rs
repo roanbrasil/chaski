@@ -76,6 +76,14 @@ pub enum AgentError {
     #[error("budget exceeded: {0}")]
     BudgetExceeded(String),
 
+    /// Invalid argument or workflow validation failure.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
+    /// Generic resource not found (e.g. DAG or node).
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Underlying `redb` store error.
     #[error("state store error: {0}")]
     Store(String),

@@ -2,6 +2,7 @@
 //! action-bound HITL approvals, and shared KV/Object state for Chaski.
 
 pub mod budget;
+pub mod dag;
 pub mod error;
 pub mod gather;
 pub mod interceptors;
@@ -15,6 +16,10 @@ pub mod tasks;
 pub use budget::{
     BUDGETS_AUDIT_STREAM, BudgetGuard, BudgetReservation, BudgetSnapshot, CreateBudgetRequest,
     ReserveBudgetRequest, SettleBudgetRequest,
+};
+pub use dag::{
+    DAGS_STREAM, DagNodeSpec, DagNodeState, DagNodeStatus, DagOrchestrator, DagRecord, DagStatus,
+    DagTransitionResult, StartDagRequest, validate_and_toposort,
 };
 pub use error::{AgentError, AgentResult};
 pub use gather::{CreateGatherRequest, GatherBarrier, GatherCoordinator, GatherStatus};
