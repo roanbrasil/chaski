@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
-  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.2.0-green.svg" alt="Release: v1.2.0" /></a>
+  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.3.0-green.svg" alt="Release: v1.3.0" /></a>
 </p>
 
 ---
@@ -26,11 +26,11 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 | Layer | Capabilities |
 |---|---|
 | **Durable Core Log** | Segmented append-only log with CRC32 framing, configurable `fsync`, key compaction, retention, consumer groups, visibility timeouts, per-group DLQ, idempotency payload-hash guard, outbox batch flush & consumer inbox dedup. |
-| **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, **Outbound Signed Webhooks** (HMAC-SHA256 `X-Chaski-Signature-256` with retries & DLQ), **Portable NDJSON Stream Snapshots & Restore**, `CloudEvents` agent envelope, embedded **OpenAPI 3.1** (`/openapi.json`) and air-gap interactive Explorer (`/docs`). |
+| **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, **Outbound Signed Webhooks** (HMAC-SHA256 `X-Chaski-Signature-256` with retries & DLQ), **Portable NDJSON Stream Snapshots & Restore**, `CloudEvents` agent envelope, **OpenAPI 3.1** (`/openapi.json` & `/docs`), **AsyncAPI 3.0** (`/asyncapi.json` & `/v1/asyncapi/import`), and **LLMAPI 1.0 + `llms.txt`** (`/llmapi.json`, `/llms.txt`, `/llms-full.txt`). |
 | **Schema Registry & Governance** | **JSON Schema, Apache Avro & Protobuf** behind one `SchemaFormat` trait, Confluent-compatible REST API, compatibility modes (`BACKWARD`/`FORWARD`/`FULL` + `_TRANSITIVE`), PII markers, Consumer-Driven Contracts (CDC), Tool Schema Registry, and **Schema-Guided Self-Correction / Reflection Loop** (`chaski.schema.repair_requested`). |
-| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers**, **Weighted Canary / A/B Version Splitting** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
+| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers**, **Weighted Canary / A/B Version Splitting** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Event-Driven DAG Workflow Orchestrator** (`_sys.dags` + parallel fan-out/fan-in + cycle detection), **Versioned Agent Prompt Registry** (`_sys.prompts` + aliases + SHA-256 pinning), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
 | **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, prompt-injection & PII guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy, and bidirectional **A2A `v1.0`** gateway. |
-| **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, and **Raft Clustering**. |
+| **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, **SSRF & Egress Firewall**, **Data-Plane Secret Redaction & Indirect Prompt-Injection Guardrails**, and **Raft Clustering**. |
 | **Embedded Web Console v7** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, evals & budgets, outbound webhooks, canary splits & stream snapshots. |
 
 ---
@@ -54,7 +54,7 @@ See the complete visual walkthrough in [Web Console v7 Guide](docs/guides/web-co
 ### Option 1: Docker (GHCR)
 
 ```bash
-docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v1.2.0
+docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v1.3.0
 ```
 
 Open:
