@@ -1034,3 +1034,357 @@ class ChaskiClient:
 
     def scan_guardrails(self, text: str) -> dict[str, Any]:
         return self._request("POST", "/admin/v1/auth/guardrails/scan", {"text": text})
+
+    # --- ChaskiDB (Embedded Hybrid Vector HNSW + BM25 + Temporal GraphRAG) ---
+
+    def db_upsert_node(
+        self,
+        node_id: str,
+        *,
+        kind: str = "Entity",
+        label: str = "",
+        content: str = "",
+        embedding: list[float] | None = None,
+        properties: dict[str, Any] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "id": node_id,
+            "namespace": namespace or self.namespace,
+            "kind": kind,
+            "label": label or node_id,
+            "content": content,
+            "properties": properties or {},
+        }
+        if embedding is not None:
+            body["embedding"] = embedding
+        return self._request("POST", "/v1/db/nodes", body)
+
+    def db_get_node(self, node_id: str, *, namespace: str | None = None) -> dict[str, Any]:
+        nid = urllib.parse.quote(node_id, safe="")
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/v1/db/nodes/{nid}?namespace={ns}")
+
+    def db_upsert_edge(
+        self,
+        from_id: str,
+        to_id: str,
+        relation: str,
+        *,
+        weight: float = 1.0,
+        properties: dict[str, Any] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/db/edges",
+            {
+                "namespace": namespace or self.namespace,
+                "from_id": from_id,
+                "to_id": to_id,
+                "relation": relation,
+                "weight": weight,
+                "properties": properties or {},
+            },
+        )
+
+    def db_ingest_document(
+        self,
+        title: str,
+        text: str,
+        *,
+        doc_id: str = "",
+        chunk_size: int = 600,
+        chunk_overlap: int = 100,
+        properties: dict[str, Any] | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/db/documents",
+            {
+                "id": doc_id,
+                "namespace": namespace or self.namespace,
+                "title": title,
+                "text": text,
+                "chunk_size": chunk_size,
+                "chunk_overlap": chunk_overlap,
+                "properties": properties or {},
+            },
+        )
+
+    def db_search(
+        self,
+        query: str,
+        *,
+        top_k: int = 5,
+        kind: str | None = None,
+        filters: list[dict[str, Any]] | None = None,
+        mmr_lambda: float | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "query": query,
+            "top_k": top_k,
+            "filters": filters or [],
+        }
+        if kind:
+            body["kind"] = kind
+        if mmr_lambda is not None:
+            body["mmr_lambda"] = mmr_lambda
+        return self._request("POST", "/v1/db/search", body)
+
+    def db_rag(
+        self,
+        query: str,
+        *,
+        top_k: int = 3,
+        max_hops: int = 2,
+        use_ppr: bool = True,
+        mmr_lambda: float | None = None,
+        max_tokens: int = 1500,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "query": query,
+            "top_k": top_k,
+            "max_hops": max_hops,
+            "use_ppr": use_ppr,
+            "max_tokens": max_tokens,
+        }
+        if mmr_lambda is not None:
+            body["mmr_lambda"] = mmr_lambda
+        return self._request("POST", "/v1/db/rag", body)
+
+    def db_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/db/stats")
+
+    # --- Chaski Connect (Streaming RAG, Enricher & Lakehouse Sinks) ---
+
+    def create_connector(self, config: dict[str, Any]) -> dict[str, Any]:
+        body = {"namespace": self.namespace, **config}
+        return self._request("POST", "/admin/v1/connectors", body)
+
+    def list_connectors(self) -> dict[str, Any]:
+        return self._request("GET", "/admin/v1/connectors")
+
+    def delete_connector(self, connector_id: str) -> dict[str, Any]:
+        cid = urllib.parse.quote(connector_id, safe="")
+        return self._request("DELETE", f"/admin/v1/connectors/{cid}")
+
+    def flush_connector(self, connector_id: str) -> dict[str, Any]:
+        cid = urllib.parse.quote(connector_id, safe="")
+        return self._request("POST", f"/admin/v1/connectors/{cid}/flush", {})
+
+    # --- EIP Patterns (Wire Tap, Message Splitter, Priority Channel) ---
+
+    def create_wiretap(
+        self,
+        source_stream: str,
+        tap_stream: str,
+        *,
+        wiretap_id: str = "",
+        sample_rate: float = 1.0,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/wiretaps",
+            {
+                "id": wiretap_id,
+                "namespace": namespace or self.namespace,
+                "source_stream": source_stream,
+                "tap_stream": tap_stream,
+                "sample_rate": sample_rate,
+            },
+        )
+
+    def create_splitter(
+        self,
+        source_stream: str,
+        target_stream: str,
+        array_field: str,
+        *,
+        splitter_id: str = "",
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/splitters",
+            {
+                "id": splitter_id,
+                "namespace": namespace or self.namespace,
+                "source_stream": source_stream,
+                "target_stream": target_stream,
+                "array_field": array_field,
+            },
+        )
+
+    def priority_enqueue(
+        self,
+        queue: str,
+        payload: Any,
+        *,
+        priority: int = 5,
+        item_id: str = "",
+        aging_interval_secs: float = 30.0,
+    ) -> dict[str, Any]:
+        q = urllib.parse.quote(queue, safe="")
+        return self._request(
+            "POST",
+            f"/v1/priority/{q}/enqueue",
+            {
+                "id": item_id,
+                "priority": priority,
+                "aging_interval_secs": aging_interval_secs,
+                "payload": payload,
+            },
+        )
+
+    def priority_dequeue(self, queue: str, *, limit: int = 1) -> dict[str, Any]:
+        q = urllib.parse.quote(queue, safe="")
+        return self._request("POST", f"/v1/priority/{q}/dequeue", {"limit": limit})
+
+    # --- Agentic Patterns (Goal Watchdog, Feedback Loop, Reasoning Policy) ---
+
+    def create_goal(
+        self,
+        objective: str,
+        *,
+        goal_id: str = "",
+        target_id: str = "",
+        deadline_ms: int = 60000,
+        on_breach: str = "emit_replan",
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/goals",
+            {
+                "id": goal_id,
+                "namespace": namespace or self.namespace,
+                "objective": objective,
+                "target_id": target_id,
+                "deadline_ms": deadline_ms,
+                "on_breach": on_breach,
+            },
+        )
+
+    def report_goal_progress(
+        self, goal_id: str, progress_pct: int, *, note: str = "", achieved: bool = False
+    ) -> dict[str, Any]:
+        gid = urllib.parse.quote(goal_id, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/goals/{gid}/progress",
+            {"progress_pct": progress_pct, "note": note, "achieved": achieved},
+        )
+
+    def sweep_goals(self, *, now_override_ns: int | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {}
+        if now_override_ns is not None:
+            body["now_override_ns"] = now_override_ns
+        return self._request("POST", "/admin/v1/goals/sweep", body)
+
+    def submit_feedback(
+        self,
+        rating: int,
+        lesson: str,
+        *,
+        agent_id: str = "",
+        prompt_ref: str = "",
+        tags: list[str] | None = None,
+        store_in_chaskidb: bool = True,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/feedback",
+            {
+                "namespace": namespace or self.namespace,
+                "rating": rating,
+                "lesson": lesson,
+                "agent_id": agent_id,
+                "prompt_ref": prompt_ref,
+                "tags": tags or [],
+                "store_in_chaskidb": store_in_chaskidb,
+            },
+        )
+
+    def set_reasoning_policy(self, policy: dict[str, Any]) -> dict[str, Any]:
+        return self._request("PUT", "/admin/v1/ai/reasoning-policy", policy)
+
+    def apply_reasoning_policy(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        candidate_output: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"messages": messages}
+        if candidate_output is not None:
+            body["candidate_output"] = candidate_output
+        return self._request("POST", "/admin/v1/ai/reasoning-policy/apply", body)
+
+    # --- Advanced Security & Governance (AGENTS.md, AgBOM, Provenance, Privacy, Tool Sandbox) ---
+
+    def get_agents_md(self) -> str:
+        url = f"{self.base_url}/AGENTS.md"
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return resp.read().decode("utf-8")
+
+    def get_agbom(self, *, agent_id: str | None = None) -> dict[str, Any]:
+        if agent_id:
+            aid = urllib.parse.quote(agent_id, safe="")
+            return self._request("GET", f"/admin/v1/agents/{aid}/agbom")
+        return self._request("GET", "/agbom.json")
+
+    def register_provenance_key(self, agent_id: str, public_key_b64: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin/v1/auth/provenance/keys",
+            {"agent_id": agent_id, "public_key_b64": public_key_b64},
+        )
+
+    def set_provenance_policy(self, require_signed: bool) -> dict[str, Any]:
+        return self._request(
+            "PUT", "/admin/v1/auth/provenance/policy", {"require_signed": require_signed}
+        )
+
+    def verify_delegation(
+        self,
+        chain: list[dict[str, Any]],
+        *,
+        expected_leaf: str | None = None,
+        required_scope: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"chain": chain}
+        if expected_leaf:
+            body["expected_leaf"] = expected_leaf
+        if required_scope:
+            body["required_scope"] = required_scope
+        return self._request("POST", "/admin/v1/auth/provenance/verify-delegation", body)
+
+    def encrypt_pii(
+        self, subject_id: str, pii_fields: list[str], payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/privacy/encrypt",
+            {"subject_id": subject_id, "pii_fields": pii_fields, "payload": payload},
+        )
+
+    def decrypt_pii(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/privacy/decrypt", {"payload": payload})
+
+    def shred_subject_key(self, subject_id: str) -> dict[str, Any]:
+        sid = urllib.parse.quote(subject_id, safe="")
+        return self._request("DELETE", f"/v1/privacy/subjects/{sid}/keys")
+
+    def upsert_sandbox_policy(self, policy: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/admin/v1/auth/sandbox/policies", policy)
+
+    def evaluate_sandbox_tool(self, req: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/admin/v1/auth/sandbox/evaluate", req)
