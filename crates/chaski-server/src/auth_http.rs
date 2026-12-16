@@ -8,9 +8,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_auth::{
-    AclRule, Action, AuthError, AuthzRequest, DataPlaneGuardrailPolicy, EgressPolicy, Principal,
-    PrincipalKind, SecurityManager,
+    AclRule, Action, AuthError, AuthzRequest, DataPlaneGuardrailPolicy, DelegationLink,
+    EgressPolicy, Principal, PrincipalKind, SecurityManager,
 };
+use chaski_core::now_ns;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -45,6 +46,22 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
             get(get_guardrail_policy).put(update_guardrail_policy),
         )
         .route("/admin/v1/auth/guardrails/scan", post(scan_guardrails))
+        .route(
+            "/admin/v1/auth/provenance/keys",
+            get(list_provenance_keys).post(register_provenance_key),
+        )
+        .route(
+            "/admin/v1/auth/provenance/keys/{agent_id}",
+            delete(revoke_provenance_key),
+        )
+        .route(
+            "/admin/v1/auth/provenance/policy",
+            get(get_provenance_policy).put(set_provenance_policy),
+        )
+        .route(
+            "/admin/v1/auth/provenance/verify-delegation",
+            post(verify_delegation),
+        )
         .with_state(state)
 }
 
@@ -289,6 +306,109 @@ async fn scan_guardrails(
         "injections_found": injections,
         "redacted_text": redacted_text,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterProvenanceKeyBody {
+    agent_id: String,
+    public_key_b64: String,
+}
+
+async fn list_provenance_keys(State(state): State<AuthState>) -> Json<Value> {
+    let keys = state.security.provenance().list_keys().await;
+    Json(json!({ "keys": keys }))
+}
+
+async fn register_provenance_key(
+    State(state): State<AuthState>,
+    Json(body): Json<RegisterProvenanceKeyBody>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    state
+        .security
+        .provenance()
+        .register_key(body.agent_id, body.public_key_b64)
+        .await
+        .map(|rec| {
+            (
+                StatusCode::CREATED,
+                Json(serde_json::to_value(rec).unwrap_or_default()),
+            )
+        })
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        })
+}
+
+async fn revoke_provenance_key(
+    State(state): State<AuthState>,
+    Path(agent_id): Path<String>,
+) -> StatusCode {
+    if state.security.provenance().revoke_key(&agent_id).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ProvenancePolicyBody {
+    require_signed: bool,
+}
+
+async fn get_provenance_policy(State(state): State<AuthState>) -> Json<Value> {
+    Json(json!({
+        "require_signed": state.security.provenance().is_require_signed()
+    }))
+}
+
+async fn set_provenance_policy(
+    State(state): State<AuthState>,
+    Json(body): Json<ProvenancePolicyBody>,
+) -> Json<Value> {
+    state
+        .security
+        .provenance()
+        .set_require_signed(body.require_signed);
+    Json(json!({
+        "require_signed": state.security.provenance().is_require_signed()
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyDelegationBody {
+    chain: Vec<DelegationLink>,
+    #[serde(default)]
+    expected_leaf: Option<String>,
+    #[serde(default)]
+    required_scope: Option<String>,
+}
+
+async fn verify_delegation(
+    State(state): State<AuthState>,
+    Json(body): Json<VerifyDelegationBody>,
+) -> Result<Json<Value>, Response> {
+    state
+        .security
+        .provenance()
+        .verify_delegation_chain(
+            &body.chain,
+            body.expected_leaf.as_deref(),
+            body.required_scope.as_deref(),
+            now_ns(),
+        )
+        .await
+        .map(|v| Json(serde_json::to_value(v).unwrap_or_default()))
+        .map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": e.to_string(), "verified": false })),
+            )
+                .into_response()
+        })
 }
 
 struct AuthHttpError(AuthError);

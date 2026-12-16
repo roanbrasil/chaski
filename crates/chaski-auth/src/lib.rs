@@ -17,6 +17,7 @@ pub mod governance;
 pub mod guardrails;
 pub mod identity;
 pub mod manager;
+pub mod provenance;
 pub mod rbac;
 
 pub use audit::{
@@ -42,6 +43,12 @@ pub use identity::{
     principal_from_mtls_subject, stamp_verified_sender,
 };
 pub use manager::SecurityManager;
+pub use provenance::{
+    AgentPublicKeyRecord, DELEGATION_CHAIN_HEADER, DelegationLink, EFFECTIVE_SCOPES_HEADER,
+    ProvenanceEngine, ProvenanceError, ProvenanceVerification, SIGNATURE_HEADER, SIGNER_HEADER,
+    VERIFIED_PROVENANCE_HEADER, canonical_delegation_bytes, canonical_event_signing_bytes,
+    sign_delegation_link, sign_event_envelope,
+};
 pub use rbac::{
     AclRule, Action, AuthzRequest, Effect, RbacEngine, filter_event_type, matches_glob,
 };

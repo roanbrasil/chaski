@@ -21,6 +21,7 @@ use crate::guardrails::{
 use crate::identity::{
     ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, principal_from_mtls_subject,
 };
+use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
 
 /// Central security & governance controller for a Chaski broker node.
@@ -33,6 +34,7 @@ pub struct SecurityManager {
     audit: AuditChain,
     egress: Arc<EgressFirewall>,
     guardrails: Arc<DataPlaneGuardrails>,
+    provenance: Arc<ProvenanceEngine>,
     enforce_mode: AtomicBool,
 }
 
@@ -54,8 +56,51 @@ impl SecurityManager {
             guardrails: Arc::new(DataPlaneGuardrails::new(
                 DataPlaneGuardrailPolicy::from_env(),
             )),
+            provenance: Arc::new(ProvenanceEngine::new()),
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Returns the shared Ed25519 provenance & delegation engine.
+    #[must_use]
+    pub fn provenance(&self) -> Arc<ProvenanceEngine> {
+        Arc::clone(&self.provenance)
+    }
+
+    /// Verifies cryptographic Ed25519 provenance and optional delegation chain on an incoming
+    /// event envelope, recording a tamper-evident audit entry on rejection.
+    ///
+    /// # Errors
+    /// Returns [`ProvenanceError`] if the signature or delegation chain is invalid, revoked,
+    /// expired, or attempts privilege escalation.
+    pub async fn verify_event_provenance(
+        &self,
+        namespace: &str,
+        stream: &str,
+        env: &mut chaski_proto::v1::CloudEventEnvelope,
+    ) -> Result<ProvenanceVerification, ProvenanceError> {
+        let res = self
+            .provenance
+            .verify_event(namespace, stream, env, now_ns())
+            .await;
+        if let Err(ref err) = res {
+            let signer = env
+                .headers
+                .get(crate::provenance::SIGNER_HEADER)
+                .map_or("unsigned", String::as_str);
+            self.audit
+                .append(
+                    signer,
+                    "provenance_verify",
+                    namespace,
+                    stream,
+                    &env.event_type,
+                    "deny",
+                    &err.to_string(),
+                )
+                .await;
+        }
+        res
     }
 
     /// Returns the shared data-plane guardrails engine.
