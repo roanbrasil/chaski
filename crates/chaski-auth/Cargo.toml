@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 base64.workspace = true
 chaski-core.workspace = true
 chaski-log.workspace = true

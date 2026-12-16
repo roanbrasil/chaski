@@ -21,6 +21,7 @@ use crate::guardrails::{
 use crate::identity::{
     ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, principal_from_mtls_subject,
 };
+use crate::privacy::{PrivacyEngine, SubjectKeyStatus};
 use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
 
@@ -35,6 +36,7 @@ pub struct SecurityManager {
     egress: Arc<EgressFirewall>,
     guardrails: Arc<DataPlaneGuardrails>,
     provenance: Arc<ProvenanceEngine>,
+    privacy: Arc<PrivacyEngine>,
     enforce_mode: AtomicBool,
 }
 
@@ -57,8 +59,32 @@ impl SecurityManager {
                 DataPlaneGuardrailPolicy::from_env(),
             )),
             provenance: Arc::new(ProvenanceEngine::new()),
+            privacy: Arc::new(PrivacyEngine::from_env_or_random()),
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Returns the shared PII field-level envelope encryption & crypto-shredding engine.
+    #[must_use]
+    pub fn privacy(&self) -> Arc<PrivacyEngine> {
+        Arc::clone(&self.privacy)
+    }
+
+    /// Permanently crypto-shreds `subject_id`'s DEK and records a tamper-evident audit entry.
+    pub async fn shred_subject_key(&self, subject_id: &str, actor: &str) -> SubjectKeyStatus {
+        let status = self.privacy.shred_subject_key(subject_id).await;
+        self.audit
+            .append(
+                actor,
+                "crypto_shred",
+                "default",
+                "_sys.privacy",
+                "privacy.subject_shredded",
+                "allow",
+                &format!("permanently destroyed DEK for subject '{subject_id}'"),
+            )
+            .await;
+        status
     }
 
     /// Returns the shared Ed25519 provenance & delegation engine.

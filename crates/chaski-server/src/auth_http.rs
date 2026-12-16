@@ -62,6 +62,13 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
             "/admin/v1/auth/provenance/verify-delegation",
             post(verify_delegation),
         )
+        .route("/v1/privacy/subjects", get(list_privacy_subjects))
+        .route(
+            "/v1/privacy/subjects/{id}/keys",
+            delete(shred_privacy_subject),
+        )
+        .route("/v1/privacy/encrypt", post(encrypt_privacy_payload))
+        .route("/v1/privacy/decrypt", post(decrypt_privacy_payload))
         .with_state(state)
 }
 
@@ -409,6 +416,69 @@ async fn verify_delegation(
             )
                 .into_response()
         })
+}
+
+async fn list_privacy_subjects(State(state): State<AuthState>) -> Json<Value> {
+    let subjects = state.security.privacy().list_subjects().await;
+    Json(json!({ "subjects": subjects }))
+}
+
+async fn shred_privacy_subject(
+    State(state): State<AuthState>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let status = state.security.shred_subject_key(&id, "admin:privacy").await;
+    Json(serde_json::to_value(status).unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivacyEncryptBody {
+    subject_id: String,
+    pii_fields: Vec<String>,
+    payload: Value,
+}
+
+async fn encrypt_privacy_payload(
+    State(state): State<AuthState>,
+    Json(mut body): Json<PrivacyEncryptBody>,
+) -> Result<Json<Value>, Response> {
+    match state
+        .security
+        .privacy()
+        .encrypt_pii_fields(&body.subject_id, &mut body.payload, &body.pii_fields)
+        .await
+    {
+        Ok(encrypted_fields) => Ok(Json(json!({
+            "subject_id": body.subject_id,
+            "encrypted_fields": encrypted_fields,
+            "payload": body.payload,
+        }))),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivacyDecryptBody {
+    payload: Value,
+}
+
+async fn decrypt_privacy_payload(
+    State(state): State<AuthState>,
+    Json(mut body): Json<PrivacyDecryptBody>,
+) -> Json<Value> {
+    let summary = state
+        .security
+        .privacy()
+        .decrypt_pii_fields(&mut body.payload)
+        .await;
+    Json(json!({
+        "summary": summary,
+        "payload": body.payload,
+    }))
 }
 
 struct AuthHttpError(AuthError);
