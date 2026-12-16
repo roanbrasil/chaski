@@ -13,6 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
   <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.3.0-green.svg" alt="Release: v1.3.0" /></a>
+  <a href="https://roanbrasil.dev/chaski/"><img src="https://img.shields.io/badge/docs-MkDocs%20Material-00bcd4.svg" alt="Documentation" /></a>
 </p>
 
 ---
@@ -28,10 +29,11 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 | **Durable Core Log** | Segmented append-only log with CRC32 framing, configurable `fsync`, key compaction, retention, consumer groups, visibility timeouts, per-group DLQ, idempotency payload-hash guard, outbox batch flush & consumer inbox dedup. |
 | **Protocols & APIs** | Native **gRPC** (`tonic` bidirectional streaming), **HTTP + SSE + WebSocket**, **Outbound Signed Webhooks** (HMAC-SHA256 `X-Chaski-Signature-256` with retries & DLQ), **Portable NDJSON Stream Snapshots & Restore**, `CloudEvents` agent envelope, **OpenAPI 3.1** (`/openapi.json` & `/docs`), **AsyncAPI 3.0** (`/asyncapi.json` & `/v1/asyncapi/import`), and **LLMAPI 1.0 + `llms.txt`** (`/llmapi.json`, `/llms.txt`, `/llms-full.txt`). |
 | **Schema Registry & Governance** | **JSON Schema, Apache Avro & Protobuf** behind one `SchemaFormat` trait, Confluent-compatible REST API, compatibility modes (`BACKWARD`/`FORWARD`/`FULL` + `_TRANSITIVE`), PII markers, Consumer-Driven Contracts (CDC), Tool Schema Registry, and **Schema-Guided Self-Correction / Reflection Loop** (`chaski.schema.repair_requested`). |
-| **Agentic Runtime Patterns** | Agent Registry with **Health Circuit Breakers**, **Weighted Canary / A/B Version Splitting** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Saga Orchestrator** (`_sys.sagas` + LIFO compensation), **Event-Driven DAG Workflow Orchestrator** (`_sys.dags` + parallel fan-out/fan-in + cycle detection), **Versioned Agent Prompt Registry** (`_sys.prompts` + aliases + SHA-256 pinning), **Declarative Event Pipes**, **Event Coalescing / Debounce Windows**, **Scatter-Gather Fan-In Barriers**, **Recurring Cron Scheduler** (`_sys.timers`), **Vector Memory Store** (`_sys.memory`), **Token-Budgeted Context Compiler**, and **Two-Phase Budget Reservation & Settlement Guard** (`_sys.budgets`). |
-| **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, prompt-injection & PII guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy, and bidirectional **A2A `v1.0`** gateway. |
-| **Observability, Evals & Security** | Causation DAG reconstruction, orphan detector, **OTLP/HTTP** trace export, NDJSON audit export, **Baseline vs Candidate Eval Drift Gate** (`_sys.evals` + CI exit codes), mTLS/JWT/API-key RBAC, multi-tenant namespaces, tamper-evident hash-chained audit logs, **SSRF & Egress Firewall**, **Data-Plane Secret Redaction & Indirect Prompt-Injection Guardrails**, and **Raft Clustering**. |
-| **Embedded Web Console v7** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, schemas, agents, tasks, HITL, AI gateway, causation DAG, schedules, memory & query, pipes & sagas, windows/gathers/context/reflection, evals & budgets, outbound webhooks, canary splits & stream snapshots. |
+| **ChaskiDB & Chaski Connect** | Embedded `redb` **Hybrid Vector (pure-Rust HNSW v2 + SQ8 quantization + MMR) + BM25 (RRF) + Bi-Temporal Knowledge Graph + HippoRAG Personalized PageRank** (`/v1/db/*`, `/v1/db/metrics`), plus **Chaski Connect** (`chaski_db_sink` Streaming RAG, `graph_rag_enricher` Stream-Graph Join, and `lakehouse_sink` for Apache Iceberg v2 / Lance / NDJSON). |
+| **Agentic & EIP Patterns** | Agent Registry with **Health Circuit Breakers**, **Weighted Canary / A/B Version Splitting** & semantic routing, A2A-aligned Task FSM, Action-Bound HITL approvals, **Event-Sourced Sagas & DAG Workflows**, **Versioned Prompt Registry**, **EIP Wire Tap, Message Splitter & Priority Channel (anti-starvation aging)**, **Goal Watchdog** (`_sys.goals`), **Feedback Loop** (`_sys.feedback` -> `ChaskiDB`), **AI Reasoning Policy Enforcement** (`CoT`/`ToT`/`provider_effort`), Pipes, Windows, Scatter-Gather, Reflection Guard, Context Compiler, and Two-Phase Budget Guard (`402`). |
+| **Built-in AI, MCP & A2A Gateways** | OpenAI-compatible **AI Gateway** (multi-provider, semantic cache, guardrails, token-storm circuit breaker), native **MCP `2026-07-28`** server (19 built-in tools) & proxy with **Policy-as-Code Tool Sandboxing**, and bidirectional **A2A `v1.0`** gateway. |
+| **Zero-Trust Security, Privacy & Governance** | mTLS/JWT/API-key RBAC, tamper-evident hash-chained audit logs, **SSRF Egress Firewall**, **Data-Plane Secret Redaction & Prompt-Injection Guardrails**, **Ed25519 Event Provenance & Attenuated Delegation Chains (Confused Deputy Prevention)**, **PII Field-Level `AES-256-GCM` Envelope Encryption & Crypto-Shredding (LGPD/GDPR)**, **Tool Sandboxing & Auto-HITL Escalation**, **AAIF `AGENTS.md`** (`/AGENTS.md`), **CSA/OWASP `AgBOM`** (`/agbom.json`), OTLP/HTTP export, Eval Drift Gate, and **Raft Clustering**. |
+| **Embedded Web Console v8** | Full React + TypeScript control plane compiled into a single HTML bundle served directly at `/ui` — live stream tail, `ChaskiDB` GraphRAG Studio (SVG subgraph visualizer), DAGs/Prompts/Connect, Security & Discovery Hub (SSRF, Guardrails, Provenance, Crypto-Shredding, Tool Sandbox), schemas, agents, tasks, HITL, evals & budgets, webhooks, canary splits & snapshots. |
 
 ---
 
@@ -90,13 +92,15 @@ chaski canary set support.triage --weights '{"1.0.0":80,"2.0.0":20}'
 chaski snapshot export tasks --out tasks.ndjson
 ```
 
-### Option 3: Run the EDAA Support-Triage Reference Demo
+### Option 3: Run the Reference Demos
 
 ```bash
+# EDAA Support-Triage (Reflection + Budget Guard + Saga + Eval Drift Gate)
 python3 examples/edaa-support-triage/run_triage_demo.py
-```
 
-Exercises Schema Reflection Loop, Two-Phase Budget Reservation (`402` fan-out guard), Event-Sourced Saga with LIFO reverse compensation, and Baseline vs Candidate Eval Drift Gate end-to-end.
+# Zero-Trust Streaming RAG (Chaski Connect + ChaskiDB GraphRAG + Tool Sandbox Auto-HITL + PII Crypto-Shredding)
+python3 examples/chaskidb-zero-trust-rag/run_demo.py
+```
 
 ### Option 4: 3-Node Raft Cluster
 
@@ -128,24 +132,24 @@ crates/
 ├── chaski-gateway-ai   # Built-in OpenAI-compatible AI Gateway + Semantic Cache + Guardrails
 ├── chaski-gateway-a2a  # Native A2A v1.0 gateway (server & client)
 ├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (19 built-in tools + proxy)
-├── chaski-auth         # mTLS, JWT/OIDC, API keys, RBAC, namespaces & tamper-evident audit
-├── chaski-server       # Single-binary daemon + outbound webhooks + OpenAPI 3.1 + embedded Web Console v7
+├── chaski-auth         # mTLS/JWT/API-key RBAC, Audit Chain, SSRF, Guardrails, Ed25519 Provenance, PII AES-256-GCM & Tool Sandbox
+├── chaski-db           # Embedded redb Hybrid Vector (HNSW v2 SQ8 + MMR) + BM25 + Temporal Knowledge Graph + HippoRAG PPR
+├── chaski-server       # Single-binary daemon + Chaski Connect + OpenAPI/AsyncAPI/LLMAPI + embedded Web Console v8
 ├── chaski-cli          # Operational CLI (`chaski`)
 └── chaski-client       # Official async Rust SDK
-web/                    # Embedded Web Console v7 (React + TypeScript -> single-file HTML)
-sdks/                   # Zero-dependency Python & TypeScript SDKs
-examples/               # Runnable reference patterns (`edaa-support-triage`, `patterns/`, `seed_demo.sh`)
-docs/                   # Architecture design, roadmap & criterion benchmarks
+web/                    # Embedded Web Console v8 (React + TypeScript -> single-file HTML)
+sdks/                   # Zero-dependency Python & TypeScript SDKs (full API parity)
+examples/               # Runnable reference demos (`edaa-support-triage`, `chaskidb-zero-trust-rag`, `patterns/`)
+docs/                   # MkDocs Material documentation site + Mermaid diagrams gallery + benchmarks
 deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit & Prometheus config
 ```
 
 ## Documentation
 
-- [Embedded Web Console v7 & API Explorer Guide](docs/guides/web-console.md)
-- [Architecture & System Design](docs/design/00-architecture.md)
-- [Implementation Roadmap](docs/design/01-roadmap.md)
-- [Phase 1 Benchmarks](docs/benchmarks/phase-1.md)
-- [Changelog](CHANGELOG.md)
+- **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://roanbrasil.dev/chaski/)**
+- [Quickstart & SDKs](docs/guides/quickstart.md) · [ChaskiDB & Chaski Connect](docs/guides/chaskidb.md) · [Agentic & EIP Patterns](docs/guides/agentic-patterns.md) · [Zero-Trust Security & Privacy](docs/guides/security.md)
+- [Embedded Web Console & API Explorer Guide](docs/guides/web-console.md)
+- [Architecture & System Design](docs/design/00-architecture.md) · [Roadmap](docs/design/01-roadmap.md) · [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

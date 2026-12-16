@@ -59,3 +59,28 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses bans advisories
+
+  sdks-and-web:
+    name: Python/TS SDKs & Web Console
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python SDK & examples syntax
+        run: |
+          python3 -m py_compile sdks/python/chaski/client.py sdks/python/chaski/__init__.py
+          python3 -m py_compile examples/edaa-support-triage/run_triage_demo.py
+          python3 -m py_compile examples/chaskidb-zero-trust-rag/run_demo.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Web Console & type-check TypeScript SDK
+        run: |
+          cd web && npm ci && npm run build
+          ./node_modules/.bin/tsc -p ../sdks/typescript/tsconfig.json --noEmit

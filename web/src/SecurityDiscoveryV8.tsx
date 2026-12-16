@@ -46,14 +46,61 @@ export function SecurityDiscoveryV8View() {
   );
   const [importResult, setImportResult] = useState("");
 
+  // Ed25519 Provenance, PII Crypto-Shredding & Tool Sandbox state
+  const [requireSigned, setRequireSigned] = useState(false);
+  const [provKeys, setProvKeys] = useState<{ agent_id: string; algorithm: string; revoked: boolean }[]>([]);
+  const [privacySubjects, setPrivacySubjects] = useState<{ subject_id: string; shredded: boolean }[]>([]);
+  const [shredId, setShredId] = useState("cust-42");
+  const [sandboxPolicies, setSandboxPolicies] = useState<{ id: string; agent_pattern: string; denied_tools: string[]; hitl_cost_threshold_usd?: number }[]>([]);
+  const [evalAgent, setEvalAgent] = useState("agent:billing-v1");
+  const [evalTool, setEvalTool] = useState("chaski.publish_event");
+  const [evalCost, setEvalCost] = useState("600");
+  const [evalResult, setEvalResult] = useState("");
+
   const refresh = async () => {
-    const [eRes, gRes] = await Promise.all([
+    const [eRes, gRes, pPol, pKeys, priv, sb] = await Promise.all([
       fetch("/admin/v1/auth/egress").then((r) => r.json()),
       fetch("/admin/v1/auth/guardrails").then((r) => r.json()),
+      fetch("/admin/v1/auth/provenance/policy").then((r) => r.json()),
+      fetch("/admin/v1/auth/provenance/keys").then((r) => r.json()),
+      fetch("/v1/privacy/subjects").then((r) => r.json()),
+      fetch("/admin/v1/auth/sandbox/policies").then((r) => r.json()),
     ]);
     setEgress(eRes as EgressPolicy);
     setGuardrails(gRes.policy as GuardrailPolicy);
     setGStats(gRes.stats as GuardrailStats);
+    setRequireSigned(Boolean(pPol.require_signed));
+    setProvKeys(pKeys.keys || []);
+    setPrivacySubjects(priv.subjects || []);
+    setSandboxPolicies(sb.policies || []);
+  };
+
+  const toggleRequireSigned = async (next: boolean) => {
+    const res = await fetch("/admin/v1/auth/provenance/policy", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ require_signed: next }),
+    });
+    if (res.ok) setRequireSigned(next);
+  };
+
+  const shredSubject = async (id: string) => {
+    if (!id.trim()) return;
+    await fetch(`/v1/privacy/subjects/${encodeURIComponent(id.trim())}/keys`, { method: "DELETE" });
+    await refresh();
+  };
+
+  const evalSandbox = async () => {
+    const res = await fetch("/admin/v1/auth/sandbox/evaluate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agent_id: evalAgent,
+        tool_name: evalTool,
+        arguments: { amount_usd: Number(evalCost) || 0 },
+      }),
+    });
+    setEvalResult(JSON.stringify(await res.json()));
   };
 
   useEffect(() => {
@@ -256,6 +303,67 @@ export function SecurityDiscoveryV8View() {
           </div>
           {scanResult && (
             <div style={{ padding: 8, background: "#090d16", borderRadius: 6, fontSize: 12 }}>{scanResult}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Ed25519 Provenance, PII Crypto-Shredding & Tool Sandbox */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <h3 style={{ margin: 0 }}>Ed25519 Provenance</h3>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={requireSigned}
+              onChange={(e) => void toggleRequireSigned(e.target.checked)}
+            />
+            Require Signed Events on Ingest
+          </label>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Registered Keys: {provKeys.length} ({provKeys.filter((k) => !k.revoked).length} active)
+          </div>
+          {provKeys.slice(0, 4).map((k) => (
+            <div key={k.agent_id} style={{ fontSize: 12, fontFamily: "monospace" }}>
+              {k.agent_id} — {k.revoked ? "REVOKED" : "ACTIVE"}
+            </div>
+          ))}
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <h3 style={{ margin: 0 }}>PII Crypto-Shredding (LGPD/GDPR)</h3>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input value={shredId} onChange={(e) => setShredId(e.target.value)} placeholder="subject_id" style={{ flex: 1 }} />
+            <button className="btn" onClick={() => void shredSubject(shredId)}>
+              Shred Key
+            </button>
+          </div>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Tracked Subjects: {privacySubjects.length} ({privacySubjects.filter((s) => s.shredded).length} shredded)
+          </div>
+          {privacySubjects.slice(0, 4).map((s) => (
+            <div key={s.subject_id} style={{ fontSize: 12, fontFamily: "monospace" }}>
+              {s.subject_id} — {s.shredded ? "[CRYPTO-SHREDDED]" : "ACTIVE DEK"}
+            </div>
+          ))}
+        </div>
+
+        <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <h3 style={{ margin: 0 }}>Tool Sandbox &amp; Auto-HITL</h3>
+          <div className="muted" style={{ fontSize: 12 }}>
+            Active Policies: {sandboxPolicies.length}
+          </div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input value={evalAgent} onChange={(e) => setEvalAgent(e.target.value)} placeholder="agent_id" style={{ flex: 1 }} />
+            <input value={evalTool} onChange={(e) => setEvalTool(e.target.value)} placeholder="tool" style={{ flex: 1 }} />
+            <input value={evalCost} onChange={(e) => setEvalCost(e.target.value)} placeholder="USD" style={{ width: 64 }} />
+          </div>
+          <button className="btn btn-primary" onClick={() => void evalSandbox()}>
+            Evaluate Tool Call
+          </button>
+          {evalResult && (
+            <div style={{ padding: 6, background: "#090d16", borderRadius: 6, fontSize: 11, fontFamily: "monospace" }}>
+              {evalResult}
+            </div>
           )}
         </div>
       </div>
