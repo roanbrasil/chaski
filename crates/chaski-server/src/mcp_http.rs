@@ -10,24 +10,35 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chaski_auth::EgressFirewall;
+use chaski_agents::{TaskManager, TaskState};
+use chaski_auth::{SecurityManager, ToolDecision, ToolEvaluationRequest};
+use chaski_core::now_ns;
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
     WebhookTriggerConfig,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 #[derive(Clone)]
 struct McpState {
     gateway: Arc<McpGateway>,
-    egress: Arc<EgressFirewall>,
+    security: Arc<SecurityManager>,
+    tasks: Arc<TaskManager>,
 }
 
 /// Builds the `/mcp` and `/admin/v1/mcp/*` Axum router.
-pub fn build_mcp_router(gateway: Arc<McpGateway>, egress: Arc<EgressFirewall>) -> Router {
-    let state = McpState { gateway, egress };
+pub fn build_mcp_router(
+    gateway: Arc<McpGateway>,
+    security: Arc<SecurityManager>,
+    tasks: Arc<TaskManager>,
+) -> Router {
+    let state = McpState {
+        gateway,
+        security,
+        tasks,
+    };
 
     Router::new()
         .route("/mcp", post(handle_mcp_post))
@@ -90,6 +101,7 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_mcp_post(
     State(state): State<McpState>,
     headers: HeaderMap,
@@ -113,6 +125,104 @@ async fn handle_mcp_post(
     }
 
     let ctx = extract_context(&headers);
+
+    // Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation (#151)
+    if req.method == "tools/call" && !ctx.agent_id.is_empty() {
+        let params_ref = req.params.as_ref();
+        let tool_name = params_ref
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let arguments = params_ref
+            .and_then(|p| p.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let eval_req = ToolEvaluationRequest {
+            agent_id: ctx.agent_id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: arguments.clone(),
+            stream: arguments
+                .get("stream")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            estimated_cost_usd: arguments
+                .get("estimated_cost_usd")
+                .or_else(|| arguments.get("amount_usd"))
+                .and_then(Value::as_f64),
+        };
+        match state.security.evaluate_tool_call(&eval_req).await {
+            ToolDecision::Allow => {}
+            ToolDecision::Deny { policy_id, reason } => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "error": {
+                            "code": -32003,
+                            "message": format!("Tool sandbox denied: {reason}"),
+                            "data": { "policy_id": policy_id, "decision": "deny" }
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            ToolDecision::EscalateHitl {
+                policy_id,
+                reason,
+                risk_level,
+            } => {
+                let deadline = now_ns().saturating_add(300_000_000_000);
+                let task_id = if !ctx.task_id.is_empty()
+                    && state.tasks.get_task(&ctx.task_id).await.is_some()
+                {
+                    ctx.task_id.clone()
+                } else {
+                    let created = state
+                        .tasks
+                        .submit_task(
+                            &ctx.namespace,
+                            format!("mcp.{tool_name}"),
+                            Some(ctx.agent_id.clone()),
+                            None,
+                            arguments.clone(),
+                            deadline,
+                        )
+                        .await;
+                    let _ = state
+                        .tasks
+                        .transition(&created.task_id, TaskState::Working, None, None)
+                        .await;
+                    created.task_id
+                };
+                let approval_id = state
+                    .tasks
+                    .request_approval(&task_id, &tool_name, arguments, &reason, deadline)
+                    .await
+                    .map(|a| a.approval_id)
+                    .unwrap_or_default();
+
+                return (
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "result": {
+                            "status": "hitl_approval_required",
+                            "approval_id": approval_id,
+                            "task_id": task_id,
+                            "policy_id": policy_id,
+                            "risk_level": risk_level,
+                            "reason": reason
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let resp = state.gateway.handle_rpc(ctx, req).await;
     Json(resp).into_response()
 }
@@ -127,7 +237,7 @@ async fn register_server(
     Json(config): Json<UpstreamServerConfig>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
     if !config.allow_private_urls
-        && let Err(violation) = state.egress.validate_url(&config.endpoint).await
+        && let Err(violation) = state.security.egress().validate_url(&config.endpoint).await
     {
         return Err((
             StatusCode::BAD_REQUEST,

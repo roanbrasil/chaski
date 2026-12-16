@@ -1084,6 +1084,34 @@ async fn openapi_spec() -> Json<Value> {
             "Decrypt PII fields (returns [CRYPTO-SHREDDED] for erased subjects)",
             "200",
         ),
+        (
+            "/admin/v1/auth/sandbox/policies",
+            "get",
+            "Security & Auth",
+            "List Policy-as-Code least-privilege tool sandbox policies",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/sandbox/policies",
+            "post",
+            "Security & Auth",
+            "Create or update a least-privilege tool sandbox & Auto-HITL policy",
+            "201",
+        ),
+        (
+            "/admin/v1/auth/sandbox/policies/{id}",
+            "delete",
+            "Security & Auth",
+            "Delete a tool sandbox policy",
+            "204",
+        ),
+        (
+            "/admin/v1/auth/sandbox/evaluate",
+            "post",
+            "Security & Auth",
+            "Dry-run evaluate a tool call against sandbox policies",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

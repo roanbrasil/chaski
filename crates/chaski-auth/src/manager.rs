@@ -24,6 +24,7 @@ use crate::identity::{
 use crate::privacy::{PrivacyEngine, SubjectKeyStatus};
 use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
+use crate::sandbox::{ToolDecision, ToolEvaluationRequest, ToolSandboxEngine};
 
 /// Central security & governance controller for a Chaski broker node.
 #[derive(Debug)]
@@ -37,6 +38,7 @@ pub struct SecurityManager {
     guardrails: Arc<DataPlaneGuardrails>,
     provenance: Arc<ProvenanceEngine>,
     privacy: Arc<PrivacyEngine>,
+    sandbox: Arc<ToolSandboxEngine>,
     enforce_mode: AtomicBool,
 }
 
@@ -60,8 +62,51 @@ impl SecurityManager {
             )),
             provenance: Arc::new(ProvenanceEngine::new()),
             privacy: Arc::new(PrivacyEngine::from_env_or_random()),
+            sandbox: Arc::new(ToolSandboxEngine::new()),
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Returns the shared Policy-as-Code Least-Privilege Tool Sandbox engine.
+    #[must_use]
+    pub fn sandbox(&self) -> Arc<ToolSandboxEngine> {
+        Arc::clone(&self.sandbox)
+    }
+
+    /// Evaluates a tool invocation against least-privilege sandbox policies and records
+    /// tamper-evident audit entries on denial or Auto-HITL escalation.
+    pub async fn evaluate_tool_call(&self, req: &ToolEvaluationRequest) -> ToolDecision {
+        let decision = self.sandbox.evaluate(req).await;
+        match &decision {
+            ToolDecision::Allow => {}
+            ToolDecision::Deny { reason, .. } => {
+                self.audit
+                    .append(
+                        &req.agent_id,
+                        "tool_sandbox",
+                        "default",
+                        req.stream.as_deref().unwrap_or("_sys.mcp"),
+                        &req.tool_name,
+                        "deny",
+                        reason,
+                    )
+                    .await;
+            }
+            ToolDecision::EscalateHitl { reason, .. } => {
+                self.audit
+                    .append(
+                        &req.agent_id,
+                        "tool_hitl_escalate",
+                        "default",
+                        req.stream.as_deref().unwrap_or("_sys.mcp"),
+                        &req.tool_name,
+                        "escalate_hitl",
+                        reason,
+                    )
+                    .await;
+            }
+        }
+        decision
     }
 
     /// Returns the shared PII field-level envelope encryption & crypto-shredding engine.
