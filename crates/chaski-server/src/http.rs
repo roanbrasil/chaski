@@ -13,7 +13,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
+use chaski_auth::{
+    AuthError, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER, SecurityManager,
+    extract_pii_fields_from_json_schema, stamp_verified_sender,
+};
 use chaski_core::{
     Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, MessageSplitterEngine,
     REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
@@ -404,6 +407,71 @@ async fn publish_event(
             .into_response());
     }
 
+    // Automatic PII field-level AES-256-GCM envelope encryption (LGPD/GDPR crypto-shredding)
+    let mut pii_fields = resolve_schema_pii_fields(&state.schema_registry, &ns, &stream);
+    if let Some(extra) = env.headers.get(PII_FIELDS_HEADER) {
+        for f in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !pii_fields.iter().any(|existing| existing == f) {
+                pii_fields.push(f.to_owned());
+            }
+        }
+    }
+    if let Some(hdr_extra) = headers.get(PII_FIELDS_HEADER).and_then(|v| v.to_str().ok()) {
+        for f in hdr_extra
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !pii_fields.iter().any(|existing| existing == f) {
+                pii_fields.push(f.to_owned());
+            }
+        }
+    }
+    if !pii_fields.is_empty() {
+        let subject = env
+            .headers
+            .get(PII_SUBJECT_HEADER)
+            .cloned()
+            .or_else(|| {
+                headers
+                    .get(PII_SUBJECT_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| env.partition_key.clone());
+        if !subject.trim().is_empty()
+            && let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&env.payload)
+        {
+            match state
+                .security
+                .privacy()
+                .encrypt_pii_fields(&subject, &mut json_val, &pii_fields)
+                .await
+            {
+                Ok(count) if count > 0 => {
+                    if let Ok(enc_bytes) = serde_json::to_vec(&json_val) {
+                        env.payload = Bytes::from(enc_bytes);
+                        env.headers
+                            .insert(PII_ENCRYPTED_HEADER.to_owned(), "true".to_owned());
+                        env.headers.insert(PII_SUBJECT_HEADER.to_owned(), subject);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err((
+                        StatusCode::GONE,
+                        Json(serde_json::json!({
+                            "error": err.to_string(),
+                            "privacy": "blocked",
+                        })),
+                    )
+                        .into_response());
+                }
+            }
+        }
+    }
+
     let out = match state.broker.publish(&ns, &stream, env.clone()).await {
         Ok(out) => out,
         Err(BrokerError::SchemaValidation(msg)) => {
@@ -467,6 +535,18 @@ fn resolve_expected_schema(
         .or(Some(serde_json::Value::String(registered.schema)))
 }
 
+fn resolve_schema_pii_fields(registry: &SchemaRegistry, ns: &str, stream: &str) -> Vec<String> {
+    let ns_subject = format!("{ns}/{stream}-value");
+    let plain_subject = format!("{stream}-value");
+    let Ok(registered) = registry
+        .get_latest(&ns_subject)
+        .or_else(|_| registry.get_latest(&plain_subject))
+    else {
+        return Vec::new();
+    };
+    extract_pii_fields_from_json_schema(&registered.schema)
+}
+
 async fn query_stream_events(
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
@@ -527,6 +607,8 @@ struct ListEventsQuery {
     from_sequence: u64,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    decrypt_pii: bool,
 }
 
 const fn default_from_seq() -> u64 {
@@ -546,7 +628,15 @@ async fn list_events(
         .broker
         .read_events(&ns, &stream, q.from_sequence, q.limit)
         .await?;
-    let events: Vec<serde_json::Value> = deliveries.iter().map(delivery_to_json).collect();
+    let mut events: Vec<serde_json::Value> = deliveries.iter().map(delivery_to_json).collect();
+    if q.decrypt_pii {
+        let privacy = state.security.privacy();
+        for ev in &mut events {
+            if let Some(payload) = ev.get_mut("payload") {
+                let _ = privacy.decrypt_pii_fields(payload).await;
+            }
+        }
+    }
     Ok(Json(serde_json::json!({ "events": events })))
 }
 

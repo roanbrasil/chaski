@@ -1056,6 +1056,34 @@ async fn openapi_spec() -> Json<Value> {
             "Verify an Ed25519 signed delegation chain and attenuated scopes",
             "200",
         ),
+        (
+            "/v1/privacy/subjects",
+            "get",
+            "Privacy & Compliance",
+            "List per-subject AES-256-GCM DEK statuses (active or crypto-shredded)",
+            "200",
+        ),
+        (
+            "/v1/privacy/subjects/{id}/keys",
+            "delete",
+            "Privacy & Compliance",
+            "Crypto-shred a subject's DEK for LGPD/GDPR Right to Erasure on immutable logs",
+            "200",
+        ),
+        (
+            "/v1/privacy/encrypt",
+            "post",
+            "Privacy & Compliance",
+            "Envelope-encrypt specified PII fields using per-subject AES-256-GCM DEK",
+            "200",
+        ),
+        (
+            "/v1/privacy/decrypt",
+            "post",
+            "Privacy & Compliance",
+            "Decrypt PII fields (returns [CRYPTO-SHREDDED] for erased subjects)",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

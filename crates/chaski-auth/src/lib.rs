@@ -17,6 +17,7 @@ pub mod governance;
 pub mod guardrails;
 pub mod identity;
 pub mod manager;
+pub mod privacy;
 pub mod provenance;
 pub mod rbac;
 
@@ -43,6 +44,11 @@ pub use identity::{
     principal_from_mtls_subject, stamp_verified_sender,
 };
 pub use manager::SecurityManager;
+pub use privacy::{
+    DecryptSummary, ENVELOPE_ALG, ENVELOPE_MARKER, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER,
+    PII_SUBJECT_HEADER, PrivacyEngine, PrivacyError, SHREDDED_PLACEHOLDER, STRING_ENVELOPE_PREFIX,
+    SubjectKeyStatus, extract_pii_fields_from_json_schema,
+};
 pub use provenance::{
     AgentPublicKeyRecord, DELEGATION_CHAIN_HEADER, DelegationLink, EFFECTIVE_SCOPES_HEADER,
     ProvenanceEngine, ProvenanceError, ProvenanceVerification, SIGNATURE_HEADER, SIGNER_HEADER,
