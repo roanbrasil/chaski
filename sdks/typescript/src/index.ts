@@ -624,4 +624,185 @@ export class ChaskiClient {
     const cap = encodeURIComponent(capability);
     return this.request("DELETE", `/admin/v1/agents/canary/${ns}/${cap}`);
   }
+
+  // --- DAG Workflow Orchestrator (v1.3.0) ---
+
+  startDag(opts: {
+    id?: string;
+    name: string;
+    nodes: Array<{
+      id: string;
+      action: string;
+      depends_on?: string[];
+      payload?: unknown;
+    }>;
+    correlation_id?: string;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/dags", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listDags(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/dags");
+  }
+
+  getDag(dagId: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/admin/v1/dags/${encodeURIComponent(dagId)}`);
+  }
+
+  startDagNode(dagId: string, nodeId: string): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/start`
+    );
+  }
+
+  completeDagNode(
+    dagId: string,
+    nodeId: string,
+    output: unknown = null
+  ): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/complete`,
+      { output }
+    );
+  }
+
+  failDagNode(
+    dagId: string,
+    nodeId: string,
+    reason = "node failed"
+  ): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      `/admin/v1/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/fail`,
+      { reason }
+    );
+  }
+
+  // --- Versioned Agent Prompt Registry (v1.3.0) ---
+
+  registerPrompt(opts: {
+    name: string;
+    template: string;
+    model_hint?: string;
+    alias?: string;
+    metadata?: Record<string, unknown>;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/prompts", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  listPrompts(namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("GET", `/admin/v1/prompts?namespace=${ns}`);
+  }
+
+  resolvePrompt(
+    name: string,
+    ref = "latest",
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const nm = encodeURIComponent(name);
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    const rf = encodeURIComponent(ref);
+    return this.request("GET", `/admin/v1/prompts/${nm}?namespace=${ns}&ref=${rf}`);
+  }
+
+  setPromptAlias(
+    name: string,
+    alias: string,
+    version: number,
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const nm = encodeURIComponent(name);
+    const al = encodeURIComponent(alias);
+    return this.request("PUT", `/admin/v1/prompts/${nm}/aliases/${al}`, {
+      namespace: namespace ?? this.namespace,
+      version,
+    });
+  }
+
+  renderPrompt(
+    name: string,
+    variables: Record<string, string>,
+    opts?: { ref?: string; strict?: boolean; namespace?: string }
+  ): Promise<Record<string, unknown>> {
+    const nm = encodeURIComponent(name);
+    return this.request("POST", `/admin/v1/prompts/${nm}/render`, {
+      namespace: opts?.namespace ?? this.namespace,
+      ref: opts?.ref ?? "latest",
+      variables,
+      strict: opts?.strict ?? true,
+    });
+  }
+
+  // --- AsyncAPI 3.0 & LLMAPI Discovery (v1.3.0) ---
+
+  exportAsyncApi(opts?: {
+    namespace?: string;
+    includeSystem?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(opts?.namespace ?? this.namespace);
+    const inc = opts?.includeSystem ? "true" : "false";
+    return this.request("GET", `/asyncapi.json?namespace=${ns}&include_system=${inc}`);
+  }
+
+  importAsyncApi(
+    spec: Record<string, unknown>,
+    namespace?: string
+  ): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("POST", `/v1/asyncapi/import?namespace=${ns}`, spec);
+  }
+
+  getLlmApi(namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("GET", `/llmapi.json?namespace=${ns}`);
+  }
+
+  async getLlmsTxt(opts?: { full?: boolean; namespace?: string }): Promise<string> {
+    const ns = encodeURIComponent(opts?.namespace ?? this.namespace);
+    const path = opts?.full ? "/llms-full.txt" : "/llms.txt";
+    const res = await fetch(`${this.baseUrl}${path}?namespace=${ns}`, {
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Chaski HTTP ${res.status}: ${await res.text()}`);
+    }
+    return res.text();
+  }
+
+  // --- SSRF Egress Firewall & Data-Plane Guardrails (v1.3.0) ---
+
+  getEgressPolicy(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/auth/egress");
+  }
+
+  setEgressPolicy(policy: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("PUT", "/admin/v1/auth/egress", policy);
+  }
+
+  checkEgressUrl(url: string): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/auth/egress/check", { url });
+  }
+
+  getGuardrails(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/auth/guardrails");
+  }
+
+  setGuardrails(policy: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("PUT", "/admin/v1/auth/guardrails", policy);
+  }
+
+  scanGuardrails(text: string): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/auth/guardrails/scan", { text });
+  }
 }
