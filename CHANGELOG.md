@@ -5,6 +5,28 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+- **Event-Driven DAG Workflow Orchestrator (`chaski-agents`, `chaski-server`)** (`#142`)
+  - Deterministic Kahn topological sorting with cycle/self-loop detection, automatic parallel fan-out (`ready_nodes`), dependency-driven fan-in (`newly_ready`), failure propagation (`skipped`), and event-sourced audit trail (`_sys.dags`).
+  - Endpoints: `GET/POST /admin/v1/dags`, `GET /admin/v1/dags/{id}`, `POST /admin/v1/dags/{id}/nodes/{node_id}/{start,complete,fail}`.
+- **Versioned Agent Prompt Registry (`chaski-agents`, `chaski-server`)** (`#143`)
+  - Immutable prompt versions with automatic `{{variable}}` extraction, SHA-256 content pinning, mutable aliases (`production`, `canary`, `staging`), strict/lenient rendering, audit trail (`_sys.prompts`), and direct exposure in `/llmapi.json`.
+  - Endpoints: `GET/POST /admin/v1/prompts`, `GET /admin/v1/prompts/{name}`, `PUT /admin/v1/prompts/{name}/aliases/{alias}`, `POST /admin/v1/prompts/{name}/render`.
+- **Native AsyncAPI 3.0 & LLMAPI / `llms.txt` Discovery (`chaski-server`)** (`#152`, `#153`)
+  - `GET /asyncapi.json` & `POST /v1/asyncapi/import` for dynamic AsyncAPI 3.0.0 export and idempotent stream/schema provisioning.
+  - `GET /llmapi.json`, `GET /llms.txt`, and `GET /llms-full.txt` unifying MCP tools, agents, prompts, channels, and security policies for LLM/agent self-discovery.
+- **SSRF & Egress Firewall (`chaski-auth`, `chaski-server`)** (`#147`)
+  - Blocks private/loopback/link-local/cloud-metadata (`169.254.169.254`, `metadata.google.internal`), CGNAT, and IPv4-mapped private IPv6 targets across outbound webhooks and MCP proxy registration, with HTTP 3xx redirect bypass disabled and live policy API (`GET/PUT /admin/v1/auth/egress`, `POST /admin/v1/auth/egress/check`).
+- **Data-Plane Secret Redaction & Indirect Prompt-Injection Guardrails (`chaski-auth`, `chaski-server`)** (`#148`)
+  - Inspects event payloads before persistence with configurable `off`/`audit`/`redact`/`block` modes for AWS/OpenAI/Anthropic/GitHub/Stripe/Slack/JWT/PEM secrets and indirect prompt-injection signatures (`GET/PUT /admin/v1/auth/guardrails`, `POST /admin/v1/auth/guardrails/scan`).
+- **Python & TypeScript SDK Parity (`sdks/`)** (`#144`)
+  - Full zero-dependency wrappers in Python and TypeScript for DAGs, Prompts, AsyncAPI, LLMAPI, Egress Firewall, and Data-Plane Guardrails.
+
+### Fixed
+- Aligned `examples/edaa-support-triage/run_triage_demo.py` with `ChaskiClient.publish()` argument order and `ChaskiError` handling (`#155`).
+
 ## [1.2.0] - 2026-12-14
 
 ### Added
