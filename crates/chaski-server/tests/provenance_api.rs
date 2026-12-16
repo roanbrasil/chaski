@@ -9,7 +9,7 @@ use chaski_auth::{
     VERIFIED_PROVENANCE_HEADER, sign_delegation_link, sign_event_envelope,
 };
 use chaski_server::{ServerConfig, spawn_server};
-use ed25519_dalek::SigningKey;
+use ed25519_compact::{KeyPair, SecretKey, Seed};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -30,10 +30,10 @@ async fn start_test_server() -> (String, tempfile::TempDir, tokio::sync::oneshot
     (format!("http://{}", running.http_addr), dir, tx)
 }
 
-fn make_key(seed: u8) -> (SigningKey, String) {
-    let sk = SigningKey::from_bytes(&[seed; 32]);
-    let pk = B64.encode(sk.verifying_key().to_bytes());
-    (sk, pk)
+fn make_key(seed: u8) -> (SecretKey, String) {
+    let kp = KeyPair::from_seed(Seed::new([seed; 32]));
+    let pk = B64.encode(kp.pk.as_ref());
+    (kp.sk, pk)
 }
 
 #[tokio::test]

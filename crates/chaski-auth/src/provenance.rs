@@ -14,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_compact::{PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -172,10 +172,10 @@ pub fn canonical_delegation_bytes(
     format!("chaski-delegation-v1|{issuer}|{delegate}|{joined}|{expires_at_ns}").into_bytes()
 }
 
-/// Signs a canonical event envelope with an Ed25519 [`SigningKey`] and returns base64 signature.
+/// Signs a canonical event envelope with an Ed25519 [`SecretKey`] and returns base64 signature.
 #[must_use]
 pub fn sign_event_envelope(
-    signing_key: &SigningKey,
+    signing_key: &SecretKey,
     namespace: &str,
     stream: &str,
     event_type: &str,
@@ -183,14 +183,14 @@ pub fn sign_event_envelope(
     payload: &[u8],
 ) -> String {
     let msg = canonical_event_signing_bytes(namespace, stream, event_type, partition_key, payload);
-    let sig = signing_key.sign(&msg);
-    B64.encode(sig.to_bytes())
+    let sig = signing_key.sign(&msg, None);
+    B64.encode(sig.as_ref())
 }
 
-/// Creates a cryptographically signed [`DelegationLink`] using `issuer`'s Ed25519 [`SigningKey`].
+/// Creates a cryptographically signed [`DelegationLink`] using `issuer`'s Ed25519 [`SecretKey`].
 #[must_use]
 pub fn sign_delegation_link(
-    signing_key: &SigningKey,
+    signing_key: &SecretKey,
     issuer: impl Into<String>,
     delegate: impl Into<String>,
     scopes: Vec<String>,
@@ -199,20 +199,20 @@ pub fn sign_delegation_link(
     let issuer = issuer.into();
     let delegate = delegate.into();
     let msg = canonical_delegation_bytes(&issuer, &delegate, &scopes, expires_at_ns);
-    let sig = signing_key.sign(&msg);
+    let sig = signing_key.sign(&msg, None);
     DelegationLink {
         issuer,
         delegate,
         scopes,
         expires_at_ns,
-        signature_b64: B64.encode(sig.to_bytes()),
+        signature_b64: B64.encode(sig.as_ref()),
     }
 }
 
 /// Engine managing Ed25519 agent public keys, event provenance verification, and delegation chains.
 #[derive(Debug, Default)]
 pub struct ProvenanceEngine {
-    keys: Arc<RwLock<HashMap<String, (AgentPublicKeyRecord, VerifyingKey)>>>,
+    keys: Arc<RwLock<HashMap<String, (AgentPublicKeyRecord, PublicKey)>>>,
     require_signed: Arc<AtomicBool>,
 }
 
@@ -464,9 +464,9 @@ impl ProvenanceEngine {
 }
 
 fn lookup_active_key<'a>(
-    keys: &'a HashMap<String, (AgentPublicKeyRecord, VerifyingKey)>,
+    keys: &'a HashMap<String, (AgentPublicKeyRecord, PublicKey)>,
     agent_id: &str,
-) -> Result<&'a VerifyingKey, ProvenanceError> {
+) -> Result<&'a PublicKey, ProvenanceError> {
     let Some((rec, vk)) = keys.get(agent_id) else {
         return Err(ProvenanceError::UnknownKey(agent_id.to_owned()));
     };
@@ -476,14 +476,11 @@ fn lookup_active_key<'a>(
     Ok(vk)
 }
 
-fn decode_verifying_key(b64: &str) -> Result<VerifyingKey, ProvenanceError> {
+fn decode_verifying_key(b64: &str) -> Result<PublicKey, ProvenanceError> {
     let raw = B64
         .decode(b64.trim())
         .map_err(|e| ProvenanceError::InvalidEncoding(format!("public_key_b64: {e}")))?;
-    let bytes: [u8; 32] = raw.try_into().map_err(|_| {
-        ProvenanceError::InvalidEncoding("Ed25519 public key must be 32 bytes".to_owned())
-    })?;
-    VerifyingKey::from_bytes(&bytes)
+    PublicKey::from_slice(&raw)
         .map_err(|e| ProvenanceError::InvalidEncoding(format!("invalid Ed25519 public key: {e}")))
 }
 
@@ -491,10 +488,8 @@ fn decode_signature(b64: &str) -> Result<Signature, ProvenanceError> {
     let raw = B64
         .decode(b64.trim())
         .map_err(|e| ProvenanceError::InvalidEncoding(format!("signature_b64: {e}")))?;
-    let bytes: [u8; 64] = raw.try_into().map_err(|_| {
-        ProvenanceError::InvalidEncoding("Ed25519 signature must be 64 bytes".to_owned())
-    })?;
-    Ok(Signature::from_bytes(&bytes))
+    Signature::from_slice(&raw)
+        .map_err(|e| ProvenanceError::InvalidEncoding(format!("invalid Ed25519 signature: {e}")))
 }
 
 /// Returns `true` if `child_scope` is covered by at least one `parent_scopes` pattern,
@@ -532,10 +527,10 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn test_key(seed: u8) -> (SigningKey, String) {
-        let sk = SigningKey::from_bytes(&[seed; 32]);
-        let pk_b64 = B64.encode(sk.verifying_key().to_bytes());
-        (sk, pk_b64)
+    fn test_key(seed: u8) -> (SecretKey, String) {
+        let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new([seed; 32]));
+        let pk_b64 = B64.encode(kp.pk.as_ref());
+        (kp.sk, pk_b64)
     }
 
     #[tokio::test]
