@@ -10,6 +10,7 @@ members = [
     "crates/chaski-gateway-a2a",
     "crates/chaski-gateway-mcp",
     "crates/chaski-auth",
+    "crates/chaski-db",
     "crates/chaski-server",
     "crates/chaski-cli",
     "crates/chaski-client",
@@ -62,6 +63,7 @@ chaski-core = { version = "1.3.0", path = "crates/chaski-core" }
 chaski-schema = { version = "1.3.0", path = "crates/chaski-schema" }
 chaski-agents = { version = "1.3.0", path = "crates/chaski-agents" }
 chaski-auth = { version = "1.3.0", path = "crates/chaski-auth" }
+chaski-db = { version = "1.3.0", path = "crates/chaski-db" }
 chaski-gateway-a2a = { version = "1.3.0", path = "crates/chaski-gateway-a2a" }
 chaski-gateway-ai = { version = "1.3.0", path = "crates/chaski-gateway-ai" }
 chaski-gateway-mcp = { version = "1.3.0", path = "crates/chaski-gateway-mcp" }

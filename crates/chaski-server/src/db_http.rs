@@ -1,0 +1,178 @@
+//! **`ChaskiDB`** REST API (`/v1/db/*`, `#160`): Hybrid Vector + BM25 + Temporal Knowledge Graph + `GraphRAG`.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chaski_db::{
+    ChaskiDb, DbError, GraphRagRequest, HybridSearchRequest, TraverseRequest, UpsertEdgeRequest,
+    UpsertNodeRequest,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Clone)]
+struct DbState {
+    db: Arc<ChaskiDb>,
+}
+
+/// Builds the `/v1/db/*` `ChaskiDB` Axum router.
+pub fn build_db_router(db: Arc<ChaskiDb>) -> Router {
+    let state = DbState { db };
+    Router::new()
+        .route("/v1/db/nodes", get(list_nodes).post(upsert_node))
+        .route("/v1/db/nodes/{id}", get(get_node).delete(delete_node))
+        .route("/v1/db/edges", post(upsert_edge))
+        .route("/v1/db/search", post(hybrid_search))
+        .route("/v1/db/traverse", post(traverse_graph))
+        .route("/v1/db/path", get(shortest_path))
+        .route("/v1/db/rag", post(graphrag_query))
+        .route("/v1/db/stats", get(db_stats))
+        .with_state(state)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NodesQuery {
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn list_nodes(State(state): State<DbState>, Query(q): Query<NodesQuery>) -> Json<Value> {
+    let nodes = state.db.list_nodes(&q.namespace, q.kind.as_deref()).await;
+    Json(json!({ "nodes": nodes }))
+}
+
+async fn upsert_node(
+    State(state): State<DbState>,
+    Json(req): Json<UpsertNodeRequest>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    state
+        .db
+        .upsert_node(req)
+        .await
+        .map(|node| {
+            (
+                StatusCode::CREATED,
+                Json(serde_json::to_value(node).unwrap_or_default()),
+            )
+        })
+        .map_err(|e| db_err_response(&e))
+}
+
+async fn get_node(
+    State(state): State<DbState>,
+    Path(id): Path<String>,
+    Query(q): Query<NodesQuery>,
+) -> Result<Json<Value>, Response> {
+    state
+        .db
+        .get_node(&q.namespace, &id)
+        .await
+        .map(|node| Json(serde_json::to_value(node).unwrap_or_default()))
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("node '{id}' not found") })),
+            )
+                .into_response()
+        })
+}
+
+async fn delete_node(
+    State(state): State<DbState>,
+    Path(id): Path<String>,
+    Query(q): Query<NodesQuery>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    let deleted = state
+        .db
+        .delete_node(&q.namespace, &id)
+        .await
+        .map_err(|e| db_err_response(&e))?;
+    let status = if deleted {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    Ok((status, Json(json!({ "deleted": deleted }))))
+}
+
+async fn upsert_edge(
+    State(state): State<DbState>,
+    Json(req): Json<UpsertEdgeRequest>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    state
+        .db
+        .upsert_edge(req)
+        .await
+        .map(|edge| {
+            (
+                StatusCode::CREATED,
+                Json(serde_json::to_value(edge).unwrap_or_default()),
+            )
+        })
+        .map_err(|e| db_err_response(&e))
+}
+
+async fn hybrid_search(
+    State(state): State<DbState>,
+    Json(req): Json<HybridSearchRequest>,
+) -> Json<Value> {
+    let hits = state.db.hybrid_search(req).await;
+    Json(json!({ "hits": hits }))
+}
+
+async fn traverse_graph(
+    State(state): State<DbState>,
+    Json(req): Json<TraverseRequest>,
+) -> Json<Value> {
+    let subgraph = state.db.traverse(req).await;
+    Json(serde_json::to_value(subgraph).unwrap_or_default())
+}
+
+#[derive(Debug, Deserialize)]
+struct PathQuery {
+    #[serde(default)]
+    namespace: String,
+    from: String,
+    to: String,
+    #[serde(default)]
+    at_time_ns: Option<i64>,
+}
+
+async fn shortest_path(State(state): State<DbState>, Query(q): Query<PathQuery>) -> Json<Value> {
+    let path = state
+        .db
+        .shortest_path(&q.namespace, &q.from, &q.to, q.at_time_ns)
+        .await;
+    Json(json!({
+        "found": path.is_some(),
+        "path": path.unwrap_or_default(),
+    }))
+}
+
+async fn graphrag_query(
+    State(state): State<DbState>,
+    Json(req): Json<GraphRagRequest>,
+) -> Json<Value> {
+    let ctx = state.db.graphrag(req).await;
+    Json(serde_json::to_value(ctx).unwrap_or_default())
+}
+
+async fn db_stats(State(state): State<DbState>) -> Json<Value> {
+    let summary = state.db.stats().await;
+    Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+fn db_err_response(err: &DbError) -> Response {
+    let status = match err {
+        DbError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
+        DbError::NotFound(_) => StatusCode::NOT_FOUND,
+        DbError::Storage(_) | DbError::Serialization(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}

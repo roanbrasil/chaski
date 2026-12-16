@@ -1,0 +1,28 @@
+[package]
+name = "chaski-db"
+description = "ChaskiDB: Embedded Hybrid Vector + BM25 + Temporal Property Knowledge Graph database for GraphRAG & Agentic RAG"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chaski-agents.workspace = true
+chaski-core.workspace = true
+chaski-log.workspace = true
+chaski-proto.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

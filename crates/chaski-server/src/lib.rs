@@ -9,6 +9,7 @@ pub mod cluster_http;
 pub mod config;
 pub mod context_http;
 pub mod dag_http;
+pub mod db_http;
 pub mod discovery_http;
 pub mod eval_http;
 pub mod gather_http;
@@ -45,6 +46,7 @@ use chaski_core::{
     Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore, ReflectionGuard,
     now_ns,
 };
+use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::{
     AiGateway, InMemorySemanticCache, JsonOutputGuardrail, MockEchoProvider, PiiRedactionGuardrail,
@@ -217,6 +219,10 @@ where
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)));
     let prompts = Arc::new(PromptRegistry::new(Arc::clone(&broker)));
+    let chaskidb = Arc::new(ChaskiDb::open(
+        &config.data_dir.join("chaskidb.redb"),
+        Some(Arc::clone(&broker)),
+    )?);
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(InboxStore::new());
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
@@ -289,6 +295,7 @@ where
         .merge(gather_http::build_gather_router(gathers_for_task))
         .merge(dag_http::build_dag_router(dags))
         .merge(prompts_http::build_prompts_router(Arc::clone(&prompts)))
+        .merge(db_http::build_db_router(chaskidb))
         .merge(reflection_http::build_reflection_router(
             reflection_for_task,
         ))
