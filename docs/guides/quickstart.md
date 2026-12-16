@@ -1,0 +1,90 @@
+# Quickstart & SDKs
+
+Launch a full Chaski node locally with zero external dependencies, then interact with it via **Python**, **TypeScript**, or **curl**.
+
+## 1. Run the Broker
+
+```bash
+cargo run --release -p chaski-cli -- server \
+  --data-dir ./chaski-data \
+  --http-addr 127.0.0.1:8080 \
+  --grpc-addr 127.0.0.1:9090
+```
+
+Built-in endpoints immediately available:
+
+- **Web Console**: `http://127.0.0.1:8080/ui`
+- **Interactive OpenAPI 3.1 Docs**: `http://127.0.0.1:8080/docs` (`123` endpoints)
+- **AsyncAPI 3.0**: `http://127.0.0.1:8080/asyncapi.json`
+- **LLMAPI / `llms.txt` / `AGENTS.md`**: `/llmapi.json`, `/llms.txt`, `/AGENTS.md`
+- **CSA/OWASP AgBOM**: `http://127.0.0.1:8080/agbom.json`
+- **Prometheus Metrics**: `http://127.0.0.1:8080/metrics`
+
+---
+
+## 2. Publish & Consume Events
+
+=== "Python SDK"
+
+    ```python
+    from chaski import ChaskiClient
+
+    client = ChaskiClient("http://127.0.0.1:8080")
+    client.create_stream("orders", partitions=2)
+
+    client.publish(
+        "orders",
+        "order.created",
+        {"order_id": "ord-42", "amount": 250.0},
+        partition_key="ord-42",
+    )
+
+    events = client.read_events("orders", limit=10)
+    print(events)
+    ```
+
+=== "TypeScript SDK"
+
+    ```ts
+    import { ChaskiClient } from "@chaski/sdk";
+
+    const client = new ChaskiClient("http://127.0.0.1:8080");
+    await client.createStream("orders", { partitions: 2 });
+
+    await client.publish("orders", {
+      event_type: "order.created",
+      partition_key: "ord-42",
+      payload: { order_id: "ord-42", amount: 250.0 },
+    });
+
+    const { events } = await client.readEvents("orders", { limit: 10 });
+    console.log(events);
+    ```
+
+=== "curl"
+
+    ```bash
+    curl -X POST http://127.0.0.1:8080/admin/v1/streams \
+      -H "Content-Type: application/json" \
+      -d '{"namespace":"default","name":"orders","partitions":2,"schemaless":true}'
+
+    curl -X POST http://127.0.0.1:8080/v1/namespaces/default/streams/orders/events \
+      -H "Content-Type: application/json" \
+      -d '{"event_type":"order.created","partition_key":"ord-42","payload":{"order_id":"ord-42","amount":250}}'
+    ```
+
+---
+
+## 3. Native MCP & A2A Discovery
+
+Chaski exposes **19 native MCP tools** over stateless Streamable HTTP (`/mcp`) and an **A2A v1.0 Agent Card** (`/.well-known/agent-card.json`):
+
+```bash
+# List native MCP tools
+curl -X POST http://127.0.0.1:8080/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+
+# Fetch A2A v1.0 Agent Card
+curl http://127.0.0.1:8080/.well-known/agent-card.json
+```

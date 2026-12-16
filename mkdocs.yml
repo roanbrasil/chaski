@@ -1,0 +1,79 @@
+site_name: CHASKI
+site_description: Single-Binary Rust Event-Driven Agentic Architecture (EDAA) Broker & Embedded Hybrid Vector/GraphRAG Database
+site_url: https://roanbrasil.github.io/chaski/
+repo_name: roanbrasil/chaski
+repo_url: https://github.com/roanbrasil/chaski
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo.jpg
+  favicon: assets/logo.jpg
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.instant
+    - navigation.instant.prefetch
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+nav:
+  - Home: index.md
+  - Guides:
+      - Quickstart & SDKs: guides/quickstart.md
+      - ChaskiDB & Chaski Connect: guides/chaskidb.md
+      - Agentic & EIP Patterns: guides/agentic-patterns.md
+      - Zero-Trust Security & Privacy: guides/security.md
+      - Embedded Web Console: guides/web-console.md
+  - Diagrams Gallery: diagrams.md
+  - Architecture & Benchmarks:
+      - Core Architecture: design/00-architecture.md
+      - Roadmap: design/01-roadmap.md
+      - Phase 1 Benchmarks: benchmarks/phase-1.md
