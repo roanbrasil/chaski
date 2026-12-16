@@ -10,14 +10,15 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{AgentRegistry, PromptRegistry};
 use chaski_auth::SecurityManager;
-use chaski_core::{Broker, BrokerError, normalize_namespace};
+use chaski_core::{Broker, BrokerError, normalize_namespace, now_ns};
+use chaski_db::ChaskiDb;
 use chaski_gateway_mcp::{JsonRpcRequest, McpGateway, RequestContext};
 use chaski_log::StreamConfig;
 use chaski_schema::{ContractMetadata, SchemaRegistry, SchemaType};
@@ -30,16 +31,19 @@ struct DiscoveryState {
     schemas: Arc<SchemaRegistry>,
     agents: Arc<AgentRegistry>,
     prompts: Arc<PromptRegistry>,
+    chaskidb: Arc<ChaskiDb>,
     mcp: Arc<McpGateway>,
     security: Arc<SecurityManager>,
 }
 
-/// Builds the `AsyncAPI` 3.0 and LLMAPI / `llms.txt` Axum router.
+/// Builds the `AsyncAPI` 3.0, LLMAPI, `llms.txt`, `AGENTS.md`, and `AgBOM` Axum router.
+#[allow(clippy::too_many_arguments)]
 pub fn build_discovery_router(
     broker: Arc<Broker>,
     schemas: Arc<SchemaRegistry>,
     agents: Arc<AgentRegistry>,
     prompts: Arc<PromptRegistry>,
+    chaskidb: Arc<ChaskiDb>,
     mcp: Arc<McpGateway>,
     security: Arc<SecurityManager>,
 ) -> Router {
@@ -48,6 +52,7 @@ pub fn build_discovery_router(
         schemas,
         agents,
         prompts,
+        chaskidb,
         mcp,
         security,
     };
@@ -60,6 +65,9 @@ pub fn build_discovery_router(
         .route("/v1/llmapi", get(get_llmapi_spec))
         .route("/llms.txt", get(get_llms_txt))
         .route("/llms-full.txt", get(get_llms_full_txt))
+        .route("/AGENTS.md", get(get_agents_md))
+        .route("/agbom.json", get(get_fleet_agbom))
+        .route("/admin/v1/agents/{id}/agbom", get(get_agent_agbom))
         .with_state(state)
 }
 
@@ -514,6 +522,184 @@ async fn get_llms_txt(
         md,
     )
         .into_response()
+}
+
+/// Dynamic AAIF-standard `AGENTS.md` describing how autonomous agents should interact
+/// with this running Chaski node (protocols, safety guardrails, discovery specs & tools).
+async fn get_agents_md(
+    State(state): State<DiscoveryState>,
+    Query(query): Query<SpecQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let ns = normalize_namespace(&query.namespace);
+    let base = format!("http://{}", host_from_headers(&headers));
+    let tools = fetch_mcp_tools(&state.mcp).await;
+    let agents = state.agents.list(&ns).await;
+    let db_stats = state.chaskidb.stats().await;
+    let egress = state.security.egress_policy().await;
+    let guardrails = state.security.guardrail_policy().await;
+
+    let mut md = String::new();
+    let _ = writeln!(
+        md,
+        "# AGENTS.md — Chaski Runtime (v{})\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(
+        md,
+        "This is a live **Chaski** Event-Driven Agentic Architecture (EDAA) node.\n"
+    );
+    let _ = writeln!(
+        md,
+        "## Standard Discovery Endpoints (AAIF / OpenAPI / AsyncAPI / CSA)"
+    );
+    let _ = writeln!(
+        md,
+        "- **MCP `2026-07-28`**: `POST {base}/mcp` ({} tools)",
+        tools.len()
+    );
+    let _ = writeln!(
+        md,
+        "- **A2A `v1.0` Agent Card**: `GET {base}/.well-known/agent-card.json`"
+    );
+    let _ = writeln!(
+        md,
+        "- **OpenAPI 3.1**: `GET {base}/openapi.json` (Explorer: `{base}/docs`)"
+    );
+    let _ = writeln!(
+        md,
+        "- **AsyncAPI 3.0**: `GET {base}/asyncapi.json` (Import: `POST {base}/v1/asyncapi/import`)"
+    );
+    let _ = writeln!(
+        md,
+        "- **LLMAPI 1.0**: `GET {base}/llmapi.json` (`llms.txt`: `{base}/llms.txt`)"
+    );
+    let _ = writeln!(
+        md,
+        "- **Agent Bill of Materials (`AgBOM`)**: `GET {base}/agbom.json`"
+    );
+    let _ = writeln!(
+        md,
+        "- **ChaskiDB (Vector HNSW + GraphRAG)**: `POST {base}/v1/db/rag` ({} nodes, {} edges)\n",
+        db_stats.total_nodes, db_stats.total_edges
+    );
+
+    let _ = writeln!(
+        md,
+        "## Active Runtime Safety & Security Controls (OWASP Agentic Top 10)"
+    );
+    let _ = writeln!(
+        md,
+        "- AuthN/RBAC enforce mode: `{}`",
+        state.security.is_enforcing()
+    );
+    let _ = writeln!(
+        md,
+        "- SSRF Egress Firewall: `enabled={}`, `allow_private_ips={}`, `require_https={}`",
+        egress.enabled, egress.allow_private_ips, egress.require_https
+    );
+    let _ = writeln!(
+        md,
+        "- Data-Plane Secret Guardrail: `{:?}` | Prompt Injection Guardrail: `{:?}`",
+        guardrails.secret_mode, guardrails.prompt_injection_mode
+    );
+    let _ = writeln!(md, "- Registered Agents in `{ns}`: {}", agents.len());
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        md,
+    )
+        .into_response()
+}
+
+/// Fleet-wide **Agent Bill of Materials (`AgBOM`)** aligned with CSA / OWASP Agentic standards.
+async fn get_fleet_agbom(
+    State(state): State<DiscoveryState>,
+    Query(query): Query<SpecQuery>,
+) -> Json<Value> {
+    let ns = normalize_namespace(&query.namespace);
+    let agents = state.agents.list(&ns).await;
+    let prompts = state.prompts.list(&ns).await;
+    let tools = fetch_mcp_tools(&state.mcp).await;
+    let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
+    let db_stats = state.chaskidb.stats().await;
+    let egress = state.security.egress_policy().await;
+    let guardrails = state.security.guardrail_policy().await;
+
+    let tool_names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+
+    let stream_names: Vec<String> = streams
+        .iter()
+        .filter(|s| !s.meta.config.name.starts_with("_sys."))
+        .map(|s| s.meta.config.name.clone())
+        .collect();
+
+    Json(json!({
+        "agbom_version": "1.0.0",
+        "generated_at_ns": now_ns(),
+        "broker_version": env!("CARGO_PKG_VERSION"),
+        "namespace": ns,
+        "standards": ["AAIF-MCP-2026-07-28", "AAIF-A2A-1.0", "AAIF-AGENTS.md", "AsyncAPI-3.0", "OpenAPI-3.1", "OWASP-Agentic-Top10"],
+        "agents": agents,
+        "prompts": prompts,
+        "mcp_tools": tool_names,
+        "streams": stream_names,
+        "knowledge_store": {
+            "engine": "ChaskiDB (redb + HNSW v2 + Bi-Temporal GraphRAG)",
+            "total_nodes": db_stats.total_nodes,
+            "total_edges": db_stats.total_edges,
+            "hnsw_vectors": db_stats.hnsw_vectors,
+        },
+        "security_controls": {
+            "auth_enforce_mode": state.security.is_enforcing(),
+            "egress_firewall": egress,
+            "dataplane_guardrails": guardrails,
+        }
+    }))
+}
+
+/// Per-agent **Agent Bill of Materials (`AgBOM`)** (`GET /admin/v1/agents/{id}/agbom`).
+async fn get_agent_agbom(
+    State(state): State<DiscoveryState>,
+    Path(agent_id): Path<String>,
+    Query(query): Query<SpecQuery>,
+) -> Result<Json<Value>, Response> {
+    let ns = normalize_namespace(&query.namespace);
+    let agents = state.agents.list(&ns).await;
+    let Some(agent) = agents.into_iter().find(|a| a.agent_id == agent_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("agent '{agent_id}' not found in namespace '{ns}'") })),
+        )
+            .into_response());
+    };
+
+    let prompts = state.prompts.list(&ns).await;
+    let tools = fetch_mcp_tools(&state.mcp).await;
+    let tool_names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let egress = state.security.egress_policy().await;
+    let guardrails = state.security.guardrail_policy().await;
+
+    Ok(Json(json!({
+        "agbom_version": "1.0.0",
+        "generated_at_ns": now_ns(),
+        "namespace": ns,
+        "agent": agent,
+        "available_prompts": prompts,
+        "available_mcp_tools": tool_names,
+        "security_controls": {
+            "auth_enforce_mode": state.security.is_enforcing(),
+            "egress_firewall": egress,
+            "dataplane_guardrails": guardrails,
+        }
+    })))
 }
 
 async fn get_llms_full_txt(
