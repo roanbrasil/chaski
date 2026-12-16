@@ -7,6 +7,7 @@ pub mod auth_http;
 pub mod budget_http;
 pub mod cluster_http;
 pub mod config;
+pub mod connect_http;
 pub mod context_http;
 pub mod dag_http;
 pub mod db_http;
@@ -228,6 +229,11 @@ where
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
         security.egress(),
     ));
+    let connectors = Arc::new(connect_http::ConnectorEngine::new(
+        Arc::clone(&broker),
+        Arc::clone(&chaskidb),
+        &config.data_dir,
+    ));
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -288,8 +294,10 @@ where
             Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
             Arc::clone(&webhooks),
+            Arc::clone(&connectors),
         )
         .merge(webhooks_http::build_webhooks_router(webhooks))
+        .merge(connect_http::build_connect_router(connectors))
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
@@ -335,6 +343,7 @@ where
             Arc::clone(&schema_for_task),
             Arc::clone(&agents_for_task),
             prompts,
+            Arc::clone(&chaskidb),
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
         ))

@@ -24,6 +24,7 @@ use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::connect_http::ConnectorEngine;
 use crate::webhooks_http::OutboundWebhookEngine;
 
 #[derive(Clone)]
@@ -35,10 +36,12 @@ struct AppState {
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
+    connectors: Arc<ConnectorEngine>,
     started_at: Instant,
 }
 
 /// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
+#[allow(clippy::too_many_arguments)]
 pub fn build_router(
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
@@ -47,6 +50,7 @@ pub fn build_router(
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
+    connectors: Arc<ConnectorEngine>,
 ) -> Router {
     let state = AppState {
         broker,
@@ -56,6 +60,7 @@ pub fn build_router(
         windows,
         reflection,
         webhooks,
+        connectors,
         started_at: Instant::now(),
     };
 
@@ -407,6 +412,7 @@ async fn publish_event(
             .webhooks
             .dispatch_event(&ns, &stream, &routed_env)
             .await;
+        state.connectors.on_event(&ns, &stream, &routed_env).await;
     }
     Ok((
         StatusCode::ACCEPTED,
