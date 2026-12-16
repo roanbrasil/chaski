@@ -805,4 +805,247 @@ export class ChaskiClient {
   scanGuardrails(text: string): Promise<Record<string, unknown>> {
     return this.request("POST", "/admin/v1/auth/guardrails/scan", { text });
   }
+
+  // --- ChaskiDB (Embedded Hybrid Vector HNSW + BM25 + Temporal GraphRAG) ---
+
+  dbUpsertNode(opts: {
+    id: string;
+    kind?: string;
+    label?: string;
+    content?: string;
+    embedding?: number[];
+    properties?: Record<string, unknown>;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/db/nodes", {
+      namespace: opts.namespace ?? this.namespace,
+      kind: opts.kind ?? "Entity",
+      label: opts.label ?? opts.id,
+      content: opts.content ?? "",
+      properties: opts.properties ?? {},
+      ...opts,
+    });
+  }
+
+  dbGetNode(nodeId: string, namespace?: string): Promise<Record<string, unknown>> {
+    const nid = encodeURIComponent(nodeId);
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("GET", `/v1/db/nodes/${nid}?namespace=${ns}`);
+  }
+
+  dbUpsertEdge(opts: {
+    from_id: string;
+    to_id: string;
+    relation: string;
+    weight?: number;
+    properties?: Record<string, unknown>;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/db/edges", {
+      namespace: opts.namespace ?? this.namespace,
+      weight: opts.weight ?? 1.0,
+      properties: opts.properties ?? {},
+      ...opts,
+    });
+  }
+
+  dbIngestDocument(opts: {
+    id?: string;
+    title: string;
+    text: string;
+    chunk_size?: number;
+    chunk_overlap?: number;
+    properties?: Record<string, unknown>;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/db/documents", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  dbSearch(opts: {
+    query: string;
+    top_k?: number;
+    kind?: string;
+    filters?: Record<string, unknown>[];
+    mmr_lambda?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/db/search", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  dbRag(opts: {
+    query: string;
+    top_k?: number;
+    max_hops?: number;
+    use_ppr?: boolean;
+    mmr_lambda?: number;
+    max_tokens?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/db/rag", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  dbStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/db/stats");
+  }
+
+  // --- Chaski Connect, EIP Patterns & Agentic Patterns ---
+
+  createConnector(config: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/connectors", {
+      namespace: this.namespace,
+      ...config,
+    });
+  }
+
+  listConnectors(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/admin/v1/connectors");
+  }
+
+  flushConnector(connectorId: string): Promise<Record<string, unknown>> {
+    return this.request("POST", `/admin/v1/connectors/${encodeURIComponent(connectorId)}/flush`, {});
+  }
+
+  createWireTap(opts: {
+    id?: string;
+    source_stream: string;
+    tap_stream: string;
+    sample_rate?: number;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/wiretaps", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  createSplitter(opts: {
+    id?: string;
+    source_stream: string;
+    target_stream: string;
+    array_field: string;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/splitters", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  priorityEnqueue(
+    queue: string,
+    opts: { id?: string; priority?: number; aging_interval_secs?: number; payload: unknown }
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/priority/${encodeURIComponent(queue)}/enqueue`, opts);
+  }
+
+  priorityDequeue(queue: string, limit = 1): Promise<Record<string, unknown>> {
+    return this.request("POST", `/v1/priority/${encodeURIComponent(queue)}/dequeue`, { limit });
+  }
+
+  createGoal(opts: {
+    id?: string;
+    objective: string;
+    target_id?: string;
+    deadline_ms?: number;
+    on_breach?: "emit_replan" | "escalate_hitl";
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/goals", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  sweepGoals(nowOverrideNs?: number): Promise<Record<string, unknown>> {
+    return this.request(
+      "POST",
+      "/admin/v1/goals/sweep",
+      nowOverrideNs !== undefined ? { now_override_ns: nowOverrideNs } : {}
+    );
+  }
+
+  submitFeedback(opts: {
+    rating: number;
+    lesson: string;
+    agent_id?: string;
+    prompt_ref?: string;
+    tags?: string[];
+    store_in_chaskidb?: boolean;
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/feedback", {
+      namespace: opts.namespace ?? this.namespace,
+      ...opts,
+    });
+  }
+
+  setReasoningPolicy(policy: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("PUT", "/admin/v1/ai/reasoning-policy", policy);
+  }
+
+  applyReasoningPolicy(opts: {
+    messages: Record<string, unknown>[];
+    candidate_output?: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/ai/reasoning-policy/apply", opts);
+  }
+
+  // --- Advanced Security & Governance (AGENTS.md, AgBOM, Provenance, Privacy, Tool Sandbox) ---
+
+  getAgBom(agentId?: string): Promise<Record<string, unknown>> {
+    if (agentId) {
+      return this.request("GET", `/admin/v1/agents/${encodeURIComponent(agentId)}/agbom`);
+    }
+    return this.request("GET", "/agbom.json");
+  }
+
+  registerProvenanceKey(agentId: string, publicKeyB64: string): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/auth/provenance/keys", {
+      agent_id: agentId,
+      public_key_b64: publicKeyB64,
+    });
+  }
+
+  setProvenancePolicy(requireSigned: boolean): Promise<Record<string, unknown>> {
+    return this.request("PUT", "/admin/v1/auth/provenance/policy", {
+      require_signed: requireSigned,
+    });
+  }
+
+  encryptPii(
+    subjectId: string,
+    piiFields: string[],
+    payload: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/privacy/encrypt", {
+      subject_id: subjectId,
+      pii_fields: piiFields,
+      payload,
+    });
+  }
+
+  decryptPii(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/privacy/decrypt", { payload });
+  }
+
+  shredSubjectKey(subjectId: string): Promise<Record<string, unknown>> {
+    return this.request("DELETE", `/v1/privacy/subjects/${encodeURIComponent(subjectId)}/keys`);
+  }
+
+  upsertSandboxPolicy(policy: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/auth/sandbox/policies", policy);
+  }
+
+  evaluateSandboxTool(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/admin/v1/auth/sandbox/evaluate", req);
+  }
 }
