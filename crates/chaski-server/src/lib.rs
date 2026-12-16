@@ -8,6 +8,7 @@ pub mod budget_http;
 pub mod cluster_http;
 pub mod config;
 pub mod context_http;
+pub mod dag_http;
 pub mod discovery_http;
 pub mod eval_http;
 pub mod gather_http;
@@ -35,8 +36,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, BudgetGuard, CosineSemanticRouter, GatherCoordinator, KvStore, ObjectStore,
-    SagaOrchestrator, TaskManager, VectorMemoryStore,
+    AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KvStore,
+    ObjectStore, SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
@@ -213,6 +214,7 @@ where
 
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
+    let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(InboxStore::new());
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
@@ -283,6 +285,7 @@ where
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
+        .merge(dag_http::build_dag_router(dags))
         .merge(reflection_http::build_reflection_router(
             reflection_for_task,
         ))
