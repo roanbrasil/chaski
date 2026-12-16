@@ -15,8 +15,9 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{AuthError, SecurityManager, stamp_verified_sender};
 use chaski_core::{
-    Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, REPAIR_ATTEMPT_HEADER,
-    ReflectionGuard, StreamQuery, SubscriptionOptions, query_stream,
+    Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, MessageSplitterEngine,
+    REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
+    query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -37,6 +38,8 @@ struct AppState {
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
     connectors: Arc<ConnectorEngine>,
+    wiretaps: Arc<WireTapEngine>,
+    splitters: Arc<MessageSplitterEngine>,
     started_at: Instant,
 }
 
@@ -51,6 +54,8 @@ pub fn build_router(
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
     connectors: Arc<ConnectorEngine>,
+    wiretaps: Arc<WireTapEngine>,
+    splitters: Arc<MessageSplitterEngine>,
 ) -> Router {
     let state = AppState {
         broker,
@@ -61,6 +66,8 @@ pub fn build_router(
         reflection,
         webhooks,
         connectors,
+        wiretaps,
+        splitters,
         started_at: Instant::now(),
     };
 
@@ -312,6 +319,7 @@ async fn inspect_dataplane_payload(
         })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn publish_event(
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
@@ -413,6 +421,8 @@ async fn publish_event(
             .dispatch_event(&ns, &stream, &routed_env)
             .await;
         state.connectors.on_event(&ns, &stream, &routed_env).await;
+        state.wiretaps.tap_event(&ns, &stream, &routed_env).await;
+        state.splitters.split_event(&ns, &stream, &routed_env).await;
     }
     Ok((
         StatusCode::ACCEPTED,

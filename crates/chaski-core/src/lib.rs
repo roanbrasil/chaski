@@ -1,6 +1,7 @@
 //! Core domain models, `CloudEvents` agent envelope, consumer groups, and broker engine.
 
 pub mod broker;
+pub mod eip;
 pub mod envelope;
 pub mod error;
 pub mod eval;
@@ -18,6 +19,11 @@ pub mod windows;
 pub use broker::{
     Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, SchemaValidator, StreamSummary,
     SubscriptionOptions, ValidatedSchema,
+};
+pub use eip::{
+    CreateSplitterRequest, CreateWireTapRequest, MessageSplitterEngine, PriorityChannelStats,
+    PriorityEnqueueRequest, PriorityItem, PriorityQueueEngine, SplitterRule, WireTapEngine,
+    WireTapRule,
 };
 pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, now_ns};
 pub use error::{BrokerError, BrokerResult};

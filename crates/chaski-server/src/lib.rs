@@ -12,6 +12,7 @@ pub mod context_http;
 pub mod dag_http;
 pub mod db_http;
 pub mod discovery_http;
+pub mod eip_http;
 pub mod eval_http;
 pub mod gather_http;
 pub mod grpc;
@@ -44,8 +45,8 @@ use chaski_agents::{
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
-    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore, ReflectionGuard,
-    now_ns,
+    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore,
+    MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
 };
 use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
@@ -234,6 +235,9 @@ where
         Arc::clone(&chaskidb),
         &config.data_dir,
     ));
+    let wiretaps = Arc::new(WireTapEngine::new(Arc::clone(&broker)));
+    let splitters = Arc::new(MessageSplitterEngine::new(Arc::clone(&broker)));
+    let priority_queues = Arc::new(PriorityQueueEngine::new());
 
     spawn_timeout_watcher(&task_manager, &gathers);
     spawn_scheduler_loop(&scheduler);
@@ -295,9 +299,16 @@ where
             Arc::clone(&reflection_for_task),
             Arc::clone(&webhooks),
             Arc::clone(&connectors),
+            Arc::clone(&wiretaps),
+            Arc::clone(&splitters),
         )
         .merge(webhooks_http::build_webhooks_router(webhooks))
         .merge(connect_http::build_connect_router(connectors))
+        .merge(eip_http::build_eip_router(
+            wiretaps,
+            splitters,
+            priority_queues,
+        ))
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
