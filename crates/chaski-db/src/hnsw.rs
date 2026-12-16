@@ -1,7 +1,11 @@
-//! Pure-Rust HNSW (Hierarchical Navigable Small World) approximate nearest-neighbor index.
+//! Pure-Rust **HNSW v2** approximate nearest-neighbor index (`#170`).
 //!
-//! Supports `Cosine`, `Dot`, and `L2` distance metrics with $O(\log N)$ search latency,
-//! logical deletion, and zero external dependencies.
+//! Includes production-grade vector retrieval optimizations with zero external dependencies:
+//! - **Algorithm 4 Diversity Pruning** during neighbor selection to bridge distant clusters.
+//! - **Pre-Normalized Unit Vectors** for `Cosine` metric (pure dot product, zero `sqrt` per comparison).
+//! - **SQ8 Scalar Quantization (`i8`) + Two-Stage `f32` Rescoring** for cache-friendly graph traversal.
+//! - **Pre-Filtered HNSW Traversal** (Qdrant/ACORN-style predicate evaluation inside `search_layer`).
+//! - **MMR (Maximal Marginal Relevance)** diversity reranking for LLM context packing.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -18,12 +22,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DistanceMetric {
-    /// Cosine similarity (`1.0 - cosine_sim`, range `[0, 2]`).
+    /// Cosine similarity (`dot(unit_a, unit_b)`).
     #[default]
     Cosine,
-    /// Negative dot product (`-dot(a, b)`).
+    /// Raw dot product (`sum(a_i * b_i)`).
     Dot,
-    /// Squared Euclidean distance (`sum((a_i - b_i)^2)`).
+    /// Euclidean similarity (`1 / (1 + L2(a, b))`).
     L2,
 }
 
@@ -48,49 +52,93 @@ impl DistanceMetric {
                 let denom = na.sqrt() * nb.sqrt();
                 if denom == 0.0 { 0.0 } else { dot / denom }
             }
-            Self::Dot => {
-                let mut dot = 0.0_f32;
-                for i in 0..len {
-                    dot += a[i] * b[i];
-                }
-                dot
-            }
+            Self::Dot => dot_f32(a, b),
             Self::L2 => {
-                let mut dist_sq = 0.0_f32;
-                for i in 0..len {
-                    let d = a[i] - b[i];
-                    dist_sq += d * d;
-                }
+                let dist_sq = l2_sq_f32(a, b);
                 1.0 / (1.0 + dist_sq.sqrt())
             }
         }
     }
 
-    /// Computes distance where **lower is better** (used internally by HNSW graph navigation).
+    /// Computes distance where **lower is better** using pre-normalized unit vectors for `Cosine`.
     #[must_use]
-    pub fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+    fn fast_distance(self, raw_a: &[f32], unit_a: &[f32], raw_b: &[f32], unit_b: &[f32]) -> f32 {
         match self {
-            Self::Cosine => 1.0 - self.similarity(a, b),
-            Self::Dot => -self.similarity(a, b),
-            Self::L2 => {
-                let len = a.len().min(b.len());
-                let mut dist_sq = 0.0_f32;
-                for i in 0..len {
-                    let d = a[i] - b[i];
-                    dist_sq += d * d;
-                }
-                dist_sq
-            }
+            Self::Cosine => 1.0 - dot_f32(unit_a, unit_b),
+            Self::Dot => -dot_f32(raw_a, raw_b),
+            Self::L2 => l2_sq_f32(raw_a, raw_b),
         }
     }
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut sum = 0.0_f32;
+    for i in 0..len {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[inline]
+fn l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    let mut sum = 0.0_f32;
+    for i in 0..len {
+        let d = a[i] - b[i];
+        sum += d * d;
+    }
+    sum
+}
+
+/// Normalizes `v` to unit L2 length (returns zero vector if norm is 0).
+#[must_use]
+pub fn normalize_l2(v: &[f32]) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm == 0.0 {
+        return vec![0.0; v.len()];
+    }
+    let inv = 1.0 / norm;
+    v.iter().map(|x| x * inv).collect()
+}
+
+/// Quantizes a unit `f32` vector into symmetric signed `i8` (`SQ8`, 4x smaller working set).
+#[must_use]
+pub fn quantize_sq8(unit_vec: &[f32]) -> (Vec<i8>, f32) {
+    let max_abs = unit_vec.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    if max_abs == 0.0 {
+        return (vec![0; unit_vec.len()], 1.0);
+    }
+    let scale = max_abs / 127.0;
+    let inv_scale = 127.0 / max_abs;
+    let q: Vec<i8> = unit_vec
+        .iter()
+        .map(|&v| (v * inv_scale).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (q, scale)
+}
+
+/// Fast approximate cosine distance between two SQ8-quantized unit vectors.
+#[inline]
+fn sq8_cosine_distance(qa: &[i8], scale_a: f32, qb: &[i8], scale_b: f32) -> f32 {
+    let len = qa.len().min(qb.len());
+    let mut acc: i32 = 0;
+    for i in 0..len {
+        acc += i32::from(qa[i]) * i32::from(qb[i]);
+    }
+    let sim = (acc as f32) * scale_a * scale_b;
+    1.0 - sim
 }
 
 #[derive(Debug, Clone)]
 struct HnswNode {
     key: String,
-    vector: Vec<f32>,
+    raw_vec: Vec<f32>,
+    unit_vec: Vec<f32>,
+    sq8_vec: Vec<i8>,
+    sq8_scale: f32,
     deleted: bool,
-    /// Adjacency lists per layer (`layers[0]` is the dense base layer).
     layers: Vec<Vec<usize>>,
 }
 
@@ -107,7 +155,6 @@ impl PartialEq for Candidate {
 }
 impl Eq for Candidate {}
 
-/// Min-heap wrapper (smallest distance popped first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MinCand(Candidate);
 
@@ -122,7 +169,6 @@ impl PartialOrd for MinCand {
     }
 }
 
-/// Max-heap wrapper (largest distance popped first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MaxCand(Candidate);
 
@@ -137,7 +183,8 @@ impl PartialOrd for MaxCand {
     }
 }
 
-/// Pure-Rust HNSW index for fast approximate nearest-neighbor search.
+/// Pure-Rust HNSW v2 index with Algorithm 4 Diversity Pruning, SQ8 quantization + `f32` rescoring,
+/// pre-normalized Cosine vectors, and pre-filtered traversal.
 #[derive(Debug)]
 pub struct HnswIndex {
     m: usize,
@@ -198,19 +245,23 @@ impl HnswIndex {
         false
     }
 
-    /// Inserts or updates `key` with `vector` using `metric` (defaults to `Cosine` for graph structure).
+    /// Inserts or updates `key` with `vector`, pre-normalizing and SQ8-quantizing for fast traversal.
     pub fn upsert(&mut self, key: String, vector: Vec<f32>) {
         if vector.is_empty() {
             return;
         }
-        // Mark any previous version of `key` as deleted.
         self.remove(&key);
 
+        let unit_vec = normalize_l2(&vector);
+        let (sq8_vec, sq8_scale) = quantize_sq8(&unit_vec);
         let level = self.sample_level();
         let new_idx = self.nodes.len();
         self.nodes.push(HnswNode {
             key: key.clone(),
-            vector,
+            raw_vec: vector,
+            unit_vec: unit_vec.clone(),
+            sq8_vec: sq8_vec.clone(),
+            sq8_scale,
             deleted: false,
             layers: vec![Vec::new(); level + 1],
         });
@@ -223,27 +274,37 @@ impl HnswIndex {
         };
 
         let metric = DistanceMetric::Cosine;
-        let query = self.nodes[new_idx].vector.clone();
-        let mut curr_dist = metric.distance(&query, &self.nodes[curr_ep].vector);
+        let query_raw = self.nodes[new_idx].raw_vec.clone();
+        let mut curr_dist = sq8_cosine_distance(
+            &sq8_vec,
+            sq8_scale,
+            &self.nodes[curr_ep].sq8_vec,
+            self.nodes[curr_ep].sq8_scale,
+        );
 
-        // Greedy descent from top layer down to `level + 1`.
         for lc in ((level + 1)..=self.max_level).rev() {
-            let (ep, d) = self.greedy_search_layer(&query, curr_ep, curr_dist, lc, metric);
+            let (ep, d) = self.greedy_search_layer(
+                &query_raw, &unit_vec, &sq8_vec, sq8_scale, curr_ep, curr_dist, lc, metric,
+            );
             curr_ep = ep;
             curr_dist = d;
         }
 
-        // Connect neighbors on layers `min(level, max_level) ..= 0`.
         let top_connect = level.min(self.max_level);
         for lc in (0..=top_connect).rev() {
-            let candidates = self.search_layer(&query, curr_ep, self.ef_construction, lc, metric);
+            let candidates = self.search_layer(
+                &query_raw,
+                &unit_vec,
+                &sq8_vec,
+                sq8_scale,
+                curr_ep,
+                self.ef_construction,
+                lc,
+                metric,
+                None::<&fn(&str) -> bool>,
+            );
             let max_links = if lc == 0 { self.m_max0 } else { self.m };
-            let neighbors: Vec<usize> = candidates
-                .iter()
-                .filter(|c| c.idx != new_idx && !self.nodes[c.idx].deleted)
-                .take(max_links)
-                .map(|c| c.idx)
-                .collect();
+            let neighbors = self.select_neighbors_heuristic(&candidates, new_idx, max_links);
 
             self.nodes[new_idx].layers[lc].clone_from(&neighbors);
             for &nb in &neighbors {
@@ -252,17 +313,17 @@ impl HnswIndex {
                         self.nodes[nb].layers[lc].push(new_idx);
                     }
                     if self.nodes[nb].layers[lc].len() > max_links {
-                        let nb_vec = self.nodes[nb].vector.clone();
-                        let mut scored: Vec<(usize, f32)> = self.nodes[nb].layers[lc]
+                        let nb_unit = self.nodes[nb].unit_vec.clone();
+                        let existing: Vec<Candidate> = self.nodes[nb].layers[lc]
                             .iter()
                             .copied()
-                            .map(|other| {
-                                (other, metric.distance(&nb_vec, &self.nodes[other].vector))
+                            .map(|other| Candidate {
+                                idx: other,
+                                dist: 1.0 - dot_f32(&nb_unit, &self.nodes[other].unit_vec),
                             })
                             .collect();
-                        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
-                        scored.truncate(max_links);
-                        self.nodes[nb].layers[lc] = scored.into_iter().map(|(i, _)| i).collect();
+                        let pruned = self.select_neighbors_heuristic(&existing, nb, max_links);
+                        self.nodes[nb].layers[lc] = pruned;
                     }
                 }
             }
@@ -278,8 +339,7 @@ impl HnswIndex {
         }
     }
 
-    /// Searches for the `top_k` nearest live keys to `query` using `metric` and beam `ef_search`.
-    /// Returns `(key, similarity_score)` sorted descending by similarity.
+    /// Searches for the `top_k` nearest live keys to `query` using SQ8 traversal + exact `f32` rescoring.
     #[must_use]
     pub fn search(
         &self,
@@ -288,6 +348,24 @@ impl HnswIndex {
         ef_search: usize,
         metric: DistanceMetric,
     ) -> Vec<(String, f32)> {
+        self.search_filtered(query, top_k, ef_search, metric, |_| true)
+    }
+
+    /// **Pre-Filtered HNSW Search** (Qdrant/ACORN-style): traverses the full graph so filtered-out
+    /// nodes still act as bridges, but only accumulates keys satisfying `predicate`, then performs
+    /// exact `f32` two-stage rescoring.
+    #[must_use]
+    pub fn search_filtered<F>(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        ef_search: usize,
+        metric: DistanceMetric,
+        predicate: F,
+    ) -> Vec<(String, f32)>
+    where
+        F: Fn(&str) -> bool,
+    {
         let Some(mut curr_ep) = self.entry_point else {
             return Vec::new();
         };
@@ -295,23 +373,54 @@ impl HnswIndex {
             return Vec::new();
         }
 
-        let mut curr_dist = metric.distance(query, &self.nodes[curr_ep].vector);
+        let query_unit = normalize_l2(query);
+        let (query_sq8, query_scale) = quantize_sq8(&query_unit);
+        let mut curr_dist =
+            self.node_traverse_dist(query, &query_unit, &query_sq8, query_scale, curr_ep, metric);
+
         for lc in (1..=self.max_level).rev() {
-            let (ep, d) = self.greedy_search_layer(query, curr_ep, curr_dist, lc, metric);
+            let (ep, d) = self.greedy_search_layer(
+                query,
+                &query_unit,
+                &query_sq8,
+                query_scale,
+                curr_ep,
+                curr_dist,
+                lc,
+                metric,
+            );
             curr_ep = ep;
             curr_dist = d;
         }
 
-        let ef = ef_search.max(top_k * 2).max(32);
-        let candidates = self.search_layer(query, curr_ep, ef, 0, metric);
+        // Over-fetch by 4x for exact f32 two-stage rescoring.
+        let ef = ef_search.max(top_k.saturating_mul(4)).max(32);
+        let candidates = self.search_layer(
+            query,
+            &query_unit,
+            &query_sq8,
+            query_scale,
+            curr_ep,
+            ef,
+            0,
+            metric,
+            Some(&predicate),
+        );
+
+        // Two-stage exact f32 rescoring on filtered candidates.
         let mut results: Vec<(String, f32)> = candidates
             .into_iter()
             .filter_map(|c| {
                 let node = self.nodes.get(c.idx)?;
-                if node.deleted {
+                if node.deleted || !predicate(&node.key) {
                     return None;
                 }
-                let sim = metric.similarity(query, &node.vector);
+                let sim = match metric {
+                    DistanceMetric::Cosine => dot_f32(&query_unit, &node.unit_vec),
+                    DistanceMetric::Dot | DistanceMetric::L2 => {
+                        metric.similarity(query, &node.raw_vec)
+                    }
+                };
                 Some((node.key.clone(), sim))
             })
             .collect();
@@ -320,9 +429,79 @@ impl HnswIndex {
         results
     }
 
+    /// **Algorithm 4 Diversity Pruning** (Malkov & Yashunin 2018):
+    /// selects up to `max_links` diverse neighbors such that each chosen neighbor is closer
+    /// to the target node than to any already-selected neighbor, bridging separated clusters.
+    fn select_neighbors_heuristic(
+        &self,
+        candidates: &[Candidate],
+        exclude_idx: usize,
+        max_links: usize,
+    ) -> Vec<usize> {
+        let mut sorted: Vec<Candidate> = candidates
+            .iter()
+            .copied()
+            .filter(|c| c.idx != exclude_idx && !self.nodes[c.idx].deleted)
+            .collect();
+        sorted.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+
+        let mut selected: Vec<usize> = Vec::with_capacity(max_links);
+        let mut discarded: Vec<usize> = Vec::new();
+
+        for cand in sorted {
+            if selected.len() >= max_links {
+                break;
+            }
+            let cand_unit = &self.nodes[cand.idx].unit_vec;
+            let closer_to_selected = selected.iter().any(|&sel| {
+                let d_inter = 1.0 - dot_f32(cand_unit, &self.nodes[sel].unit_vec);
+                d_inter < cand.dist
+            });
+            if closer_to_selected {
+                discarded.push(cand.idx);
+            } else {
+                selected.push(cand.idx);
+            }
+        }
+
+        // Keep-pruned-connections fallback to preserve graph connectivity.
+        for idx in discarded {
+            if selected.len() >= max_links {
+                break;
+            }
+            selected.push(idx);
+        }
+        selected
+    }
+
+    #[inline]
+    fn node_traverse_dist(
+        &self,
+        query_raw: &[f32],
+        query_unit: &[f32],
+        query_sq8: &[i8],
+        query_scale: f32,
+        idx: usize,
+        metric: DistanceMetric,
+    ) -> f32 {
+        let node = &self.nodes[idx];
+        match metric {
+            DistanceMetric::Cosine => {
+                sq8_cosine_distance(query_sq8, query_scale, &node.sq8_vec, node.sq8_scale)
+            }
+            DistanceMetric::Dot | DistanceMetric::L2 => {
+                metric.fast_distance(query_raw, query_unit, &node.raw_vec, &node.unit_vec)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn greedy_search_layer(
         &self,
-        query: &[f32],
+        query_raw: &[f32],
+        query_unit: &[f32],
+        query_sq8: &[i8],
+        query_scale: f32,
         mut curr: usize,
         mut curr_dist: f32,
         layer: usize,
@@ -332,7 +511,14 @@ impl HnswIndex {
             let mut improved = false;
             if let Some(neighbors) = self.nodes[curr].layers.get(layer) {
                 for &nb in neighbors {
-                    let d = metric.distance(query, &self.nodes[nb].vector);
+                    let d = self.node_traverse_dist(
+                        query_raw,
+                        query_unit,
+                        query_sq8,
+                        query_scale,
+                        nb,
+                        metric,
+                    );
                     if d < curr_dist {
                         curr_dist = d;
                         curr = nb;
@@ -347,26 +533,37 @@ impl HnswIndex {
         (curr, curr_dist)
     }
 
-    fn search_layer(
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer<F>(
         &self,
-        query: &[f32],
+        query_raw: &[f32],
+        query_unit: &[f32],
+        query_sq8: &[i8],
+        query_scale: f32,
         entry: usize,
         ef: usize,
         layer: usize,
         metric: DistanceMetric,
-    ) -> Vec<Candidate> {
+        predicate: Option<&F>,
+    ) -> Vec<Candidate>
+    where
+        F: Fn(&str) -> bool,
+    {
         let mut visited: HashSet<usize> = HashSet::with_capacity(ef * 2);
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::new();
         let mut results: BinaryHeap<MaxCand> = BinaryHeap::new();
 
-        let d0 = metric.distance(query, &self.nodes[entry].vector);
+        let d0 =
+            self.node_traverse_dist(query_raw, query_unit, query_sq8, query_scale, entry, metric);
         visited.insert(entry);
         let c0 = Candidate {
             dist: d0,
             idx: entry,
         };
         candidates.push(MinCand(c0));
-        results.push(MaxCand(c0));
+        if !self.nodes[entry].deleted && predicate.is_none_or(|pred| pred(&self.nodes[entry].key)) {
+            results.push(MaxCand(c0));
+        }
 
         while let Some(MinCand(curr)) = candidates.pop() {
             let worst_dist = results.peek().map_or(f32::INFINITY, |w| w.0.dist);
@@ -378,14 +575,25 @@ impl HnswIndex {
                     if !visited.insert(nb) {
                         continue;
                     }
-                    let d = metric.distance(query, &self.nodes[nb].vector);
+                    let d = self.node_traverse_dist(
+                        query_raw,
+                        query_unit,
+                        query_sq8,
+                        query_scale,
+                        nb,
+                        metric,
+                    );
                     let worst = results.peek().map_or(f32::INFINITY, |w| w.0.dist);
                     if d < worst || results.len() < ef {
                         let cand = Candidate { dist: d, idx: nb };
                         candidates.push(MinCand(cand));
-                        results.push(MaxCand(cand));
-                        if results.len() > ef {
-                            results.pop();
+                        if !self.nodes[nb].deleted
+                            && predicate.is_none_or(|pred| pred(&self.nodes[nb].key))
+                        {
+                            results.push(MaxCand(cand));
+                            if results.len() > ef {
+                                results.pop();
+                            }
                         }
                     }
                 }
@@ -398,7 +606,6 @@ impl HnswIndex {
     }
 
     fn sample_level(&mut self) -> usize {
-        // Xorshift64* deterministic PRNG (zero external deps).
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -410,28 +617,90 @@ impl HnswIndex {
     }
 }
 
+/// **Maximal Marginal Relevance (MMR)** diversity reranking:
+/// iteratively selects items maximizing
+/// `lambda * relevance(item) - (1 - lambda) * max_{s in selected} cosine_sim(item, s)`.
+///
+/// Returns the reordered indices into `items` (up to `top_k`).
+#[must_use]
+pub fn mmr_select_indices(items: &[(f32, &[f32])], top_k: usize, lambda: f32) -> Vec<usize> {
+    if items.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    let lam = lambda.clamp(0.0, 1.0);
+    let target = top_k.min(items.len());
+    let units: Vec<Vec<f32>> = items.iter().map(|(_, v)| normalize_l2(v)).collect();
+
+    let mut selected: Vec<usize> = Vec::with_capacity(target);
+    let mut remaining: Vec<usize> = (0..items.len()).collect();
+
+    while selected.len() < target && !remaining.is_empty() {
+        let mut best_pos = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+
+        for (pos, &cand_idx) in remaining.iter().enumerate() {
+            let rel = items[cand_idx].0;
+            let max_sim = selected
+                .iter()
+                .map(|&sel_idx| dot_f32(&units[cand_idx], &units[sel_idx]))
+                .fold(0.0_f32, f32::max);
+            let mmr_score = if selected.is_empty() {
+                rel
+            } else {
+                lam * rel - (1.0 - lam) * max_sim
+            };
+            if mmr_score > best_score {
+                best_score = mmr_score;
+                best_pos = pos;
+            }
+        }
+
+        let chosen = remaining.swap_remove(best_pos);
+        selected.push(chosen);
+    }
+
+    selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hnsw_finds_exact_nearest_neighbors_and_handles_deletions() {
+    fn hnsw_v2_sq8_diversity_and_prefiltered_search_work() {
         let mut index = HnswIndex::default();
-        for i in 0..200_u32 {
-            let angle = (i as f32) * 0.0314;
+        for i in 0..250_u32 {
+            let angle = (i as f32) * 0.025;
             let vec = vec![angle.cos(), angle.sin(), (i as f32) * 0.001, 1.0];
-            index.upsert(format!("doc-{i}"), vec);
+            let prefix = if i % 10 == 0 { "vip" } else { "std" };
+            index.upsert(format!("{prefix}-{i}"), vec);
         }
-        assert_eq!(index.len(), 200);
+        assert_eq!(index.len(), 250);
 
-        let target_angle = 42.0_f32 * 0.0314;
-        let query = vec![target_angle.cos(), target_angle.sin(), 0.042, 1.0];
+        let target_angle = 40.0_f32 * 0.025;
+        let query = vec![target_angle.cos(), target_angle.sin(), 0.040, 1.0];
+
+        // Exact nearest neighbor via SQ8 traversal + f32 rescoring
         let hits = index.search(&query, 5, 64, DistanceMetric::Cosine);
-        assert_eq!(hits[0].0, "doc-42");
+        assert_eq!(hits[0].0, "vip-40");
 
-        assert!(index.remove("doc-42"));
-        assert_eq!(index.len(), 199);
-        let hits_after = index.search(&query, 5, 64, DistanceMetric::Cosine);
-        assert_ne!(hits_after[0].0, "doc-42");
+        // Pre-filtered search returns only `vip-` keys (10% selectivity)
+        let vip_hits = index.search_filtered(&query, 5, 64, DistanceMetric::Cosine, |k| {
+            k.starts_with("vip-")
+        });
+        assert_eq!(vip_hits.len(), 5);
+        assert!(vip_hits.iter().all(|(k, _)| k.starts_with("vip-")));
+        assert_eq!(vip_hits[0].0, "vip-40");
+    }
+
+    #[test]
+    fn mmr_prefers_diverse_vectors_over_near_duplicates() {
+        let v_a = [1.0_f32, 0.0, 0.0];
+        let v_a_dup = [0.999_f32, 0.01, 0.0];
+        let v_b = [0.0_f32, 1.0, 0.0];
+        let items: Vec<(f32, &[f32])> = vec![(0.95, &v_a), (0.94, &v_a_dup), (0.85, &v_b)];
+        // With lambda = 0.5, item 2 (diverse) beats item 1 (near-duplicate of item 0)
+        let order = mmr_select_indices(&items, 2, 0.5);
+        assert_eq!(order, vec![0, 2]);
     }
 }

@@ -40,7 +40,7 @@ pub use graph_algo::{
     FilterOp, GraphCommunity, PropertyFilter, chunk_text, detect_communities, matches_all_filters,
     personalized_pagerank,
 };
-pub use hnsw::{DistanceMetric, HnswIndex};
+pub use hnsw::{DistanceMetric, HnswIndex, mmr_select_indices, normalize_l2, quantize_sq8};
 
 /// System stream recording ChaskiDB mutations & query traces for time-travel & auditability.
 pub const CHASKIDB_AUDIT_STREAM: &str = "_sys.chaskidb";
@@ -277,6 +277,10 @@ pub struct HybridSearchRequest {
     /// Optional time-travel timestamp (defaults to `now_ns()`).
     #[serde(default)]
     pub at_time_ns: Option<i64>,
+    /// Optional MMR diversity parameter (`0.0..=1.0`, e.g. `0.7`). When set, applies
+    /// Maximal Marginal Relevance reranking to reduce near-duplicate results.
+    #[serde(default)]
+    pub mmr_lambda: Option<f32>,
 }
 
 const fn default_top_k() -> usize {
@@ -383,6 +387,9 @@ pub struct GraphRagRequest {
     /// When `true` (default), ranks expanded graph nodes using HippoRAG-style Personalized PageRank.
     #[serde(default = "default_true")]
     pub use_ppr: bool,
+    /// Optional MMR diversity parameter (`0.0..=1.0`) for anchor retrieval.
+    #[serde(default)]
+    pub mmr_lambda: Option<f32>,
     /// Approximate token budget for the compiled `context_text` (defaults to `1500`).
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
@@ -1069,6 +1076,7 @@ impl ChaskiDb {
 
     /// Performs hybrid HNSW dense-vector + BM25 search fused with Reciprocal Rank Fusion (RRF),
     /// supporting temporal filtering and structured metadata predicates.
+    #[allow(clippy::too_many_lines)]
     pub async fn hybrid_search(&self, req: HybridSearchRequest) -> Vec<HybridSearchHit> {
         let started = Instant::now();
         let ns = normalize_namespace(&req.namespace);
@@ -1082,17 +1090,6 @@ impl ChaskiDb {
 
         let (candidates, hnsw_rank_map): (Vec<GraphNode>, HashMap<String, (usize, f32)>) = {
             let guard = self.mem.read().await;
-            let hnsw_hits = guard
-                .hnsw_by_ns
-                .get(&ns)
-                .map(|idx| idx.search(&query_vec, top_k.saturating_mul(8).max(64), 96, req.metric))
-                .unwrap_or_default();
-            let rank_map: HashMap<String, (usize, f32)> = hnsw_hits
-                .into_iter()
-                .enumerate()
-                .map(|(rank, (id, score))| (id, (rank + 1, score)))
-                .collect();
-
             let cands: Vec<GraphNode> = guard
                 .nodes
                 .values()
@@ -1103,6 +1100,25 @@ impl ChaskiDb {
                         && matches_all_filters(&n.properties, &req.filters)
                 })
                 .cloned()
+                .collect();
+            let eligible_ids: HashSet<&str> = cands.iter().map(|n| n.id.as_str()).collect();
+            let hnsw_hits = guard
+                .hnsw_by_ns
+                .get(&ns)
+                .map(|idx| {
+                    idx.search_filtered(
+                        &query_vec,
+                        top_k.saturating_mul(8).max(64),
+                        96,
+                        req.metric,
+                        |id| eligible_ids.contains(id),
+                    )
+                })
+                .unwrap_or_default();
+            let rank_map: HashMap<String, (usize, f32)> = hnsw_hits
+                .into_iter()
+                .enumerate()
+                .map(|(rank, (id, score))| (id, (rank + 1, score)))
                 .collect();
             (cands, rank_map)
         };
@@ -1172,7 +1188,20 @@ impl ChaskiDb {
             .collect();
 
         hits.sort_by(|a, b| b.rrf_score.total_cmp(&a.rrf_score));
-        hits.truncate(top_k);
+        if let Some(lambda) = req.mmr_lambda {
+            let pool_len = top_k.saturating_mul(4).min(hits.len());
+            let pool = &hits[..pool_len];
+            let mmr_input: Vec<(f32, &[f32])> = pool
+                .iter()
+                .map(|h| (h.rrf_score, h.node.embedding.as_slice()))
+                .collect();
+            let chosen = mmr_select_indices(&mmr_input, top_k, lambda);
+            let reranked: Vec<HybridSearchHit> =
+                chosen.into_iter().map(|i| hits[i].clone()).collect();
+            hits = reranked;
+        } else {
+            hits.truncate(top_k);
+        }
         debug!(namespace = %ns, hits = hits.len(), elapsed_us, "chaskidb hybrid_search");
         hits
     }
@@ -1387,6 +1416,7 @@ impl ChaskiDb {
                 filters: req.filters,
                 top_k: req.top_k.clamp(1, 25),
                 at_time_ns: Some(at_ns),
+                mmr_lambda: req.mmr_lambda,
             })
             .await;
 
@@ -1933,6 +1963,7 @@ mod tests {
                 max_hops: 2,
                 relations: vec![],
                 use_ppr: true,
+                mmr_lambda: Some(0.7),
                 max_tokens: 600,
                 at_time_ns: None,
                 traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned(),
