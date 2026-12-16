@@ -1014,6 +1014,48 @@ async fn openapi_spec() -> Json<Value> {
             "Apply reasoning policy to a prompt payload and validate minimum reasoning steps",
             "200",
         ),
+        (
+            "/admin/v1/auth/provenance/keys",
+            "get",
+            "Security & Auth",
+            "List registered Ed25519 agent public keys",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/provenance/keys",
+            "post",
+            "Security & Auth",
+            "Register an Ed25519 public key for an agent or principal",
+            "201",
+        ),
+        (
+            "/admin/v1/auth/provenance/keys/{agent_id}",
+            "delete",
+            "Security & Auth",
+            "Revoke an agent's Ed25519 public key",
+            "204",
+        ),
+        (
+            "/admin/v1/auth/provenance/policy",
+            "get",
+            "Security & Auth",
+            "Get Ed25519 event provenance enforcement policy",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/provenance/policy",
+            "put",
+            "Security & Auth",
+            "Toggle mandatory Ed25519 signature enforcement on ingest",
+            "200",
+        ),
+        (
+            "/admin/v1/auth/provenance/verify-delegation",
+            "post",
+            "Security & Auth",
+            "Verify an Ed25519 signed delegation chain and attenuated scopes",
+            "200",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

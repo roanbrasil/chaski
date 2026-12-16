@@ -389,6 +389,21 @@ async fn publish_event(
         stamp_verified_sender(&mut env, &principal);
     }
 
+    if let Err(err) = state
+        .security
+        .verify_event_provenance(&ns, &stream, &mut env)
+        .await
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": err.to_string(),
+                "provenance": "rejected",
+            })),
+        )
+            .into_response());
+    }
+
     let out = match state.broker.publish(&ns, &stream, env.clone()).await {
         Ok(out) => out,
         Err(BrokerError::SchemaValidation(msg)) => {
