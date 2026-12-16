@@ -21,6 +21,7 @@ pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
 pub mod pipes_http;
+pub mod prompts_http;
 pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
@@ -37,7 +38,7 @@ use std::time::Duration;
 
 use chaski_agents::{
     AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KvStore,
-    ObjectStore, SagaOrchestrator, TaskManager, VectorMemoryStore,
+    ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
@@ -215,6 +216,7 @@ where
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
     let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)));
+    let prompts = Arc::new(PromptRegistry::new(Arc::clone(&broker)));
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(InboxStore::new());
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
@@ -286,6 +288,7 @@ where
         .merge(windows_http::build_windows_router(windows_for_task))
         .merge(gather_http::build_gather_router(gathers_for_task))
         .merge(dag_http::build_dag_router(dags))
+        .merge(prompts_http::build_prompts_router(Arc::clone(&prompts)))
         .merge(reflection_http::build_reflection_router(
             reflection_for_task,
         ))
@@ -324,6 +327,7 @@ where
             Arc::clone(&broker_for_task),
             Arc::clone(&schema_for_task),
             Arc::clone(&agents_for_task),
+            prompts,
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
         ))

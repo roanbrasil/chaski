@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chaski_agents::AgentRegistry;
+use chaski_agents::{AgentRegistry, PromptRegistry};
 use chaski_auth::SecurityManager;
 use chaski_core::{Broker, BrokerError, normalize_namespace};
 use chaski_gateway_mcp::{JsonRpcRequest, McpGateway, RequestContext};
@@ -29,6 +29,7 @@ struct DiscoveryState {
     broker: Arc<Broker>,
     schemas: Arc<SchemaRegistry>,
     agents: Arc<AgentRegistry>,
+    prompts: Arc<PromptRegistry>,
     mcp: Arc<McpGateway>,
     security: Arc<SecurityManager>,
 }
@@ -38,6 +39,7 @@ pub fn build_discovery_router(
     broker: Arc<Broker>,
     schemas: Arc<SchemaRegistry>,
     agents: Arc<AgentRegistry>,
+    prompts: Arc<PromptRegistry>,
     mcp: Arc<McpGateway>,
     security: Arc<SecurityManager>,
 ) -> Router {
@@ -45,6 +47,7 @@ pub fn build_discovery_router(
         broker,
         schemas,
         agents,
+        prompts,
         mcp,
         security,
     };
@@ -370,6 +373,7 @@ async fn get_llmapi_spec(
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
     let subjects = state.schemas.list_subjects(false).unwrap_or_default();
     let agents = state.agents.list(&ns).await;
+    let prompts = state.prompts.list(&ns).await;
     let canaries = state.agents.list_canary_policies().await;
     let tools = fetch_mcp_tools(&state.mcp).await;
     let egress = state.security.egress_policy().await;
@@ -415,6 +419,7 @@ async fn get_llmapi_spec(
         "channels": channels,
         "tools": tools,
         "agents": agents,
+        "prompts": prompts,
         "canary_policies": canaries,
         "security": {
             "auth_enforce_mode": state.security.is_enforcing(),

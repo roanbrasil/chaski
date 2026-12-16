@@ -7,6 +7,7 @@ pub mod error;
 pub mod gather;
 pub mod interceptors;
 pub mod memory;
+pub mod prompts;
 pub mod registry;
 pub mod saga;
 pub mod semantic;
@@ -30,6 +31,10 @@ pub use interceptors::{
 pub use memory::{
     MEMORY_AUDIT_STREAM, MemoryEntry, MemorySearchHit, MemorySearchQuery, UpsertMemoryRequest,
     VectorMemoryStore,
+};
+pub use prompts::{
+    PROMPTS_STREAM, PromptRegistry, PromptSummary, PromptVersion, RegisterPromptRequest,
+    RenderedPrompt, extract_template_variables, render_template,
 };
 pub use registry::{
     AgentCard, AgentCircuitSnapshot, AgentRegistry, CanaryPolicy, CapabilitySpec, CircuitState,
