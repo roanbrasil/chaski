@@ -386,7 +386,7 @@ where
             ai_for_task,
             mcp_for_task,
             a2a_for_task,
-            chaskidb,
+            Arc::clone(&chaskidb),
         ))
         .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());
@@ -400,6 +400,7 @@ where
         };
 
         let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
+        let _ = chaskidb.checkpoint_hnsw().await;
         broker_for_task.flush().await?;
         grpc_res?;
         http_res?;

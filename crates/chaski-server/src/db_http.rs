@@ -37,6 +37,7 @@ pub fn build_db_router(db: Arc<ChaskiDb>) -> Router {
         .route("/v1/db/rag", post(graphrag_query))
         .route("/v1/db/snapshot", get(export_snapshot))
         .route("/v1/db/restore", post(restore_snapshot))
+        .route("/v1/db/checkpoint", post(checkpoint_hnsw))
         .route("/v1/db/stats", get(db_stats))
         .route("/v1/db/metrics", get(db_prometheus_metrics))
         .with_state(state)
@@ -258,6 +259,15 @@ async fn restore_snapshot(
 async fn db_stats(State(state): State<DbState>) -> Json<Value> {
     let summary = state.db.stats().await;
     Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+async fn checkpoint_hnsw(State(state): State<DbState>) -> Result<Json<Value>, Response> {
+    state
+        .db
+        .checkpoint_hnsw()
+        .await
+        .map(|vectors| Json(json!({ "checkpointed_vectors": vectors })))
+        .map_err(|e| db_err_response(&e))
 }
 
 async fn db_prometheus_metrics(State(state): State<DbState>) -> Response {

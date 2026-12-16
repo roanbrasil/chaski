@@ -131,7 +131,7 @@ fn sq8_cosine_distance(qa: &[i8], scale_a: f32, qb: &[i8], scale_b: f32) -> f32 
     1.0 - sim
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct HnswNode {
     key: String,
     raw_vec: Vec<f32>,
@@ -185,7 +185,7 @@ impl PartialOrd for MaxCand {
 
 /// Pure-Rust HNSW v2 index with Algorithm 4 Diversity Pruning, SQ8 quantization + `f32` rescoring,
 /// pre-normalized Cosine vectors, and pre-filtered traversal.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HnswIndex {
     m: usize,
     m_max0: usize,
@@ -232,6 +232,12 @@ impl HnswIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.key_to_idx.is_empty()
+    }
+
+    /// Returns `true` if `key` is currently indexed and not deleted.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.key_to_idx.contains_key(key)
     }
 
     /// Marks an existing key as logically deleted.
