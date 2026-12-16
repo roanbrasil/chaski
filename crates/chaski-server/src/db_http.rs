@@ -1,15 +1,16 @@
-//! **`ChaskiDB`** REST API (`/v1/db/*`, `#160`): Hybrid Vector + BM25 + Temporal Knowledge Graph + `GraphRAG`.
+//! **`ChaskiDB`** REST API (`/v1/db/*`, `#160`):
+//! Hybrid Vector (HNSW) + BM25 + Bi-Temporal Knowledge Graph + `HippoRAG` (PPR) + Observability.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_db::{
-    ChaskiDb, DbError, GraphRagRequest, HybridSearchRequest, TraverseRequest, UpsertEdgeRequest,
-    UpsertNodeRequest,
+    ChaskiDb, DbError, GraphRagRequest, HybridSearchRequest, IngestDocumentRequest,
+    TraverseRequest, UpsertEdgeRequest, UpsertNodeRequest,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,11 +27,18 @@ pub fn build_db_router(db: Arc<ChaskiDb>) -> Router {
         .route("/v1/db/nodes", get(list_nodes).post(upsert_node))
         .route("/v1/db/nodes/{id}", get(get_node).delete(delete_node))
         .route("/v1/db/edges", post(upsert_edge))
+        .route("/v1/db/edges/{id}/supersede", post(supersede_edge))
+        .route("/v1/db/merge", post(merge_nodes))
+        .route("/v1/db/ingest", post(ingest_document))
         .route("/v1/db/search", post(hybrid_search))
         .route("/v1/db/traverse", post(traverse_graph))
         .route("/v1/db/path", get(shortest_path))
+        .route("/v1/db/communities", get(list_communities))
         .route("/v1/db/rag", post(graphrag_query))
+        .route("/v1/db/snapshot", get(export_snapshot))
+        .route("/v1/db/restore", post(restore_snapshot))
         .route("/v1/db/stats", get(db_stats))
+        .route("/v1/db/metrics", get(db_prometheus_metrics))
         .with_state(state)
 }
 
@@ -40,6 +48,8 @@ struct NodesQuery {
     namespace: String,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    at_time_ns: Option<i64>,
 }
 
 async fn list_nodes(State(state): State<DbState>, Query(q): Query<NodesQuery>) -> Json<Value> {
@@ -118,6 +128,57 @@ async fn upsert_edge(
         .map_err(|e| db_err_response(&e))
 }
 
+async fn supersede_edge(
+    State(state): State<DbState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertEdgeRequest>,
+) -> Result<Json<Value>, Response> {
+    let ns = req.namespace.clone();
+    state
+        .db
+        .supersede_edge(&ns, &id, req)
+        .await
+        .map(|res| Json(serde_json::to_value(res).unwrap_or_default()))
+        .map_err(|e| db_err_response(&e))
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeNodesBody {
+    #[serde(default)]
+    namespace: String,
+    source_id: String,
+    target_id: String,
+}
+
+async fn merge_nodes(
+    State(state): State<DbState>,
+    Json(body): Json<MergeNodesBody>,
+) -> Result<Json<Value>, Response> {
+    state
+        .db
+        .merge_nodes(&body.namespace, &body.source_id, &body.target_id)
+        .await
+        .map(|res| Json(serde_json::to_value(res).unwrap_or_default()))
+        .map_err(|e| db_err_response(&e))
+}
+
+async fn ingest_document(
+    State(state): State<DbState>,
+    Json(req): Json<IngestDocumentRequest>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    state
+        .db
+        .ingest_document(req)
+        .await
+        .map(|res| {
+            (
+                StatusCode::CREATED,
+                Json(serde_json::to_value(res).unwrap_or_default()),
+            )
+        })
+        .map_err(|e| db_err_response(&e))
+}
+
 async fn hybrid_search(
     State(state): State<DbState>,
     Json(req): Json<HybridSearchRequest>,
@@ -155,6 +216,14 @@ async fn shortest_path(State(state): State<DbState>, Query(q): Query<PathQuery>)
     }))
 }
 
+async fn list_communities(
+    State(state): State<DbState>,
+    Query(q): Query<NodesQuery>,
+) -> Json<Value> {
+    let communities = state.db.communities(&q.namespace, q.at_time_ns).await;
+    Json(json!({ "communities": communities }))
+}
+
 async fn graphrag_query(
     State(state): State<DbState>,
     Json(req): Json<GraphRagRequest>,
@@ -163,9 +232,45 @@ async fn graphrag_query(
     Json(serde_json::to_value(ctx).unwrap_or_default())
 }
 
+async fn export_snapshot(State(state): State<DbState>, Query(q): Query<NodesQuery>) -> Response {
+    let ns = (!q.namespace.trim().is_empty()).then_some(q.namespace.as_str());
+    let ndjson = state.db.export_ndjson(ns).await;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
+        ndjson,
+    )
+        .into_response()
+}
+
+async fn restore_snapshot(
+    State(state): State<DbState>,
+    body: String,
+) -> Result<Json<Value>, Response> {
+    state
+        .db
+        .restore_ndjson(&body)
+        .await
+        .map(|rep| Json(serde_json::to_value(rep).unwrap_or_default()))
+        .map_err(|e| db_err_response(&e))
+}
+
 async fn db_stats(State(state): State<DbState>) -> Json<Value> {
     let summary = state.db.stats().await;
     Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+async fn db_prometheus_metrics(State(state): State<DbState>) -> Response {
+    let body = state.db.prometheus_metrics().await;
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }
 
 fn db_err_response(err: &DbError) -> Response {

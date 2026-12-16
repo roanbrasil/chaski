@@ -295,7 +295,7 @@ where
         .merge(gather_http::build_gather_router(gathers_for_task))
         .merge(dag_http::build_dag_router(dags))
         .merge(prompts_http::build_prompts_router(Arc::clone(&prompts)))
-        .merge(db_http::build_db_router(chaskidb))
+        .merge(db_http::build_db_router(Arc::clone(&chaskidb)))
         .merge(reflection_http::build_reflection_router(
             reflection_for_task,
         ))
@@ -356,6 +356,7 @@ where
             ai_for_task,
             mcp_for_task,
             a2a_for_task,
+            chaskidb,
         ))
         .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());

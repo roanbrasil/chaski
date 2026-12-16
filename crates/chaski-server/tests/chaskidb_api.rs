@@ -183,3 +183,115 @@ async fn chaskidb_hybrid_search_temporal_graph_and_graphrag_e2e() {
     let _ = tx.send(());
     srv.handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn chaskidb_v2_ingest_supersede_ppr_snapshot_and_prometheus_observability_e2e() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", srv.http_addr);
+    let client = reqwest::Client::new();
+
+    // 1. Auto-chunking document ingest
+    let ing: Value = client
+        .post(format!("{base}/v1/db/ingest"))
+        .json(&json!({
+            "id": "policy-doc",
+            "title": "Security Runbook",
+            "text": "Always validate SSRF egress rules before dispatching webhooks. ".repeat(14),
+            "chunk_size": 150,
+            "chunk_overlap": 25,
+            "properties": { "team": "secops" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chunk_ids = ing["chunk_ids"].as_array().unwrap();
+    assert!(chunk_ids.len() >= 3);
+
+    // 2. Hybrid GraphRAG with HippoRAG PPR + metadata filter + traceparent
+    let rag: Value = client
+        .post(format!("{base}/v1/db/rag"))
+        .json(&json!({
+            "query": "SSRF egress rules webhooks",
+            "filters": [{ "field": "team", "op": "eq", "value": "secops" }],
+            "top_k": 2,
+            "max_hops": 2,
+            "use_ppr": true,
+            "max_tokens": 500,
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rag["trace"]["ppr_enabled"], true);
+    assert!(rag["ppr_scores"].as_object().unwrap().len() >= 2);
+    assert!(
+        rag["context_text"]
+            .as_str()
+            .unwrap()
+            .contains("Security Runbook")
+    );
+
+    // 3. Communities & Portable NDJSON snapshot export/restore
+    let comms: Value = client
+        .get(format!("{base}/v1/db/communities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(comms["communities"].as_array().unwrap().len(), 0);
+
+    let snap = client
+        .get(format!("{base}/v1/db/snapshot?namespace=default"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let restored: Value = client
+        .post(format!("{base}/v1/db/restore"))
+        .body(snap)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(restored["nodes_restored"].as_u64().unwrap() >= 4);
+
+    // 4. Plug-and-play observability: global /metrics includes ChaskiDB Prometheus metrics
+    let prom = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("chaski_db_nodes_total"));
+    assert!(prom.contains("chaski_db_hnsw_vectors_total"));
+    assert!(prom.contains("chaski_db_queries_total{op=\"graphrag\"} 1"));
+    assert!(prom.contains("chaski_db_rag_tokens_total"));
+
+    let _ = tx.send(());
+    srv.handle.await.unwrap().unwrap();
+}
