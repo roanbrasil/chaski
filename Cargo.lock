@@ -501,6 +501,7 @@ dependencies = [
  "chaski-log",
  "chaski-proto",
  "ed25519-compact",
+ "redb",
  "serde",
  "serde_json",
  "sha2",

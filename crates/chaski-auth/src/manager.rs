@@ -1,6 +1,7 @@
 //! Unified [`SecurityManager`] facade combining `AuthN`, RBAC/ACL, tamper-evident audit,
 //! `_sys.metadata.changes`, and live Policy-as-Events (`_sys.policies`).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,10 @@ use crate::privacy::{PrivacyEngine, SubjectKeyStatus};
 use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
 use crate::sandbox::{ToolDecision, ToolEvaluationRequest, ToolSandboxEngine};
+use crate::store::SecurityStore;
+
+const STORE_KEY_EGRESS: &str = "egress.policy";
+const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
 
 /// Central security & governance controller for a Chaski broker node.
 #[derive(Debug)]
@@ -39,11 +44,12 @@ pub struct SecurityManager {
     provenance: Arc<ProvenanceEngine>,
     privacy: Arc<PrivacyEngine>,
     sandbox: Arc<ToolSandboxEngine>,
+    store: Option<Arc<SecurityStore>>,
     enforce_mode: AtomicBool,
 }
 
 impl SecurityManager {
-    /// Creates a new [`SecurityManager`] with Zero-Trust default ACL rules.
+    /// Creates a new in-memory [`SecurityManager`] with Zero-Trust default ACL rules.
     ///
     /// `enforce_mode` defaults to `false` for frictionless local development and can be
     /// toggled at runtime via [`Self::set_enforce_mode`].
@@ -63,8 +69,41 @@ impl SecurityManager {
             provenance: Arc::new(ProvenanceEngine::new()),
             privacy: Arc::new(PrivacyEngine::from_env_or_random()),
             sandbox: Arc::new(ToolSandboxEngine::new()),
+            store: None,
             enforce_mode: AtomicBool::new(enforce_mode),
         }
+    }
+
+    /// Opens a durable [`SecurityManager`] backed by `redb` at `db_path`, ensuring full
+    /// restart safety for Ed25519 keys, PII Master KEK & wrapped DEKs / crypto-shredded
+    /// tombstones, Tool Sandbox policies, SSRF Egress policy, and Data-Plane Guardrails.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidPolicy`] if the `redb` file cannot be opened.
+    pub fn open(broker: Arc<Broker>, enforce_mode: bool, db_path: &Path) -> AuthResult<Self> {
+        let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::InvalidPolicy)?);
+        let audit = AuditChain::new(Arc::clone(&broker));
+        let egress_policy = store
+            .get_json::<EgressPolicy>(STORE_KEY_EGRESS)
+            .unwrap_or_else(EgressPolicy::from_env);
+        let guardrail_policy = store
+            .get_json::<DataPlaneGuardrailPolicy>(STORE_KEY_GUARDRAILS)
+            .unwrap_or_else(DataPlaneGuardrailPolicy::from_env);
+
+        Ok(Self {
+            broker,
+            api_keys: ApiKeyStore::new(),
+            jwt_verifier: RwLock::new(None),
+            rbac: RbacEngine::with_default_rules(),
+            audit,
+            egress: Arc::new(EgressFirewall::new(egress_policy)),
+            guardrails: Arc::new(DataPlaneGuardrails::new(guardrail_policy)),
+            provenance: Arc::new(ProvenanceEngine::with_store(Arc::clone(&store))),
+            privacy: Arc::new(PrivacyEngine::with_store(Arc::clone(&store))),
+            sandbox: Arc::new(ToolSandboxEngine::with_store(Arc::clone(&store))),
+            store: Some(store),
+            enforce_mode: AtomicBool::new(enforce_mode),
+        })
     }
 
     /// Returns the shared Policy-as-Code Least-Privilege Tool Sandbox engine.
@@ -199,6 +238,9 @@ impl SecurityManager {
             policy.prompt_injection_mode,
             policy.exempt_streams.len(),
         );
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_GUARDRAILS, &policy);
+        }
         self.guardrails.set_policy(policy).await;
         self.audit
             .append(
@@ -238,6 +280,9 @@ impl SecurityManager {
 
     /// Updates the active [`EgressPolicy`] and records a tamper-evident audit entry.
     pub async fn set_egress_policy(&self, policy: EgressPolicy, actor: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_EGRESS, &policy);
+        }
         self.egress.set_policy(policy.clone()).await;
         let reason = format!(
             "enabled={}, allow_private_ips={}, require_https={}, allowed={}, blocked={}",
