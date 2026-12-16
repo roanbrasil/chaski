@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_log::{
@@ -73,6 +75,11 @@ impl HttpRaftTransport {
             .write()
             .await
             .insert(node_id, base_url.into().trim_end_matches('/').to_owned());
+    }
+
+    /// Returns the registered HTTP base URL for `target`, if known.
+    pub async fn peer_base_url(&self, target: NodeId) -> Option<String> {
+        self.peers.read().await.get(&target).cloned()
     }
 
     async fn peer_url(&self, target: NodeId) -> LogResult<String> {
@@ -143,18 +150,98 @@ impl RaftTransport for HttpRaftTransport {
 #[derive(Clone)]
 struct ClusterState {
     raft: Arc<RaftNode>,
+    transport: Option<Arc<HttpRaftTransport>>,
+    local_http_url: String,
+    client: reqwest::Client,
 }
 
 /// Builds the `/admin/v1/cluster/*` and `/internal/raft/*` Axum router.
-pub fn build_cluster_router(raft: Arc<RaftNode>) -> Router {
-    let state = ClusterState { raft };
+pub fn build_cluster_router(
+    raft: Arc<RaftNode>,
+    transport: Option<Arc<HttpRaftTransport>>,
+    local_http_url: String,
+) -> Router {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let state = ClusterState {
+        raft,
+        transport,
+        local_http_url,
+        client,
+    };
 
     Router::new()
         .route("/admin/v1/cluster/status", get(cluster_status))
         .route("/admin/v1/cluster/elect", post(trigger_election))
+        .route(
+            "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
+            post(forward_publish_to_leader),
+        )
         .route("/internal/raft/vote", post(handle_vote))
         .route("/internal/raft/append", post(handle_append))
         .with_state(state)
+}
+
+async fn forward_publish_to_leader(
+    State(state): State<ClusterState>,
+    Path((ns, stream)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let status = state.raft.status().await;
+    let Some(leader_id) = status.leader_id else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "no Raft leader currently elected" })),
+        )
+            .into_response();
+    };
+
+    let (target_base, forwarded) = if leader_id == status.node_id {
+        (state.local_http_url.clone(), false)
+    } else if let Some(transport) = &state.transport
+        && let Some(url) = transport.peer_base_url(leader_id).await
+    {
+        (url, true)
+    } else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("leader node {leader_id} URL unknown") })),
+        )
+            .into_response();
+    };
+
+    let target_url = format!("{target_base}/v1/namespaces/{ns}/streams/{stream}/events");
+    match state.client.post(&target_url).json(&body).send().await {
+        Ok(resp) => {
+            let code = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let payload = resp.json::<Value>().await.unwrap_or_else(|_| json!({}));
+            (
+                code,
+                [(
+                    "x-chaski-forwarded-to-leader",
+                    if forwarded {
+                        leader_id.to_string()
+                    } else {
+                        "local".to_owned()
+                    },
+                )],
+                Json(json!({
+                    "forwarded": forwarded,
+                    "leader_id": leader_id,
+                    "result": payload,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("forward to leader {leader_id} failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn cluster_status(State(state): State<ClusterState>) -> Json<Value> {

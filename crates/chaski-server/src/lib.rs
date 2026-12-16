@@ -274,6 +274,8 @@ where
     let a2a_for_task = Arc::clone(&a2a_gateway);
     let sec_for_task = Arc::clone(&security);
     let raft_for_task = Arc::clone(&raft_node);
+    let raft_transport_for_task = raft_transport.clone();
+    let local_http_url = format!("http://{http_addr}");
     let sched_for_task = Arc::clone(&scheduler);
     let mem_for_task = Arc::clone(&memory_store);
     let pipes_for_task = Arc::clone(&pipes);
@@ -369,7 +371,11 @@ where
             Arc::clone(&sec_for_task),
         ))
         .merge(auth_http::build_auth_router(sec_for_task))
-        .merge(cluster_http::build_cluster_router(raft_for_task))
+        .merge(cluster_http::build_cluster_router(
+            raft_for_task,
+            raft_transport_for_task,
+            local_http_url,
+        ))
         .merge(scheduler_http::build_scheduler_router(sched_for_task))
         .merge(memory_http::build_memory_router(
             Arc::clone(&broker_for_task),

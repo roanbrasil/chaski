@@ -1119,6 +1119,13 @@ async fn openapi_spec() -> Json<Value> {
             "Persist in-memory HNSW v2 vector indices to redb for instant cold-boot recovery",
             "200",
         ),
+        (
+            "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
+            "post",
+            "Cluster & Raft",
+            "Publish an event with automatic follower-to-leader HTTP forwarding",
+            "202",
+        ),
     ];
     for (p, m, tag, summary, status) in ops {
         add_op(&mut paths, p, m, tag, summary, status);

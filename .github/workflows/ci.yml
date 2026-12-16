@@ -75,6 +75,7 @@ jobs:
           python3 -m py_compile sdks/python/chaski/client.py sdks/python/chaski/__init__.py
           python3 -m py_compile examples/edaa-support-triage/run_triage_demo.py
           python3 -m py_compile examples/chaskidb-zero-trust-rag/run_demo.py
+          python3 -m py_compile examples/adapters/langgraph_chaski_adapter.py examples/adapters/crewai_chaski_adapter.py examples/adapters/openai_agents_mcp_adapter.py
 
       - uses: actions/setup-node@v4
         with:
