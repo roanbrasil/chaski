@@ -16,6 +16,7 @@ pub mod eip_http;
 pub mod eval_http;
 pub mod gather_http;
 pub mod grpc;
+pub mod gulli_http;
 pub mod http;
 pub mod inbox_http;
 pub mod ingest_http;
@@ -308,6 +309,10 @@ where
             wiretaps,
             splitters,
             priority_queues,
+        ))
+        .merge(gulli_http::build_gulli_router(
+            Arc::clone(&broker_for_task),
+            Arc::clone(&chaskidb),
         ))
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
