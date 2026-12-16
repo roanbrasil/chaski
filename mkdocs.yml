@@ -71,6 +71,7 @@ nav:
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md
+      - Framework Adapters: guides/framework-adapters.md
       - Embedded Web Console: guides/web-console.md
   - Diagrams Gallery: diagrams.md
   - Architecture & Benchmarks:

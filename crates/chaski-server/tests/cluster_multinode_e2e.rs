@@ -222,6 +222,61 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2].payload, Bytes::from_static(br#"{"order":3}"#));
 
+    // 4. Follower -> Leader write forwarding: create stream on Leader (Node 2), publish via Follower (Node 3)
+    assert_eq!(
+        client
+            .post(format!("{url2}/admin/v1/streams"))
+            .json(&serde_json::json!({
+                "namespace": "default",
+                "name": "forwarded.orders",
+                "partitions": 1,
+                "schemaless": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let fwd_resp = client
+        .post(format!(
+            "{url3}/admin/v1/cluster/forward/streams/default/forwarded.orders/events"
+        ))
+        .json(&serde_json::json!({
+            "event_type": "order.forwarded",
+            "partition_key": "ord-99",
+            "payload": { "order": 99 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fwd_resp.status().as_u16(), 202);
+    assert_eq!(
+        fwd_resp
+            .headers()
+            .get("x-chaski-forwarded-to-leader")
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    let fwd_body: Value = fwd_resp.json().await.unwrap();
+    assert_eq!(fwd_body["forwarded"], true);
+    assert_eq!(fwd_body["leader_id"], 2);
+
+    // Verify event landed on Leader (Node 2)
+    let leader_events: Value = client
+        .get(format!(
+            "{url2}/v1/namespaces/default/streams/forwarded.orders/events"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(leader_events["events"].as_array().unwrap().len(), 1);
+    assert_eq!(leader_events["events"][0]["payload"]["order"], 99);
+
     let _ = tx1.send(());
     let _ = tx2.send(());
     let _ = tx3.send(());
