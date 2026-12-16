@@ -16,6 +16,7 @@ use chaski_core::{
     Broker, BrokerError, ExecutionJournal, build_causation_graph, causation_graph_to_otlp_json,
     diff_event_traces, export_stream_ndjson, inspect_dlq, now_ns, redrive_dlq, replay_stream,
 };
+use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::AiGateway;
 use chaski_gateway_mcp::McpGateway;
@@ -32,6 +33,7 @@ struct ObsState {
     ai_gateway: Arc<AiGateway>,
     mcp_gateway: Arc<McpGateway>,
     a2a_gateway: Arc<A2aGateway>,
+    chaskidb: Arc<ChaskiDb>,
     started_at: Instant,
 }
 
@@ -45,6 +47,7 @@ pub fn build_obs_router(
     ai_gateway: Arc<AiGateway>,
     mcp_gateway: Arc<McpGateway>,
     a2a_gateway: Arc<A2aGateway>,
+    chaskidb: Arc<ChaskiDb>,
 ) -> Router {
     let state = ObsState {
         broker,
@@ -54,6 +57,7 @@ pub fn build_obs_router(
         ai_gateway,
         mcp_gateway,
         a2a_gateway,
+        chaskidb,
         started_at: Instant::now(),
     };
 
@@ -192,6 +196,9 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
         "chaski_a2a_federated_agents_total {}",
         a2a.federated_agents
     );
+
+    let db_metrics = state.chaskidb.prometheus_metrics().await;
+    out.push_str(&db_metrics);
 
     (
         StatusCode::OK,
