@@ -20,6 +20,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
 use crate::rbac::matches_glob;
+use crate::store::SecurityStore;
+
+const STORE_KEY_RECORDS: &str = "provenance.keys";
+const STORE_KEY_REQUIRE_SIGNED: &str = "provenance.require_signed";
 
 /// Envelope header carrying the signing agent or principal ID.
 pub const SIGNER_HEADER: &str = "chaski_signer";
@@ -214,6 +218,7 @@ pub fn sign_delegation_link(
 pub struct ProvenanceEngine {
     keys: Arc<RwLock<HashMap<String, (AgentPublicKeyRecord, PublicKey)>>>,
     require_signed: Arc<AtomicBool>,
+    store: Option<Arc<SecurityStore>>,
 }
 
 impl ProvenanceEngine {
@@ -223,9 +228,33 @@ impl ProvenanceEngine {
         Self::default()
     }
 
+    /// Creates a [`ProvenanceEngine`] backed by `store`, restoring all keys and policy on boot.
+    #[must_use]
+    pub fn with_store(store: Arc<SecurityStore>) -> Self {
+        let mut map = HashMap::new();
+        if let Some(records) = store.get_json::<Vec<AgentPublicKeyRecord>>(STORE_KEY_RECORDS) {
+            for rec in records {
+                if let Ok(vk) = decode_verifying_key(&rec.public_key_b64) {
+                    map.insert(rec.agent_id.clone(), (rec, vk));
+                }
+            }
+        }
+        let require = store
+            .get_json::<bool>(STORE_KEY_REQUIRE_SIGNED)
+            .unwrap_or(false);
+        Self {
+            keys: Arc::new(RwLock::new(map)),
+            require_signed: Arc::new(AtomicBool::new(require)),
+            store: Some(store),
+        }
+    }
+
     /// Toggles whether unsigned events must be rejected (`true`) or allowed (`false`).
     pub fn set_require_signed(&self, require: bool) {
         self.require_signed.store(require, Ordering::SeqCst);
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_REQUIRE_SIGNED, &require);
+        }
     }
 
     /// Returns whether unsigned events are rejected.
@@ -258,18 +287,32 @@ impl ProvenanceEngine {
             registered_at_ns: now_ns(),
             revoked: false,
         };
-        self.keys
-            .write()
-            .await
-            .insert(agent_id, (record.clone(), verifying_key));
+        let snapshot: Vec<AgentPublicKeyRecord> = {
+            let mut guard = self.keys.write().await;
+            guard.insert(agent_id, (record.clone(), verifying_key));
+            guard.values().map(|(r, _)| r.clone()).collect()
+        };
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_RECORDS, &snapshot);
+        }
         Ok(record)
     }
 
     /// Marks an agent's registered public key as revoked.
     pub async fn revoke_key(&self, agent_id: &str) -> bool {
-        let mut guard = self.keys.write().await;
-        if let Some((rec, _)) = guard.get_mut(agent_id) {
-            rec.revoked = true;
+        let snapshot = {
+            let mut guard = self.keys.write().await;
+            if let Some((rec, _)) = guard.get_mut(agent_id) {
+                rec.revoked = true;
+                Some(guard.values().map(|(r, _)| r.clone()).collect::<Vec<_>>())
+            } else {
+                None
+            }
+        };
+        if let Some(records) = snapshot {
+            if let Some(store) = &self.store {
+                let _ = store.put_json(STORE_KEY_RECORDS, &records);
+            }
             true
         } else {
             false

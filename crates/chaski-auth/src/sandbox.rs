@@ -13,6 +13,9 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::rbac::matches_glob;
+use crate::store::SecurityStore;
+
+const STORE_KEY_POLICIES: &str = "sandbox.policies";
 
 /// Comparison operator for a [`ParamPredicate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +146,7 @@ type CallWindowMap = HashMap<(String, String), VecDeque<i64>>;
 pub struct ToolSandboxEngine {
     policies: Arc<RwLock<HashMap<String, ToolSandboxPolicy>>>,
     call_windows: Arc<RwLock<CallWindowMap>>,
+    store: Option<Arc<SecurityStore>>,
 }
 
 const ONE_MINUTE_NS: i64 = 60_000_000_000;
@@ -154,18 +158,44 @@ impl ToolSandboxEngine {
         Self::default()
     }
 
+    /// Creates a durable [`ToolSandboxEngine`] backed by `store`, restoring all policies on boot.
+    #[must_use]
+    pub fn with_store(store: Arc<SecurityStore>) -> Self {
+        let policies = store
+            .get_json::<HashMap<String, ToolSandboxPolicy>>(STORE_KEY_POLICIES)
+            .unwrap_or_default();
+        Self {
+            policies: Arc::new(RwLock::new(policies)),
+            call_windows: Arc::new(RwLock::new(HashMap::new())),
+            store: Some(store),
+        }
+    }
+
     /// Inserts or updates a [`ToolSandboxPolicy`].
     pub async fn upsert_policy(&self, policy: ToolSandboxPolicy) -> ToolSandboxPolicy {
-        self.policies
-            .write()
-            .await
-            .insert(policy.id.clone(), policy.clone());
+        let snapshot = {
+            let mut guard = self.policies.write().await;
+            guard.insert(policy.id.clone(), policy.clone());
+            self.store.is_some().then(|| guard.clone())
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_POLICIES, &snap);
+        }
         policy
     }
 
     /// Deletes a policy by ID.
     pub async fn delete_policy(&self, id: &str) -> bool {
-        self.policies.write().await.remove(id).is_some()
+        let (removed, snapshot) = {
+            let mut guard = self.policies.write().await;
+            let removed = guard.remove(id).is_some();
+            let snap = (removed && self.store.is_some()).then(|| guard.clone());
+            (removed, snap)
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_POLICIES, &snap);
+        }
+        removed
     }
 
     /// Lists all configured tool sandbox policies sorted by ID.

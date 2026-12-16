@@ -193,7 +193,11 @@ where
         Arc::clone(&agent_registry),
         Arc::clone(&task_manager),
     ));
-    let security = Arc::new(SecurityManager::new(Arc::clone(&broker), false));
+    let security = Arc::new(SecurityManager::open(
+        Arc::clone(&broker),
+        false,
+        &config.data_dir.join("security.redb"),
+    )?);
     let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
     let (raft_node, raft_transport) = if cluster.peers.is_empty() {
         let node = Arc::new(RaftNode::new(

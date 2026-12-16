@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 
+use crate::store::SecurityStore;
+
+const STORE_KEY_KEK: &str = "privacy.kek_b64";
+const STORE_KEY_SUBJECTS: &str = "privacy.subjects";
+
 /// Ciphertext envelope marker key embedded in encrypted non-string JSON fields.
 pub const ENVELOPE_MARKER: &str = "$chaski_enc";
 /// Compact string prefix for encrypted string PII fields (preserves JSON Schema `"type": "string"`).
@@ -51,7 +56,7 @@ pub struct SubjectKeyStatus {
     pub shredded_at_ns: Option<i64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredSubjectDek {
     status: SubjectKeyStatus,
     wrapped_dek: Vec<u8>,
@@ -89,6 +94,7 @@ pub enum PrivacyError {
 pub struct PrivacyEngine {
     kek: [u8; 32],
     subjects: Arc<RwLock<HashMap<String, StoredSubjectDek>>>,
+    store: Option<Arc<SecurityStore>>,
 }
 
 impl Default for PrivacyEngine {
@@ -113,12 +119,47 @@ impl PrivacyEngine {
         Self::with_kek(kek)
     }
 
+    /// Creates a durable [`PrivacyEngine`] backed by `store`.
+    ///
+    /// Restores the Master KEK (or persists a newly generated one when `CHASKI_MASTER_KEK_B64`
+    /// is not set) and all per-subject wrapped DEKs / crypto-shredded tombstones across restarts.
+    #[must_use]
+    pub fn with_store(store: Arc<SecurityStore>) -> Self {
+        let kek = if let Ok(raw_b64) = std::env::var("CHASKI_MASTER_KEK_B64")
+            && let Ok(bytes) = B64.decode(raw_b64.trim())
+            && let Ok(env_kek) = <[u8; 32]>::try_from(bytes)
+        {
+            env_kek
+        } else if let Some(saved_b64) = store.get_json::<String>(STORE_KEY_KEK)
+            && let Ok(bytes) = B64.decode(saved_b64.trim())
+            && let Ok(saved_kek) = <[u8; 32]>::try_from(bytes)
+        {
+            saved_kek
+        } else {
+            let mut fresh = [0u8; 32];
+            OsRng.fill_bytes(&mut fresh);
+            let _ = store.put_json(STORE_KEY_KEK, &B64.encode(fresh));
+            fresh
+        };
+
+        let subjects = store
+            .get_json::<HashMap<String, StoredSubjectDek>>(STORE_KEY_SUBJECTS)
+            .unwrap_or_default();
+
+        Self {
+            kek,
+            subjects: Arc::new(RwLock::new(subjects)),
+            store: Some(store),
+        }
+    }
+
     /// Creates a [`PrivacyEngine`] with an explicit 256-bit Master KEK (useful for tests/KMS).
     #[must_use]
     pub fn with_kek(kek: [u8; 32]) -> Self {
         Self {
             kek,
             subjects: Arc::new(RwLock::new(HashMap::new())),
+            store: None,
         }
     }
 
@@ -140,32 +181,39 @@ impl PrivacyEngine {
     /// Returns the updated [`SubjectKeyStatus`] (idempotent if already shredded or unknown).
     pub async fn shred_subject_key(&self, subject_id: &str) -> SubjectKeyStatus {
         let now = now_ns();
-        let mut guard = self.subjects.write().await;
-        if let Some(entry) = guard.get_mut(subject_id) {
-            entry.wrapped_dek.fill(0);
-            entry.wrapped_dek.clear();
-            entry.wrap_nonce = [0u8; 12];
-            entry.status.shredded = true;
-            entry.status.shredded_at_ns = Some(now);
-            entry.status.clone()
-        } else {
-            let status = SubjectKeyStatus {
-                subject_id: subject_id.to_owned(),
-                algorithm: "AES-256-GCM".to_owned(),
-                created_at_ns: now,
-                shredded: true,
-                shredded_at_ns: Some(now),
+        let (status, snapshot) = {
+            let mut guard = self.subjects.write().await;
+            let status = if let Some(entry) = guard.get_mut(subject_id) {
+                entry.wrapped_dek.fill(0);
+                entry.wrapped_dek.clear();
+                entry.wrap_nonce = [0u8; 12];
+                entry.status.shredded = true;
+                entry.status.shredded_at_ns = Some(now);
+                entry.status.clone()
+            } else {
+                let status = SubjectKeyStatus {
+                    subject_id: subject_id.to_owned(),
+                    algorithm: "AES-256-GCM".to_owned(),
+                    created_at_ns: now,
+                    shredded: true,
+                    shredded_at_ns: Some(now),
+                };
+                guard.insert(
+                    subject_id.to_owned(),
+                    StoredSubjectDek {
+                        status: status.clone(),
+                        wrapped_dek: Vec::new(),
+                        wrap_nonce: [0u8; 12],
+                    },
+                );
+                status
             };
-            guard.insert(
-                subject_id.to_owned(),
-                StoredSubjectDek {
-                    status: status.clone(),
-                    wrapped_dek: Vec::new(),
-                    wrap_nonce: [0u8; 12],
-                },
-            );
-            status
+            (status, self.store.is_some().then(|| guard.clone()))
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_SUBJECTS, &snap);
         }
+        status
     }
 
     /// Envelope-encrypts the specified dot-separated `pii_fields` in `payload` using
@@ -386,14 +434,20 @@ impl PrivacyEngine {
             wrap_nonce,
         };
 
-        let mut guard = self.subjects.write().await;
-        if let Some(existing) = guard.get(subject_id) {
-            if existing.status.shredded {
-                return Err(PrivacyError::SubjectShredded(subject_id.to_owned()));
+        let snapshot = {
+            let mut guard = self.subjects.write().await;
+            if let Some(existing) = guard.get(subject_id) {
+                if existing.status.shredded {
+                    return Err(PrivacyError::SubjectShredded(subject_id.to_owned()));
+                }
+                return self.unwrap_dek_bytes(subject_id, existing);
             }
-            return self.unwrap_dek_bytes(subject_id, existing);
+            guard.insert(subject_id.to_owned(), entry);
+            self.store.is_some().then(|| guard.clone())
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_SUBJECTS, &snap);
         }
-        guard.insert(subject_id.to_owned(), entry);
         Ok(dek)
     }
 
