@@ -20,6 +20,7 @@ pub mod manager;
 pub mod privacy;
 pub mod provenance;
 pub mod rbac;
+pub mod sandbox;
 
 pub use audit::{
     AuditChain, AuditEntry, AuditVerifyReport, GENESIS_HASH, SECURITY_AUDIT_STREAM,
@@ -57,4 +58,8 @@ pub use provenance::{
 };
 pub use rbac::{
     AclRule, Action, AuthzRequest, Effect, RbacEngine, filter_event_type, matches_glob,
+};
+pub use sandbox::{
+    ParamPredicate, PredicateAction, PredicateOp, ToolDecision, ToolEvaluationRequest,
+    ToolSandboxEngine, ToolSandboxPolicy,
 };

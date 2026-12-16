@@ -9,7 +9,8 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_auth::{
     AclRule, Action, AuthError, AuthzRequest, DataPlaneGuardrailPolicy, DelegationLink,
-    EgressPolicy, Principal, PrincipalKind, SecurityManager,
+    EgressPolicy, Principal, PrincipalKind, SecurityManager, ToolEvaluationRequest,
+    ToolSandboxPolicy,
 };
 use chaski_core::now_ns;
 use serde::Deserialize;
@@ -69,6 +70,18 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
         )
         .route("/v1/privacy/encrypt", post(encrypt_privacy_payload))
         .route("/v1/privacy/decrypt", post(decrypt_privacy_payload))
+        .route(
+            "/admin/v1/auth/sandbox/policies",
+            get(list_sandbox_policies).post(upsert_sandbox_policy),
+        )
+        .route(
+            "/admin/v1/auth/sandbox/policies/{id}",
+            delete(delete_sandbox_policy),
+        )
+        .route(
+            "/admin/v1/auth/sandbox/evaluate",
+            post(evaluate_sandbox_tool),
+        )
         .with_state(state)
 }
 
@@ -479,6 +492,48 @@ async fn decrypt_privacy_payload(
         "summary": summary,
         "payload": body.payload,
     }))
+}
+
+async fn list_sandbox_policies(State(state): State<AuthState>) -> Json<Value> {
+    let policies = state.security.sandbox().list_policies().await;
+    Json(json!({ "policies": policies }))
+}
+
+async fn upsert_sandbox_policy(
+    State(state): State<AuthState>,
+    Json(policy): Json<ToolSandboxPolicy>,
+) -> Result<(StatusCode, Json<Value>), Response> {
+    if policy.id.trim().is_empty() || policy.agent_pattern.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "id and agent_pattern must not be empty" })),
+        )
+            .into_response());
+    }
+    let saved = state.security.sandbox().upsert_policy(policy).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(saved).unwrap_or_default()),
+    ))
+}
+
+async fn delete_sandbox_policy(
+    State(state): State<AuthState>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    if state.security.sandbox().delete_policy(&id).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+async fn evaluate_sandbox_tool(
+    State(state): State<AuthState>,
+    Json(req): Json<ToolEvaluationRequest>,
+) -> Json<Value> {
+    let decision = state.security.evaluate_tool_call(&req).await;
+    Json(serde_json::to_value(decision).unwrap_or_default())
 }
 
 struct AuthHttpError(AuthError);

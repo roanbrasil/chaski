@@ -351,7 +351,8 @@ where
         .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
         .merge(mcp_http::build_mcp_router(
             Arc::clone(&mcp_for_task),
-            sec_for_task.egress(),
+            Arc::clone(&sec_for_task),
+            Arc::clone(&tasks_for_task),
         ))
         .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
         .merge(discovery_http::build_discovery_router(
