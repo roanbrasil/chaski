@@ -1,28 +1,57 @@
+{{- if not (has .Values.version (list "default" "lightweight")) }}
+{{- fail "version must be default or lightweight" }}
+{{- end }}
+{{- if ne (int .Values.replicaCount) 1 }}
+{{- fail "Standalone storage requires one replica. Multiple independent brokers do not replicate events." }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: {{ .Release.Name }}-chaski
   labels:
     app.kubernetes.io/name: chaski
+    app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   serviceName: {{ .Release.Name }}-chaski
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
       app.kubernetes.io/name: chaski
+      app.kubernetes.io/instance: {{ .Release.Name }}
   template:
     metadata:
       labels:
         app.kubernetes.io/name: chaski
+        app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "{{ .Values.service.httpPort }}"
         prometheus.io/path: "/metrics"
     spec:
+      securityContext:
+        fsGroup: 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if not .Values.persistence.enabled }}
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- end }}
       containers:
         - name: chaski
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: CHASKI_VERSION
+              value: {{ .Values.version | quote }}
+          args: ["server", "--data-dir", "/var/lib/chaski", "--grpc-addr", "0.0.0.0:{{ .Values.service.grpcPort }}", "--http-addr", "0.0.0.0:{{ .Values.service.httpPort }}"]
           ports:
             - name: grpc
               containerPort: {{ .Values.service.grpcPort }}

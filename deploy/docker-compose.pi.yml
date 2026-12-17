@@ -1,0 +1,21 @@
+services:
+  chaski:
+    image: ${CHASKI_IMAGE:-chaski:arm64}
+    platform: linux/arm64
+    restart: unless-stopped
+    environment:
+      CHASKI_VERSION: ${CHASKI_VERSION:-default}
+    ports:
+      - "127.0.0.1:8090:8080"
+      - "127.0.0.1:50051:50051"
+    volumes:
+      - data:/var/lib/chaski
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  data:

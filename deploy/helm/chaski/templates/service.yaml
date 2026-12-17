@@ -4,10 +4,12 @@ metadata:
   name: {{ .Release.Name }}-chaski
   labels:
     app.kubernetes.io/name: chaski
+    app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   type: {{ .Values.service.type }}
   selector:
     app.kubernetes.io/name: chaski
+    app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
     - name: grpc
       port: {{ .Values.service.grpcPort }}

@@ -1,0 +1,12 @@
+.git
+.github
+**/node_modules
+**/target
+**/__pycache__
+**/.venv
+**/.env*
+**/*.pem
+**/*.key
+**/data
+**/*.redb
+site

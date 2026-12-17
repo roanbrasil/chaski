@@ -38,6 +38,12 @@ struct AppState {
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
     security: Arc<SecurityManager>,
+    extensions: Option<Extensions>,
+    started_at: Instant,
+}
+
+#[derive(Clone)]
+struct Extensions {
     pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
@@ -45,7 +51,6 @@ struct AppState {
     connectors: Arc<ConnectorEngine>,
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
-    started_at: Instant,
 }
 
 /// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
@@ -62,20 +67,38 @@ pub fn build_router(
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
 ) -> Router {
-    let state = AppState {
+    broker_router(AppState {
         broker,
         schema_registry,
         security,
-        pipes,
-        windows,
-        reflection,
-        webhooks,
-        connectors,
-        wiretaps,
-        splitters,
+        extensions: Some(Extensions {
+            pipes,
+            windows,
+            reflection,
+            webhooks,
+            connectors,
+            wiretaps,
+            splitters,
+        }),
         started_at: Instant::now(),
-    };
+    })
+}
 
+pub(crate) fn lightweight(
+    broker: Arc<Broker>,
+    schema_registry: Arc<SchemaRegistry>,
+    security: Arc<SecurityManager>,
+) -> Router {
+    broker_router(AppState {
+        broker,
+        schema_registry,
+        security,
+        extensions: None,
+        started_at: Instant::now(),
+    })
+}
+
+fn broker_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(healthz))
@@ -134,6 +157,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<serde_json::Valu
     Ok(Json(serde_json::json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
+        "profile": if state.extensions.is_some() {"default"} else {"lightweight"},
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "total_streams": streams.len(),
         "total_messages": total_messages,
@@ -597,10 +621,11 @@ async fn publish_event(
         Ok(out) => out,
         Err(BrokerError::SchemaValidation(msg)) => {
             let expected_schema = resolve_expected_schema(&state.schema_registry, &ns, &stream);
-            if let Ok(Some(outcome)) = state
-                .reflection
-                .handle_validation_failure(&ns, &stream, &env, &msg, expected_schema)
-                .await
+            if let Some(ext) = &state.extensions
+                && let Ok(Some(outcome)) = ext
+                    .reflection
+                    .handle_validation_failure(&ns, &stream, &env, &msg, expected_schema)
+                    .await
             {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -615,18 +640,17 @@ async fn publish_event(
         }
         Err(e) => return Err(HttpError(e).into_response()),
     };
-    if !out.deduplicated {
+    if !out.deduplicated
+        && let Some(ext) = &state.extensions
+    {
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
-        let _ = state.pipes.route_event(&ns, &stream, &routed_env).await;
-        let _ = state.windows.ingest_event(&ns, &stream, &routed_env).await;
-        state
-            .webhooks
-            .dispatch_event(&ns, &stream, &routed_env)
-            .await;
-        state.connectors.on_event(&ns, &stream, &routed_env).await;
-        state.wiretaps.tap_event(&ns, &stream, &routed_env).await;
-        state.splitters.split_event(&ns, &stream, &routed_env).await;
+        let _ = ext.pipes.route_event(&ns, &stream, &routed_env).await;
+        let _ = ext.windows.ingest_event(&ns, &stream, &routed_env).await;
+        ext.webhooks.dispatch_event(&ns, &stream, &routed_env).await;
+        ext.connectors.on_event(&ns, &stream, &routed_env).await;
+        ext.wiretaps.tap_event(&ns, &stream, &routed_env).await;
+        ext.splitters.split_event(&ns, &stream, &routed_env).await;
     }
     Ok((
         StatusCode::ACCEPTED,

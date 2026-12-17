@@ -1,21 +1,20 @@
 services:
   chaski:
     build: .
-    container_name: chaski-broker
     ports:
-      - "50051:50051" # gRPC BrokerService & AdminService
-      - "8080:8080"   # HTTP/SSE/WS, Schema Registry, AI/MCP/A2A Gateways, Web Console (/ui), /metrics
+      - "127.0.0.1:${CHASKI_GRPC_PORT:-50051}:50051" # gRPC BrokerService & AdminService
+      - "127.0.0.1:${CHASKI_HTTP_PORT:-8080}:8080"   # HTTP/SSE/WS, Schema Registry, AI/MCP/A2A Gateways, Web Console (/ui), /metrics
     volumes:
       - chaski_data:/var/lib/chaski
     environment:
       RUST_LOG: info
+      CHASKI_VERSION: ${CHASKI_VERSION:-default}
     restart: unless-stopped
 
   prometheus:
     image: prom/prometheus:v3.2.1
-    container_name: chaski-prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     depends_on:

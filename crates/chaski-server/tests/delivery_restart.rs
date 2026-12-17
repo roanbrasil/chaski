@@ -18,9 +18,6 @@ impl Drop for Server {
         let _ = self.0.wait();
     }
 }
-async fn start(dir: &Path) -> (Server, String, ChaskiClient) {
-    start_with(dir, &[]).await
-}
 async fn start_with(dir: &Path, options: &[(&str, &str)]) -> (Server, String, ChaskiClient) {
     let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
     let (h, g) = (listen(), listen());
@@ -84,9 +81,31 @@ async fn seed(http: &reqwest::Client, base: &str) -> String {
 
 #[tokio::test]
 async fn kill_before_ack_redelivers_and_preserves_offsets() {
+    verify_recovery(&[]).await;
+}
+
+#[tokio::test]
+async fn lightweight_queue_recovers_without_agent_services() {
+    verify_recovery(&[("CHASKI_VERSION", "lightweight")]).await;
+}
+
+async fn verify_recovery(options: &[(&str, &str)]) {
     let dir = tempfile::tempdir().unwrap();
-    let (server, base, mut client) = start(dir.path()).await;
+    let (server, base, mut client) = start_with(dir.path(), options).await;
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    if !options.is_empty() {
+        for name in ["chaskidb.redb", "state.redb", "raft", "inbox.redb"] {
+            assert!(!dir.path().join(name).exists());
+        }
+        assert_eq!(
+            http.get(format!("{base}/admin/v1/ai/stats"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
     let resource = seed(&http, &base).await;
     let mut sub = client
         .subscribe("default", "orders", "billing", StartPosition::Earliest)
@@ -109,7 +128,7 @@ async fn kill_before_ack_redelivers_and_preserves_offsets() {
         400
     );
     drop(server);
-    let (server, base, mut client) = start(dir.path()).await;
+    let (server, base, mut client) = start_with(dir.path(), options).await;
     let mut resumed = client
         .subscribe("default", "orders", "billing", StartPosition::Latest)
         .await
@@ -151,7 +170,7 @@ async fn kill_before_ack_redelivers_and_preserves_offsets() {
         }
     }
     drop(server);
-    let (_server, base, _client) = start(dir.path()).await;
+    let (_server, base, _client) = start_with(dir.path(), options).await;
     let url = format!("{base}/admin/v1/streams/default/orders/consumers");
     let body = http
         .get(&url)
@@ -428,4 +447,48 @@ async fn check_scopes(server: &Server, wt: &str, rt: &str) {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn lightweight_toml_backpressure() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("server.toml"), "version = \"lightweight\"").unwrap();
+    let (_server, _, mut client) =
+        start_with(dir.path(), &[("CHASKI_CONFIG", "server.toml")]).await;
+    client
+        .create_stream("default", "work", 1, true)
+        .await
+        .unwrap();
+    for payload in ["one", "two"] {
+        client
+            .publish_payload("default", "work", "task", "", payload)
+            .await
+            .unwrap();
+    }
+    let mut sub = client
+        .subscribe("default", "work", "workers", StartPosition::Earliest)
+        .await
+        .unwrap();
+    let first = timeout(Duration::from_secs(3), sub.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(250), sub.message())
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .ack("default", "work", "workers", first.delivery_id)
+            .await
+            .unwrap()
+    );
+    let next = timeout(Duration::from_secs(3), sub.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.sequence, first.sequence + 1);
 }

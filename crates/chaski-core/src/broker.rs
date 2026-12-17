@@ -131,6 +131,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    lightweight: bool,
     log: Arc<EmbeddedLogStore>,
     meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
@@ -155,10 +156,23 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] if storage initialization fails.
     pub fn open(data_dir: impl AsRef<Path>) -> BrokerResult<Arc<Self>> {
+        Self::open_profile(data_dir, false)
+    }
+
+    /// Open a local queue with one outstanding delivery per durable subscriber.
+    ///
+    /// # Errors
+    /// Returns a storage error if opening the data directory fails.
+    pub fn open_lightweight(data_dir: impl AsRef<Path>) -> BrokerResult<Arc<Self>> {
+        Self::open_profile(data_dir, true)
+    }
+
+    fn open_profile(data_dir: impl AsRef<Path>, lightweight: bool) -> BrokerResult<Arc<Self>> {
         let log = Arc::new(EmbeddedLogStore::open(&data_dir)?);
         let meta = Arc::new(MetaStore::open(&data_dir.as_ref().join("meta.redb"))?);
 
         let broker = Arc::new(Self {
+            lightweight,
             log,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -823,7 +837,9 @@ impl Broker {
         if opts.consumer_id.is_empty() {
             opts.consumer_id = format!("consumer-{}", Uuid::now_v7());
         }
-        if opts.max_in_flight == 0 {
+        if self.lightweight {
+            opts.max_in_flight = 1;
+        } else if opts.max_in_flight == 0 {
             opts.max_in_flight = 64;
         }
         if opts.visibility_timeout_ms == 0 {
@@ -1217,6 +1233,13 @@ impl Broker {
     ) -> BrokerResult<bool> {
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = self.meta.remove_in_flight(&id, group, delivery_id)?;
+        if removed.is_some()
+            && self.lightweight
+            && let Ok(map) = self.notifiers.try_read()
+            && let Some(tx) = map.get(&id)
+        {
+            let _ = tx.send(LiveEvent);
+        }
         Ok(removed.is_some())
     }
 

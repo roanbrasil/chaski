@@ -148,6 +148,8 @@ deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit &
 
 ## Documentation
 
+- [Lightweight, Docker, Kubernetes, ARM64 e benchmark](docs/guides/runtime.md)
+
 - [Exemplos por menu, avaliação e custos](docs/guides/samples.md) · [Permissões e criptografia](docs/guides/stream-access.md) · [Governança](docs/guides/schema-governance.md)
 
 - **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://roanbrasil.dev/chaski/)**
