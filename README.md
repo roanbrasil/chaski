@@ -156,3 +156,5 @@ deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit &
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 [Operational changes, verification and limitations](RELIABILITY.md)
+
+[AI priorities and evaluation criteria](AI-STRATEGY.md)
