@@ -94,3 +94,5 @@ Teste local de referência em Docker AMD64, cliente e broker em build de desenvo
 | lightweight | 6,33 / 10,39 / 15,05 | 9,65 / 14,91 / 18,92 | 5,45 / 9,43 / 12,69 | 57,05 |
 
 Uma amostra do perfil leve levou cerca de 1 segundo até o recebimento. Antes de ativar TCP_NODELAY a mediana de recebimento era 46,52 ms no completo e 47,01 ms no leve. Houve compilação concorrente na máquina. Esses resultados são de uma rodada por perfil, servem para investigar regressões e não estimam capacidade máxima, desempenho do Pi ou latência de quórum. Repita com o mesmo hardware e política de disco, registrando também piores casos e falhas.
+
+Consulte também os [benchmarks de armazenamento e contexto](../benchmarks/latency.md).

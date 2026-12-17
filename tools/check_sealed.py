@@ -52,7 +52,8 @@ def run(cmd, env, cwd, url):
         proc.wait()
 
 
-def test(path):
+@contextmanager
+def vault_roles(path):
     vault = addr()
     root = secrets.token_urlsafe(32)
     base = "http://" + vault
@@ -95,6 +96,11 @@ def test(path):
 
         writer = role("writer", "keys", "read")
         reader = role("reader", "decrypt", "update")
+        yield writer, reader, create
+
+
+def test(path):
+    with vault_roles(path) as (writer, reader, create):
         admin_token = secrets.token_urlsafe(32)
         http = addr()
         broker = "http://" + http

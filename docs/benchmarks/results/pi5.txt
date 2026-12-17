@@ -1,0 +1,8 @@
+stream=bench-1797541901573880556 n=1000 bytes=1024 warmup=50 fsync=interval sequential_msg_s=27.90
+publish_us p50=12008 p95=16309 p99=17952 max=28399
+publish_to_receive_us p50=26898 p95=30064 p99=33690 max=62129
+ack_us p50=8754 p95=12765 p99=14512 max=63136
+stream=bench-1797541946412179230 n=1000 bytes=1024 warmup=50 fsync=interval sequential_msg_s=27.92
+publish_us p50=11886 p95=15916 p99=17575 max=21986
+publish_to_receive_us p50=26752 p95=30186 p99=33326 max=56500
+ack_us p50=8802 p95=13029 p99=14495 max=84017

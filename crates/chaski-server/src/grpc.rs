@@ -256,12 +256,14 @@ impl BrokerService for GrpcBrokerService {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
-                        let _ = broker.ack(
-                            &ack.namespace,
-                            &ack.stream,
-                            &ack.consumer_group,
-                            &ack.delivery_id,
-                        );
+                        let _ = broker
+                            .ack_async(
+                                &ack.namespace,
+                                &ack.stream,
+                                &ack.consumer_group,
+                                &ack.delivery_id,
+                            )
+                            .await;
                     }
                     Some(v1::client_control::Control::Nack(nack)) => {
                         if let Err(err) = check_consume(
@@ -306,12 +308,13 @@ impl BrokerService for GrpcBrokerService {
         )?;
         let acknowledged = self
             .broker
-            .ack(
+            .ack_async(
                 &req.namespace,
                 &req.stream,
                 &req.consumer_group,
                 &req.delivery_id,
             )
+            .await
             .map_err(map_broker_err)?;
         Ok(Response::new(AckResponse { acknowledged }))
     }

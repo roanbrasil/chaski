@@ -1,5 +1,7 @@
 # CHASKI — Event-Driven Agentic Architecture Runtime
 
+[Revisão de arquitetura por capítulo e critérios de alta disponibilidade](design/edaa-review.md)
+
 <p align="center">
   <img src="assets/logo.jpg" alt="Chaski Logo" width="160" style="border-radius: 14px;" />
 </p>
@@ -15,7 +17,7 @@ No JVM, no ZooKeeper, no external vector DB, and no brittle point-to-point RPC m
 ```mermaid
 flowchart LR
     Agents["AI Agents (Python / TS / Rust / MCP / A2A)"] -->|HTTP / gRPC / SSE / WS| Ingress["Zero-Trust Ingress\nRBAC • Ed25519 • Guardrails • PII AES-GCM"]
-    Ingress --> Log["Durable Segmented Log\nPartitions • Consumer Groups • Raft"]
+    Ingress --> Log["Durable Segmented Log\nPartitions • Consumer Groups"]
     Log --> Routing["Event Routing & EIP\nPipes • Wire Tap • Splitter • Priority • Windows"]
     Log --> Orchestration["Agentic Orchestration\nDAGs • Sagas • Scatter-Gather • Goals • HITL"]
     Log --> Connect["Chaski Connect\nStreaming RAG • Stream-Graph Join • Iceberg/Lance"]

@@ -131,6 +131,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
     log: Arc<EmbeddedLogStore>,
     meta: Arc<MetaStore>,
@@ -172,6 +173,7 @@ impl Broker {
         let meta = Arc::new(MetaStore::open(&data_dir.as_ref().join("meta.redb"))?);
 
         let broker = Arc::new(Self {
+            commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
             log,
             meta,
@@ -647,16 +649,18 @@ impl Broker {
             .append(&id, partition, meta.config.fsync_policy, vec![record])
             .await?;
 
-        self.meta.put_idempotency(
-            &id,
-            &message_id,
-            &chaski_log::IdempotencyRecord {
-                partition,
-                sequence: receipt.first_sequence,
-                timestamp_ns: receipt.timestamp_ns,
-                payload_sha256,
-            },
-        )?;
+        self.commits
+            .publish(
+                &id,
+                &message_id,
+                &chaski_log::IdempotencyRecord {
+                    partition,
+                    sequence: receipt.first_sequence,
+                    timestamp_ns: receipt.timestamp_ns,
+                    payload_sha256,
+                },
+            )
+            .await?;
 
         self.notify_stream(&id).await;
 
@@ -1174,14 +1178,7 @@ impl Broker {
                             visible_at_ns: now_ns().saturating_add(vis_ns),
                         };
                         if !matches!(
-                            self.meta.dispatch(
-                                &id,
-                                &group,
-                                p,
-                                Some(cursor),
-                                rec.sequence,
-                                Some(&lease)
-                            ),
+                            self.commits.dispatch(&id, &group, cursor, &lease).await,
                             Ok(true)
                         ) {
                             break;
@@ -1219,6 +1216,25 @@ impl Broker {
     }
 
     // --- Ack / Nack / Consumer Groups ---
+
+    /// Queue an ACK for durable commit alongside concurrent operations.
+    ///
+    /// # Errors
+    /// Returns a metadata error if the transaction fails.
+    pub async fn ack_async(
+        &self,
+        namespace: &str,
+        stream: &str,
+        group: &str,
+        delivery_id: &str,
+    ) -> BrokerResult<bool> {
+        let id = StreamId::new(normalize_namespace(namespace), stream);
+        let removed = self.commits.ack(&id, group, delivery_id).await?;
+        if removed && self.lightweight {
+            self.notify_stream(&id).await;
+        }
+        Ok(removed)
+    }
 
     /// Acknowledges an in-flight delivery for a consumer group.
     ///

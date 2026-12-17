@@ -80,6 +80,8 @@ nav:
       - Embedded Web Console: guides/web-console.md
   - Diagrams Gallery: diagrams.md
   - Architecture & Benchmarks:
+      - Análise dos 15 capítulos de EDAA: design/edaa-review.md
+      - Latência, armazenamento e compressão: benchmarks/latency.md
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Phase 1 Benchmarks: benchmarks/phase-1.md

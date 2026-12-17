@@ -220,13 +220,8 @@ impl ObjectStore {
     /// # Errors
     /// Returns [`AgentError::Io`] on write failure.
     pub fn put(&self, data: &[u8]) -> AgentResult<String> {
-        let digest = Sha256::digest(data);
-        let mut hash = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut hash, "{b:02x}");
-        }
-        let path = self.object_path(&hash);
+        let hash = format!("{:x}", Sha256::digest(data));
+        let path = self.object_path(&hash)?;
         if !path.exists() {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -241,11 +236,19 @@ impl ObjectStore {
     /// # Errors
     /// Returns [`AgentError::ObjectNotFound`] if missing, or [`AgentError::Io`].
     pub fn get(&self, hash: &str) -> AgentResult<Bytes> {
-        let path = self.object_path(hash);
+        let path = self.object_path(hash)?;
         if !path.exists() {
             return Err(AgentError::ObjectNotFound(hash.to_owned()));
         }
-        Ok(Bytes::from(std::fs::read(&path)?))
+        let bytes = std::fs::read(&path)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != hash {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "object digest mismatch",
+            )
+            .into());
+        }
+        Ok(Bytes::from(bytes))
     }
 
     /// Deletes an object by `hash`. Returns `true` if it existed.
@@ -253,7 +256,7 @@ impl ObjectStore {
     /// # Errors
     /// Returns [`AgentError::Io`].
     pub fn delete(&self, hash: &str) -> AgentResult<bool> {
-        let path = self.object_path(hash);
+        let path = self.object_path(hash)?;
         if path.exists() {
             std::fs::remove_file(&path)?;
             Ok(true)
@@ -262,11 +265,16 @@ impl ObjectStore {
         }
     }
 
-    fn object_path(&self, hash: &str) -> PathBuf {
-        if hash.len() >= 4 {
-            self.root.join(&hash[0..2]).join(&hash[2..4]).join(hash)
-        } else {
-            self.root.join(hash)
+    fn object_path(&self, hash: &str) -> AgentResult<PathBuf> {
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(AgentError::InvalidArgument(
+                "expected a lowercase SHA-256 digest".into(),
+            ));
         }
+        Ok(self.root.join(&hash[..2]).join(&hash[2..4]).join(hash))
     }
 }

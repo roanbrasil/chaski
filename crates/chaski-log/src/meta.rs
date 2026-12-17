@@ -3,6 +3,8 @@
 //! Stores stream definitions, idempotency deduplication entries, consumer group
 //! cursors, in-flight leases, and delayed message schedules.
 
+pub mod batch;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
