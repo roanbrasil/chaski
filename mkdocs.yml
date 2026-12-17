@@ -68,6 +68,7 @@ nav:
   - Home: index.md
   - Guides:
       - Quickstart & SDKs: guides/quickstart.md
+      - Delivery and recovery (PT-BR): guides/delivery.md
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md

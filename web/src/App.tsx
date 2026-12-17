@@ -408,6 +408,10 @@ function StreamsView({
   // Create stream form
   const [newNs, setNewNs] = useState("default");
   const [newName, setNewName] = useState("");
+  const [days, setDays] = useState(0);
+  const [sizeMiB, setSizeMiB] = useState(0);
+  const [compact, setCompact] = useState(false);
+  const [sync, setSync] = useState(false);
   const [newParts, setNewParts] = useState(1);
   const [newSchemaless, setNewSchemaless] = useState(true);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -445,17 +449,27 @@ function StreamsView({
       })
       .catch(() => {});
 
-    void api
-      .listConsumers(selected.namespace, selected.name)
-      .then((res) => {
-        if (!cancelled) setConsumers(res.groups);
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [selected?.namespace, selected?.name]);
+
+  useEffect(() => {
+    setConsumers([]);
+    if (!selected || subTab !== "consumers") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const result = await api.listConsumers(selected.namespace, selected.name);
+        if (!cancelled) setConsumers(result.groups);
+      } catch (err) {
+        if (!cancelled) setStatusMsg({kind: "err", text: String(err)});
+      } finally {
+        if (!cancelled) timer = setTimeout(refresh, 5000);
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [selected?.namespace, selected?.name, subTab]);
 
   useEffect(() => {
     sseRef.current?.close();
@@ -509,7 +523,10 @@ function StreamsView({
         name: newName.trim(),
         partitions: Math.max(1, Number(newParts) || 1),
         schemaless: newSchemaless,
-        compaction_enabled: false,
+        compaction_enabled: compact,
+        retention_max_age_ms: days * 86400000,
+        retention_max_bytes: sizeMiB * 1048576,
+        sync_on_publish: sync,
       });
       setNewName("");
       setShowCreate(false);
@@ -598,6 +615,14 @@ function StreamsView({
               />
               Schemaless
             </label>
+            <label className="muted">Days (0 unlimited)
+              <input type="number" min={0} max={100000} value={days} onChange={e => setDays(Number(e.target.value))} />
+            </label>
+            <label className="muted">MiB per partition (0 unlimited)
+              <input type="number" min={0} max={1000000000} value={sizeMiB} onChange={e => setSizeMiB(Number(e.target.value))} />
+            </label>
+            <label><input type="checkbox" style={{width:"auto"}} checked={sync} onChange={e => setSync(e.target.checked)} /> Sync to disk on publish</label>
+            <label><input type="checkbox" style={{width:"auto"}} checked={compact} onChange={e => setCompact(e.target.checked)} /> Compact by key (empty values delete keys)</label>
             <button type="submit" className="btn btn-primary">
               Create
             </button>
@@ -859,6 +884,7 @@ function StreamsView({
                           <th>Group</th>
                           <th>In-Flight</th>
                           <th>Committed Offsets</th>
+                          <th title="End offset minus committed offset, including gaps">Lag by partition</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -867,6 +893,9 @@ function StreamsView({
                             <td className="mono">{g.group}</td>
                             <td className="mono">{g.in_flight_count}</td>
                             <td className="mono">{JSON.stringify(g.committed_offsets)}</td>
+                            <td className="mono">{Object.entries(g.lag_by_partition ?? {}).map(([p, lag]) =>
+                              <div key={p}>P{p} · {lag.toLocaleString()} behind</div>
+                            )}</td>
                           </tr>
                         ))}
                       </tbody>

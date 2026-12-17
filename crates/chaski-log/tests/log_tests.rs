@@ -257,3 +257,67 @@ proptest! {
         })?;
     }
 }
+
+#[tokio::test]
+async fn clean_idle_tails_without_reusing_offsets_after_restart() {
+    for mode in ["age", "size", "tombstone"] {
+        let dir = tempdir().unwrap();
+        let id = StreamId::new("demo", mode);
+        let store = EmbeddedLogStore::open(dir.path()).unwrap();
+        store
+            .append(
+                &id,
+                0,
+                FsyncPolicy::Always,
+                vec![make_record("x", "value", 1), make_record("x", "", 2)],
+            )
+            .await
+            .unwrap();
+        match mode {
+            "age" => store
+                .enforce_retention(&id, 0, 10_000_000, 1, 0)
+                .await
+                .unwrap(),
+            "size" => store
+                .enforce_retention(&id, 0, 10_000_000, 0, 64)
+                .await
+                .unwrap(),
+            _ => store.compact_by_key(&id, 0).await.unwrap(),
+        };
+        drop(store);
+        let store = EmbeddedLogStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.partition_stats(&id, 0).await.unwrap().message_count,
+            0
+        );
+        let receipt = store
+            .append(
+                &id,
+                0,
+                FsyncPolicy::Always,
+                vec![make_record("x", "new", 3)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.first_sequence, 3);
+    }
+}
+
+#[test]
+fn interrupted_swap_recovers_original_partition() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("p0000");
+    let mut log = chaski_log::PartitionLog::open(path.clone(), SegmentOptions::default()).unwrap();
+    log.append_batch(
+        0,
+        1,
+        FsyncPolicy::Always,
+        &[make_record("x", "original", 1)],
+    )
+    .unwrap();
+    drop(log);
+    std::fs::write(path.join(".chaski-backup"), []).unwrap();
+    std::fs::rename(&path, path.with_extension("chaski-previous")).unwrap();
+    let log = chaski_log::PartitionLog::open(path, SegmentOptions::default()).unwrap();
+    assert_eq!(log.read(1, 1, 1024).unwrap()[0].payload, "original");
+}

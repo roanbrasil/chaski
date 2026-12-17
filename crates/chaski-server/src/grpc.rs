@@ -125,7 +125,9 @@ impl BrokerService for GrpcBrokerService {
         let (tx, out_rx) = mpsc::channel(128);
 
         tokio::spawn(async move {
-            while let Some(delivery) = rx.recv().await {
+            while let Some(delivery) =
+                tokio::select! { () = tx.closed() => None, delivery=rx.recv()=>delivery }
+            {
                 if tx.send(Ok(delivery)).await.is_err() {
                     break;
                 }
@@ -156,7 +158,8 @@ impl BrokerService for GrpcBrokerService {
                             Ok(mut rx) => {
                                 let tx_clone = tx.clone();
                                 forward_task = Some(tokio::spawn(async move {
-                                    while let Some(delivery) = rx.recv().await {
+                                    while let Some(delivery) = tokio::select! { () = tx_clone.closed() => None, delivery=rx.recv()=>delivery }
+                                    {
                                         if tx_clone.send(Ok(delivery)).await.is_err() {
                                             break;
                                         }

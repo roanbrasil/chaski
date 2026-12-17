@@ -92,6 +92,11 @@ impl PartitionLog {
     /// # Errors
     /// Returns [`LogError`] on filesystem or unrecoverable header corruption errors.
     pub fn open(dir: PathBuf, options: SegmentOptions) -> LogResult<Self> {
+        // A process may have stopped between the two directory renames.
+        let backup = dir.with_extension("chaski-previous");
+        if !dir.exists() && backup.join(".chaski-backup").is_file() {
+            fs::rename(&backup, &dir)?;
+        }
         fs::create_dir_all(&dir)?;
 
         let mut base_sequences = Vec::new();
@@ -230,7 +235,7 @@ impl PartitionLog {
                     offset: record_offset,
                 };
                 let time_entry = TimeIndexEntry {
-                    timestamp_ns: *ts_ns,
+                    timestamp_ns: seg.max_timestamp_ns,
                     sequence: *seq,
                 };
                 seg.offset_index.push(off_entry);
@@ -389,7 +394,7 @@ impl PartitionLog {
         max_bytes: u64,
     ) -> LogResult<CompactionStats> {
         let mut stats = CompactionStats::default();
-        if self.segments.len() <= 1 {
+        if self.segments.is_empty() {
             return Ok(stats);
         }
 
@@ -401,6 +406,15 @@ impl PartitionLog {
             None
         };
 
+        // Seal an expired tail even on idle streams. Its successor persists
+        // the high watermark when no records survive the sweep.
+        if self.segments.last().is_some_and(|seg| {
+            seg.record_count > 0
+                && (age_cutoff_ns.is_some_and(|cutoff| seg.max_timestamp_ns < cutoff)
+                    || (max_bytes > 0 && seg.size_bytes > max_bytes))
+        }) {
+            self.roll_segment(self.next_sequence, now_ns)?;
+        }
         let mut total_bytes: u64 = self.segments.iter().map(|s| s.size_bytes).sum();
         let mut keep_from = 0usize;
 
@@ -466,32 +480,43 @@ impl PartitionLog {
             })
             .collect();
 
-        // Flush and close active file before rewriting.
+        if kept.len() as u64 == before_records {
+            return Ok(CompactionStats::default());
+        }
         self.sync_if_dirty()?;
-        self.active_file = None;
-
-        // Write compacted segment to a temporary directory, then swap atomically.
-        let old_segments = std::mem::take(&mut self.segments);
-        for seg in &old_segments {
-            remove_segment_files(seg)?;
+        let backup = self.dir.with_extension("chaski-previous");
+        if backup.join(".chaski-backup").is_file() {
+            fs::remove_dir_all(&backup)?;
         }
-
-        if let Some(first) = kept.first() {
-            let base_seq = first.sequence;
-            self.roll_segment(base_seq, first.timestamp_ns)?;
-            for rec in &kept {
-                let input = LogRecord {
-                    key: rec.key.clone(),
-                    headers: rec.headers.clone(),
-                    payload: rec.payload.clone(),
-                    timestamp_ns: rec.timestamp_ns,
-                    ttl_ms: rec.ttl_ms,
-                    deliver_at_ns: rec.deliver_at_ns,
-                };
-                self.append_batch(rec.raft_term, rec.sequence, FsyncPolicy::Os, &[input])?;
-            }
-            self.sync_if_dirty()?;
+        let stage = self.dir.join(".chaski-stage");
+        if stage.exists() {
+            fs::remove_dir_all(&stage)?;
         }
+        let mut replacement = Self::open(stage, self.options)?;
+        for rec in kept {
+            let input = LogRecord {
+                key: rec.key,
+                headers: rec.headers,
+                payload: rec.payload,
+                timestamp_ns: rec.timestamp_ns,
+                ttl_ms: rec.ttl_ms,
+                deliver_at_ns: rec.deliver_at_ns,
+            };
+            replacement.append_batch(rec.raft_term, rec.sequence, FsyncPolicy::Os, &[input])?;
+        }
+        if replacement.next_sequence < self.next_sequence {
+            replacement.roll_segment(self.next_sequence, 0)?;
+        }
+        replacement.sync_if_dirty()?;
+        drop(replacement);
+        File::create(self.dir.join(".chaski-backup"))?.sync_all()?;
+        fs::rename(&self.dir, &backup)?;
+        if let Err(err) = fs::rename(backup.join(".chaski-stage"), &self.dir) {
+            fs::rename(&backup, &self.dir)?;
+            return Err(err.into());
+        }
+        *self = Self::open(self.dir.clone(), self.options)?;
+        fs::remove_dir_all(backup)?;
 
         let after_records: u64 = self.segments.iter().map(|s| s.record_count).sum();
         let after_bytes: u64 = self.segments.iter().map(|s| s.size_bytes).sum();
@@ -779,7 +804,11 @@ fn recover_segment(
                         offset,
                     });
                     time_index.push(TimeIndexEntry {
-                        timestamp_ns: rec.timestamp_ns,
+                        timestamp_ns: if record_count == 0 {
+                            rec.timestamp_ns
+                        } else {
+                            max_timestamp_ns.max(rec.timestamp_ns)
+                        },
                         sequence: rec.sequence,
                     });
                     bytes_since_index = 0;

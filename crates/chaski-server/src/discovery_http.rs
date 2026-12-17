@@ -107,6 +107,15 @@ fn sanitize_channel_to_stream(raw: &str) -> String {
     }
 }
 
+fn channel_payload(name: &str, component_schemas: &Map<String, Value>) -> Value {
+    let value_subject = format!("{name}-value");
+    if component_schemas.contains_key(&value_subject) {
+        json!({ "$ref": format!("#/components/schemas/{value_subject}") })
+    } else {
+        json!({ "type": "object", "additionalProperties": true })
+    }
+}
+
 async fn get_asyncapi_spec(
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
@@ -134,17 +143,15 @@ async fn get_asyncapi_spec(
         if !query.include_system && name.starts_with("_sys.") {
             continue;
         }
-        let value_subject = format!("{name}-value");
-        let payload_ref = if component_schemas.contains_key(&value_subject) {
-            json!({ "$ref": format!("#/components/schemas/{value_subject}") })
-        } else {
-            json!({ "type": "object", "additionalProperties": true })
-        };
-
+        let payload_ref = channel_payload(name, &component_schemas);
         let msg_name = format!("{name}Event");
         channels.insert(
             name.clone(),
             json!({
+                "x-chaski-partitions": stream.meta.config.partitions,
+                "x-chaski-retention-max-age-ms":stream.meta.config.retention_max_age_ms,
+                "x-chaski-retention-max-bytes":stream.meta.config.retention_max_bytes,
+                "x-chaski-compaction":stream.meta.config.compaction_enabled,
                 "address": format!("/v1/namespaces/{ns}/streams/{name}/events"),
                 "description": format!(
                     "Chaski durable stream '{name}' (partitions={}, schemaless={})",
@@ -395,6 +402,10 @@ async fn get_llmapi_spec(
             let value_subject = format!("{name}-value");
             json!({
                 "stream": name,
+                "consumer_offsets_endpoint":format!("/admin/v1/streams/{ns}/{name}/consumers"),
+                "retention_max_age_ms":s.meta.config.retention_max_age_ms,
+                "retention_max_bytes":s.meta.config.retention_max_bytes,
+                "compaction_enabled":s.meta.config.compaction_enabled,
                 "namespace": s.meta.config.namespace,
                 "partitions": s.meta.config.partitions,
                 "schemaless": s.meta.config.schemaless,
@@ -482,6 +493,7 @@ async fn get_llms_txt(
     );
     let _ = writeln!(md, "\n## Active Streams (namespace: `{ns}`)");
 
+    md.push_str("Read partition lag via GET /admin/v1/streams/{ns}/{name}/consumers. PATCH the stream to grow partitions only after draining keyed producers. POST to consumers to seek an inactive group.\n");
     let user_streams: Vec<_> = streams
         .iter()
         .filter(|s| query.include_system || !s.meta.config.name.starts_with("_sys."))
@@ -547,7 +559,7 @@ async fn get_agents_md(
     );
     let _ = writeln!(
         md,
-        "This is a live **Chaski** Event-Driven Agentic Architecture (EDAA) node.\n"
+        "This is a live **Chaski** Event-Driven Agentic Architecture (EDAA) node.\nRead lag via GET /admin/v1/streams/{{ns}}/{{name}}/consumers. Seek and partition growth require operator authorization. Preserve correlation_id and set causation_id to the triggering event ID.\n"
     );
     let _ = writeln!(
         md,
@@ -648,6 +660,7 @@ async fn get_fleet_agbom(
         "prompts": prompts,
         "mcp_tools": tool_names,
         "streams": stream_names,
+        "stream_operations":{"consumer_offsets":"GET /admin/v1/streams/{ns}/{name}/consumers","seek":"POST /admin/v1/streams/{ns}/{name}/consumers","grow":"PATCH /admin/v1/streams/{ns}/{name}"},
         "knowledge_store": {
             "engine": "ChaskiDB (redb + HNSW v2 + Bi-Temporal GraphRAG)",
             "total_nodes": db_stats.total_nodes,

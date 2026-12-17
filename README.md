@@ -37,6 +37,8 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 
 ---
 
+See the [delivery and recovery guide (PT-BR)](docs/guides/delivery.md) for retention, compaction, group offsets, local durability and crash tests. Review existing cleanup policies before upgrading.
+
 ## Visual Tour (Embedded Web Console v7 & OpenAPI 3.1)
 
 | Streams & Live Tail (`/ui`) | Eval Drift Gate & Budget Guard (`/ui`) |

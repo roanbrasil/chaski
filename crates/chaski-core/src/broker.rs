@@ -133,6 +133,8 @@ pub trait SchemaValidator: Send + Sync {
 pub struct Broker {
     log: Arc<EmbeddedLogStore>,
     meta: Arc<MetaStore>,
+    publish_locks: [tokio::sync::Mutex<()>; 128],
+    members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
     schema_validator: RwLock<Option<Arc<dyn SchemaValidator>>>,
@@ -159,6 +161,8 @@ impl Broker {
         let broker = Arc::new(Self {
             log,
             meta,
+            publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
             notifiers: RwLock::new(HashMap::new()),
             schema_validator: RwLock::new(None),
@@ -213,6 +217,59 @@ impl Broker {
                 }
             }
         });
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(broker) = weak.upgrade() else {
+                    break;
+                };
+                if let Err(err) = broker.maintain_streams().await {
+                    warn!(error=%err,"stream maintenance failed");
+                }
+            }
+        });
+    }
+
+    /// Apply configured retention and key compaction across namespaces.
+    ///
+    /// # Errors
+    /// Returns storage errors.
+    pub async fn maintain_streams(&self) -> BrokerResult<()> {
+        let mut failure = None;
+        for stream in self.meta.list_streams("")? {
+            let cfg = stream.config;
+            let id = cfg.id();
+            for p in 0..cfg.partitions {
+                if (cfg.retention_max_age_ms > 0 || cfg.retention_max_bytes > 0)
+                    && let Err(e) = self
+                        .log
+                        .enforce_retention(
+                            &id,
+                            p,
+                            now_ns(),
+                            cfg.retention_max_age_ms,
+                            cfg.retention_max_bytes,
+                        )
+                        .await
+                {
+                    failure = Some(e);
+                }
+                if cfg.compaction_enabled
+                    && let Err(e) = self.log.compact_by_key(&id, p).await
+                {
+                    failure = Some(e);
+                }
+            }
+        }
+        failure.map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    async fn lock_message(&self, id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        self.publish_locks[usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128]
+            .lock()
+            .await
     }
 
     // --- Stream Admin ---
@@ -223,9 +280,18 @@ impl Broker {
     /// Returns [`BrokerError::InvalidArgument`] or [`BrokerError::StreamAlreadyExists`].
     pub fn create_stream(&self, mut config: StreamConfig) -> BrokerResult<StreamSummary> {
         config.namespace = normalize_namespace(&config.namespace);
-        if config.name.trim().is_empty() {
+        if [&config.name, &config.namespace].iter().any(|part| {
+            part.trim().is_empty()
+                || matches!(part.as_str(), "." | "..")
+                || part.contains(['/', char::from(92), char::from(0)])
+        }) {
             return Err(BrokerError::InvalidArgument(
-                "stream name cannot be empty".to_owned(),
+                "namespace and stream must each be a single path component".to_owned(),
+            ));
+        }
+        if config.partitions > 4096 {
+            return Err(BrokerError::InvalidArgument(
+                "at most 4096 partitions per stream".into(),
             ));
         }
         if config.partitions == 0 {
@@ -299,6 +365,90 @@ impl Broker {
         Ok(existed)
     }
 
+    /// Grow a stream. Drain keyed producers first because modulo routing changes.
+    ///
+    /// # Errors
+    /// Rejects missing streams, reductions and counts above 4096.
+    pub async fn expand_partitions(
+        &self,
+        namespace: &str,
+        stream: &str,
+        partitions: u32,
+    ) -> BrokerResult<()> {
+        let id = StreamId::new(normalize_namespace(namespace), stream);
+        if partitions > 4096 || !self.meta.expand(&id, partitions)? {
+            return Err(BrokerError::InvalidArgument(
+                "expected an existing stream and a larger partition count up to 4096".into(),
+            ));
+        }
+        self.notify_stream(&id).await;
+        Ok(())
+    }
+
+    /// Last assigned sequence per partition, including compacted offsets.
+    ///
+    /// # Errors
+    /// Returns metadata and log errors.
+    pub async fn end_offsets(
+        &self,
+        namespace: &str,
+        stream: &str,
+    ) -> BrokerResult<BTreeMap<u32, u64>> {
+        let id = StreamId::new(normalize_namespace(namespace), stream);
+        let cfg = self
+            .meta
+            .get_stream(&id)?
+            .ok_or_else(|| BrokerError::StreamNotFound {
+                namespace: id.namespace.clone(),
+                name: id.name.clone(),
+            })?
+            .config;
+        let mut ends = BTreeMap::new();
+        for p in 0..cfg.partitions {
+            ends.insert(
+                p,
+                self.log
+                    .partition_stats(&id, p)
+                    .await?
+                    .next_sequence
+                    .saturating_sub(1),
+            );
+        }
+        Ok(ends)
+    }
+
+    /// Position an inactive group immediately before its next desired delivery.
+    ///
+    /// # Errors
+    /// Rejects active groups, pending work and invalid partitions.
+    pub async fn seek_group(
+        &self,
+        opts: &SubscriptionOptions,
+        partition: u32,
+    ) -> BrokerResult<u64> {
+        let id = StreamId::new(normalize_namespace(&opts.namespace), &opts.stream);
+        let group = &opts.consumer_group;
+        let members = self.members.read().await;
+        if group.is_empty()
+            || members.contains_key(&(id.clone(), group.clone()))
+            || self
+                .meta
+                .get_stream(&id)?
+                .is_none_or(|s| partition >= s.config.partitions)
+            || self
+                .meta
+                .list_in_flight(&id, group)?
+                .iter()
+                .any(|item| item.partition == partition)
+        {
+            return Err(BrokerError::InvalidArgument("seek requires an inactive durable group, a valid partition and no pending deliveries".into()));
+        }
+        let next = self.start_sequence(&id, partition, opts).await?;
+        self.meta
+            .set_cursor(&id, group, partition, next.saturating_sub(1))?;
+        Ok(next)
+    }
+
     /// Runs key compaction across all partitions of a stream.
     ///
     /// # Errors
@@ -344,6 +494,33 @@ impl Broker {
 
     // --- Publish ---
 
+    async fn validate_contract(
+        &self,
+        ns: &str,
+        stream: &str,
+        event: &mut CloudEventEnvelope,
+    ) -> BrokerResult<()> {
+        let validator = self.schema_validator.read().await.clone();
+        let Some(validator) = validator else {
+            return Err(BrokerError::SchemaValidation(format!(
+                "stream '{ns}/{stream}' requires schema validation, but no schema registry is attached"
+            )));
+        };
+        let validated = validator.validate_publish(ns, stream, event.schema_id, &event.payload)?;
+        event.schema_id = validated.schema_id;
+        event.headers.insert(
+            "x-chaski-schema-id".to_owned(),
+            validated.schema_id.to_string(),
+        );
+        if !validated.pii_fields.is_empty() {
+            event.headers.insert(
+                "x-chaski-pii-fields".to_owned(),
+                validated.pii_fields.join(","),
+            );
+        }
+        Ok(())
+    }
+
     /// Publishes an event to `(namespace, stream)` with idempotency, partition-key ordering,
     /// and optional delayed delivery.
     ///
@@ -370,28 +547,11 @@ impl Broker {
 
         // Contract-first broker-side schema validation (unless stream is explicitly schemaless).
         if !meta.config.schemaless {
-            let validator = self.schema_validator.read().await.clone();
-            let Some(validator) = validator else {
-                return Err(BrokerError::SchemaValidation(format!(
-                    "stream '{ns}/{stream}' requires schema validation, but no schema registry is attached"
-                )));
-            };
-            let validated =
-                validator.validate_publish(&ns, stream, event.schema_id, &event.payload)?;
-            event.schema_id = validated.schema_id;
-            event.headers.insert(
-                "x-chaski-schema-id".to_owned(),
-                validated.schema_id.to_string(),
-            );
-            if !validated.pii_fields.is_empty() {
-                event.headers.insert(
-                    "x-chaski-pii-fields".to_owned(),
-                    validated.pii_fields.join(","),
-                );
-            }
+            self.validate_contract(&ns, stream, &mut event).await?;
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
+        let _guard = self.lock_message(&message_id).await;
         let payload_sha256 = sha256_hex(&event.payload);
         if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
@@ -426,10 +586,19 @@ impl Broker {
                 timestamp_ns: record.timestamp_ns,
                 ttl_ms: record.ttl_ms,
             };
-            self.meta.put_delayed(&delayed)?;
+            let partition = self.select_partition(&event.partition_key, meta.config.partitions);
+            self.meta.schedule(
+                &delayed,
+                Some(&chaski_log::IdempotencyRecord {
+                    partition,
+                    sequence: 0,
+                    timestamp_ns: event.time_ns,
+                    payload_sha256,
+                }),
+            )?;
             return Ok(PublishOutcome {
                 message_id,
-                partition: self.select_partition(&event.partition_key, meta.config.partitions),
+                partition,
                 sequence: 0,
                 timestamp_ns: event.time_ns,
                 deduplicated: false,
@@ -465,14 +634,24 @@ impl Broker {
     }
 
     async fn promote_due_delayed(&self) -> BrokerResult<()> {
-        let due = self.meta.pop_due_delayed(now_ns(), 128)?;
-        for item in due {
+        let due = self.meta.due_delayed(now_ns(), 128)?;
+        for (key, item) in due {
+            let _guard = self.lock_message(&item.id).await;
             let id = StreamId::new(&item.namespace, &item.stream);
             let Some(meta) = self.meta.get_stream(&id)? else {
+                self.meta.finish_delayed(&key)?;
                 continue;
             };
+            let existing = self.meta.get_idempotency(&id, &item.id)?;
+            if existing.as_ref().is_some_and(|r| r.sequence != 0) {
+                self.meta.finish_delayed(&key)?;
+                continue;
+            }
             let key_str = String::from_utf8_lossy(&item.key);
-            let partition = self.select_partition(&key_str, meta.config.partitions);
+            let partition = existing.map_or_else(
+                || self.select_partition(&key_str, meta.config.partitions),
+                |r| r.partition,
+            );
             let payload_sha256 = sha256_hex(&item.payload);
             let rec = LogRecord {
                 key: Bytes::from(item.key),
@@ -484,7 +663,7 @@ impl Broker {
             };
             let receipt = self
                 .log
-                .append(&id, partition, meta.config.fsync_policy, vec![rec])
+                .append(&id, partition, chaski_log::FsyncPolicy::Always, vec![rec])
                 .await?;
             self.meta.put_idempotency(
                 &id,
@@ -496,6 +675,7 @@ impl Broker {
                     payload_sha256,
                 },
             )?;
+            self.meta.finish_delayed(&key)?;
             self.notify_stream(&id).await;
             debug!(stream = %id, seq = receipt.first_sequence, "promoted delayed message");
         }
@@ -643,46 +823,75 @@ impl Broker {
                     .run_ephemeral_subscription(id, partitions, opts, tx, &mut live_rx)
                     .await;
             } else {
+                let key = (id.clone(), opts.consumer_group.clone());
+                let member = Uuid::now_v7();
                 broker
-                    .run_group_subscription(id, partitions, opts, tx, &mut live_rx)
+                    .members
+                    .write()
+                    .await
+                    .entry(key.clone())
+                    .or_default()
+                    .push(member);
+                broker
+                    .run_group_subscription(id, member, opts, tx, &mut live_rx)
                     .await;
+                let mut map = broker.members.write().await;
+                if let Some(members) = map.get_mut(&key) {
+                    members.retain(|m| *m != member);
+                    if members.is_empty() {
+                        map.remove(&key);
+                    }
+                }
             }
         });
 
         Ok(rx)
     }
 
+    async fn start_sequence(
+        &self,
+        id: &StreamId,
+        p: u32,
+        opts: &SubscriptionOptions,
+    ) -> BrokerResult<u64> {
+        Ok(match opts.start_position {
+            StartPosition::Sequence => opts.start_sequence.max(1),
+            StartPosition::Latest => self.log.partition_stats(id, p).await?.next_sequence,
+            StartPosition::Timestamp => {
+                let end = self.log.partition_stats(id, p).await?.next_sequence;
+                self.log
+                    .read_by_timestamp(id, p, opts.start_timestamp_ns, 1)
+                    .await?
+                    .first()
+                    .map_or(end, |r| r.sequence)
+            }
+            _ => 1,
+        })
+    }
+
     async fn run_ephemeral_subscription(
         &self,
         id: StreamId,
-        partitions: u32,
+        mut partitions: u32,
         opts: SubscriptionOptions,
         tx: mpsc::Sender<Delivery>,
         live_rx: &mut broadcast::Receiver<LiveEvent>,
     ) {
         let mut next_seq: Vec<u64> = Vec::with_capacity(partitions as usize);
         for p in 0..partitions {
-            let start = match opts.start_position {
-                StartPosition::Latest => self
-                    .log
-                    .partition_stats(&id, p)
-                    .await
-                    .map_or(1, |s| s.next_sequence),
-                StartPosition::Sequence => opts.start_sequence.max(1),
-                StartPosition::Timestamp => self
-                    .log
-                    .read_by_timestamp(&id, p, opts.start_timestamp_ns, 1)
-                    .await
-                    .ok()
-                    .and_then(|v| v.first().map(|r| r.sequence))
-                    .unwrap_or(1),
-                StartPosition::Unspecified | StartPosition::Earliest => 1,
+            let Ok(start) = self.start_sequence(&id, p, &opts).await else {
+                return;
             };
             next_seq.push(start);
         }
 
         loop {
             let mut delivered_any = false;
+            let Ok(Some(stream)) = self.meta.get_stream(&id) else {
+                return;
+            };
+            partitions = stream.config.partitions;
+            next_seq.resize(partitions as usize, 1);
             for p in 0..partitions {
                 let from = next_seq[p as usize];
                 let Ok(records) = self.log.read(&id, p, from, 64, 4 * 1024 * 1024).await else {
@@ -713,7 +922,9 @@ impl Broker {
                 }
             }
 
-            if !delivered_any {
+            if delivered_any {
+                tokio::task::yield_now().await;
+            } else {
                 tokio::select! {
                     () = tx.closed() => return,
                     _ = live_rx.recv() => {}
@@ -727,7 +938,7 @@ impl Broker {
     async fn run_group_subscription(
         &self,
         id: StreamId,
-        partitions: u32,
+        member: Uuid,
         opts: SubscriptionOptions,
         tx: mpsc::Sender<Delivery>,
         live_rx: &mut broadcast::Receiver<LiveEvent>,
@@ -737,44 +948,68 @@ impl Broker {
             i64::try_from(opts.visibility_timeout_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
 
         loop {
+            if tx.is_closed() {
+                return;
+            }
+            let Ok(Some(stream)) = self.meta.get_stream(&id) else {
+                return;
+            };
+            let partitions = stream.config.partitions;
+            let key = (id.clone(), group.clone());
+            let (rank, count) = {
+                let members = self.members.read().await;
+                let Some(list) = members.get(&key) else {
+                    return;
+                };
+                let Some(rank) = list.iter().position(|m| *m == member) else {
+                    return;
+                };
+                (rank, list.len())
+            };
+            let owns = |p: u32| p as usize % count == rank;
             let mut delivered_any = false;
             let current_ns = now_ns();
 
             // 1. Check expired in-flight deliveries for redelivery or DLQ.
             if let Ok(in_flight) = self.meta.list_in_flight(&id, &group) {
                 for mut item in in_flight {
-                    if item.visible_at_ns > current_ns {
+                    if !owns(item.partition) || item.visible_at_ns > current_ns {
                         continue;
                     }
-
-                    if item.attempt >= opts.max_deliveries {
-                        // Route to DLQ and remove from in-flight.
-                        if let Ok(recs) = self
-                            .log
-                            .read(&id, item.partition, item.sequence, 1, usize::MAX)
-                            .await
-                            && let Some(rec) = recs.first()
-                        {
-                            let _ = self
-                                .send_to_dlq(&id, &group, rec, "max_deliveries exceeded")
-                                .await;
-                        }
-                        let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
-                        continue;
-                    }
-
-                    // Redeliver with incremented attempt and refreshed visibility timeout.
-                    if let Ok(recs) = self
+                    let Ok(records) = self
                         .log
                         .read(&id, item.partition, item.sequence, 1, usize::MAX)
                         .await
-                        && let Some(rec) = recs.first()
-                        && let Ok(env) = stored_record_to_envelope(rec)
-                    {
+                    else {
+                        continue;
+                    };
+                    let Some(rec) = records
+                        .first()
+                        .filter(|r| r.sequence == item.sequence && !r.is_expired(current_ns))
+                    else {
+                        warn!(stream=%id,partition=item.partition,sequence=item.sequence,"pending record expired or compacted");
+                        let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                        continue;
+                    };
+                    if item.attempt >= opts.max_deliveries {
+                        if self
+                            .send_to_dlq(&id, &group, rec, "max_deliveries exceeded")
+                            .await
+                            .is_ok()
+                        {
+                            let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                        }
+                        continue;
+                    }
+                    if let Ok(env) = stored_record_to_envelope(rec) {
+                        let old = item.clone();
+                        item.delivery_id = Uuid::now_v7().to_string();
                         item.attempt = item.attempt.saturating_add(1);
                         item.consumer_id.clone_from(&opts.consumer_id);
-                        item.visible_at_ns = current_ns.saturating_add(vis_ns);
-                        let _ = self.meta.put_in_flight(&id, &group, &item);
+                        item.visible_at_ns = now_ns().saturating_add(vis_ns);
+                        if !matches!(self.meta.renew(&id, &group, &old, &item), Ok(true)) {
+                            continue;
+                        }
 
                         let delivery = Delivery {
                             delivery_id: item.delivery_id,
@@ -794,7 +1029,10 @@ impl Broker {
             }
 
             // 2. Dispatch new records if below max_in_flight.
-            let current_in_flight = self.meta.list_in_flight(&id, &group).map_or(0, |v| v.len());
+            let Ok(pending) = self.meta.list_in_flight(&id, &group) else {
+                return;
+            };
+            let current_in_flight = pending.iter().filter(|l| owns(l.partition)).count();
             if current_in_flight < opts.max_in_flight as usize {
                 let budget = (opts.max_in_flight as usize).saturating_sub(current_in_flight);
                 let mut dispatched = 0usize;
@@ -803,25 +1041,35 @@ impl Broker {
                     if dispatched >= budget {
                         break;
                     }
-                    let cursor = match self.meta.get_cursor(&id, &group, p) {
+                    if !owns(p) {
+                        continue;
+                    }
+                    let mut cursor = match self.meta.get_cursor(&id, &group, p) {
                         Ok(Some(c)) => c,
                         Ok(None) => {
-                            let initial = match opts.start_position {
-                                StartPosition::Latest => self
-                                    .log
-                                    .partition_stats(&id, p)
-                                    .await
-                                    .map_or(0, |s| s.next_sequence.saturating_sub(1)),
-                                StartPosition::Sequence => opts.start_sequence.saturating_sub(1),
-                                _ => 0,
+                            let Ok(start) = self.start_sequence(&id, p, &opts).await else {
+                                return;
                             };
-                            let _ = self.meta.set_cursor(&id, &group, p, initial);
+                            let initial = start.saturating_sub(1);
+                            if !matches!(
+                                self.meta.dispatch(&id, &group, p, None, initial, None),
+                                Ok(true)
+                            ) {
+                                continue;
+                            }
                             initial
                         }
                         Err(_) => return,
                     };
 
                     let from_seq = cursor.saturating_add(1);
+                    // Snapshot the tail before reading so a concurrent append is never skipped.
+                    let Ok(stats) = self.log.partition_stats(&id, p).await else {
+                        return;
+                    };
+                    if from_seq >= stats.next_sequence {
+                        continue;
+                    }
                     let remaining = budget.saturating_sub(dispatched);
                     let Ok(records) = self
                         .log
@@ -831,13 +1079,37 @@ impl Broker {
                         return;
                     };
 
+                    if records.is_empty() && stats.message_count == 0 {
+                        let _ = self.meta.dispatch(
+                            &id,
+                            &group,
+                            p,
+                            Some(cursor),
+                            stats.next_sequence.saturating_sub(1),
+                            None,
+                        );
+                    }
                     for rec in records {
-                        let _ = self.meta.set_cursor(&id, &group, p, rec.sequence);
                         if rec.is_expired(current_ns) {
+                            if !matches!(
+                                self.meta.dispatch(
+                                    &id,
+                                    &group,
+                                    p,
+                                    Some(cursor),
+                                    rec.sequence,
+                                    None
+                                ),
+                                Ok(true)
+                            ) {
+                                break;
+                            }
+                            cursor = rec.sequence;
+                            delivered_any = true;
                             continue;
                         }
                         let Ok(env) = stored_record_to_envelope(&rec) else {
-                            continue;
+                            return;
                         };
                         let delivery_id = Uuid::now_v7().to_string();
                         let lease = InFlightRecord {
@@ -846,9 +1118,22 @@ impl Broker {
                             sequence: rec.sequence,
                             consumer_id: opts.consumer_id.clone(),
                             attempt: 1,
-                            visible_at_ns: current_ns.saturating_add(vis_ns),
+                            visible_at_ns: now_ns().saturating_add(vis_ns),
                         };
-                        let _ = self.meta.put_in_flight(&id, &group, &lease);
+                        if !matches!(
+                            self.meta.dispatch(
+                                &id,
+                                &group,
+                                p,
+                                Some(cursor),
+                                rec.sequence,
+                                Some(&lease)
+                            ),
+                            Ok(true)
+                        ) {
+                            break;
+                        }
+                        cursor = rec.sequence;
 
                         let delivery = Delivery {
                             delivery_id,
@@ -868,7 +1153,9 @@ impl Broker {
                 }
             }
 
-            if !delivered_any {
+            if delivered_any {
+                tokio::task::yield_now().await;
+            } else {
                 tokio::select! {
                     () = tx.closed() => return,
                     _ = live_rx.recv() => {}
@@ -919,19 +1206,26 @@ impl Broker {
                 name: id.name.clone(),
             })?;
 
-        let Some(mut item) = self.meta.remove_in_flight(&id, group, delivery_id)? else {
+        let Some(mut item) = self
+            .meta
+            .list_in_flight(&id, group)?
+            .into_iter()
+            .find(|l| l.delivery_id == delivery_id)
+        else {
             return Err(BrokerError::DeliveryNotFound(delivery_id.to_owned()));
         };
 
         if item.attempt >= meta.config.max_deliveries {
-            if let Ok(recs) = self
+            let records = self
                 .log
                 .read(&id, item.partition, item.sequence, 1, usize::MAX)
-                .await
-                && let Some(rec) = recs.first()
-            {
-                self.send_to_dlq(&id, group, rec, reason).await?;
-            }
+                .await?;
+            let rec = records
+                .first()
+                .filter(|r| r.sequence == item.sequence)
+                .ok_or_else(|| BrokerError::DeliveryNotFound(delivery_id.to_owned()))?;
+            self.send_to_dlq(&id, group, rec, reason).await?;
+            self.meta.remove_in_flight(&id, group, delivery_id)?;
             return Ok(NackOutcome {
                 requeued: false,
                 dead_lettered: true,
@@ -948,8 +1242,12 @@ impl Broker {
             100u64.saturating_mul(exp).min(60_000)
         };
         let backoff_ns = i64::try_from(delay_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
+        let old = item.clone();
+        item.delivery_id = Uuid::now_v7().to_string();
         item.visible_at_ns = now_ns().saturating_add(backoff_ns);
-        self.meta.put_in_flight(&id, group, &item)?;
+        if !self.meta.renew(&id, group, &old, &item)? {
+            return Err(BrokerError::DeliveryNotFound(delivery_id.to_owned()));
+        }
 
         Ok(NackOutcome {
             requeued: true,
@@ -969,11 +1267,16 @@ impl Broker {
         if self.meta.get_stream(&dlq_id)?.is_none() {
             let mut cfg = StreamConfig::new(&source_stream.namespace, &dlq_name);
             cfg.schemaless = true;
+            cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
             let _ = self.create_stream(cfg);
         }
 
         let mut env = stored_record_to_envelope(rec)?;
-        // Generate a fresh message ID for the DLQ entry to avoid idempotency collision.
+        // Preserve workflow lineage and make a repeated DLQ transfer idempotent.
+        if env.correlation_id.is_empty() {
+            env.correlation_id.clone_from(&env.id);
+        }
+        env.causation_id.clone_from(&env.id);
         env.headers
             .insert("x-chaski-dlq-original-id".to_owned(), env.id.clone());
         env.headers.insert(
@@ -984,7 +1287,8 @@ impl Broker {
             .insert("x-chaski-dlq-group".to_owned(), group.to_owned());
         env.headers
             .insert("x-chaski-dlq-reason".to_owned(), reason.to_owned());
-        env.id = Uuid::now_v7().to_string();
+        env.id = sha256_hex(format!("{}:{group}:{}", group.len(), env.id).as_bytes());
+        env.ttl_ms = 0;
         env.deliver_at_ns = 0;
 
         let _ = self
@@ -1006,8 +1310,14 @@ impl Broker {
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
         let all = self.meta.list_consumer_group_cursors(&id)?;
-        let committed_offsets = all.get(group).cloned().unwrap_or_default();
-        let in_flight_count = self.meta.list_in_flight(&id, group)?.len() as u64;
+        let mut committed_offsets = all.get(group).cloned().unwrap_or_default();
+        let pending = self.meta.list_in_flight(&id, group)?;
+        let in_flight_count = pending.len() as u64;
+        for item in pending {
+            if let Some(offset) = committed_offsets.get_mut(&item.partition) {
+                *offset = (*offset).min(item.sequence.saturating_sub(1));
+            }
+        }
         Ok(ConsumerGroupSummary {
             namespace: ns,
             stream: stream.to_owned(),
@@ -1030,8 +1340,14 @@ impl Broker {
         let id = StreamId::new(&ns, stream);
         let all = self.meta.list_consumer_group_cursors(&id)?;
         let mut results = Vec::with_capacity(all.len());
-        for (group, committed_offsets) in all {
-            let in_flight_count = self.meta.list_in_flight(&id, &group)?.len() as u64;
+        for (group, mut committed_offsets) in all {
+            let pending = self.meta.list_in_flight(&id, &group)?;
+            let in_flight_count = pending.len() as u64;
+            for item in pending {
+                if let Some(offset) = committed_offsets.get_mut(&item.partition) {
+                    *offset = (*offset).min(item.sequence.saturating_sub(1));
+                }
+            }
             results.push(ConsumerGroupSummary {
                 namespace: ns.clone(),
                 stream: stream.to_owned(),
@@ -1056,6 +1372,26 @@ impl Broker {
         sequence: u64,
     ) -> BrokerResult<()> {
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        let members = self
+            .members
+            .try_read()
+            .map_err(|_| BrokerError::InvalidArgument("group membership changing".into()))?;
+        if members.contains_key(&(id.clone(), group.to_owned()))
+            || group.is_empty()
+            || self
+                .meta
+                .get_stream(&id)?
+                .is_none_or(|s| partition >= s.config.partitions)
+            || self
+                .meta
+                .list_in_flight(&id, group)?
+                .iter()
+                .any(|item| item.partition == partition)
+        {
+            return Err(BrokerError::InvalidArgument(
+                "reset requires an inactive durable group and no pending deliveries".into(),
+            ));
+        }
         self.meta.set_cursor(&id, group, partition, sequence)?;
         Ok(())
     }

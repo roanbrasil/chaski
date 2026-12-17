@@ -215,3 +215,174 @@ async fn delayed_delivery_and_request_reply() {
         .unwrap();
     assert_eq!(reply.payload, Bytes::from_static(b"pong"));
 }
+
+fn group_opts(group: &str) -> SubscriptionOptions {
+    SubscriptionOptions {
+        namespace: "default".into(),
+        stream: "jobs".into(),
+        consumer_group: group.into(),
+        consumer_id: String::new(),
+        start_position: StartPosition::Earliest,
+        start_sequence: 1,
+        start_timestamp_ns: 0,
+        max_in_flight: 8,
+        visibility_timeout_ms: 10000,
+        max_deliveries: 3,
+    }
+}
+
+#[tokio::test]
+async fn ack_gaps_and_timestamp_replay() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    broker
+        .create_stream(StreamConfig::new("default", "jobs"))
+        .unwrap();
+    for time in [10, 20, 30] {
+        let mut event = make_event(&time.to_string(), "k", "test");
+        event.time_ns = time;
+        broker.publish("default", "jobs", event).await.unwrap();
+    }
+    let mut opts = group_opts("audit");
+    opts.start_position = StartPosition::Timestamp;
+    opts.start_timestamp_ns = 15;
+    let mut rx = broker.subscribe(opts).await.unwrap();
+    let a = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let b = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((a.sequence, b.sequence), (2, 3));
+    let committed = || {
+        broker
+            .get_consumer_group("default", "jobs", "audit")
+            .unwrap()
+            .committed_offsets[&0]
+    };
+    assert!(
+        broker
+            .ack("default", "jobs", "audit", &b.delivery_id)
+            .unwrap()
+    );
+    assert_eq!(committed(), 1);
+    assert!(
+        broker
+            .ack("default", "jobs", "audit", &a.delivery_id)
+            .unwrap()
+    );
+    assert_eq!(committed(), 3);
+    let mut future = group_opts("future");
+    future.start_position = StartPosition::Timestamp;
+    future.start_timestamp_ns = 40;
+    assert_eq!(broker.seek_group(&future, 0).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn group_balances_and_recovers_departed_members_partitions() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let mut cfg = StreamConfig::new("default", "jobs");
+    cfg.partitions = 2;
+    broker.create_stream(cfg).unwrap();
+    let mut a = broker.subscribe(group_opts("billing")).await.unwrap();
+    let mut b = broker.subscribe(group_opts("billing")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 0..2 {
+        broker
+            .publish("default", "jobs", make_event(&i.to_string(), "", "test"))
+            .await
+            .unwrap();
+    }
+    let first = tokio::time::timeout(Duration::from_secs(5), a.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(5), b.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.partition, second.partition);
+    for msg in [first, second] {
+        assert!(
+            broker
+                .ack("default", "jobs", "billing", &msg.delivery_id)
+                .unwrap()
+        );
+    }
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 2..4 {
+        broker
+            .publish("default", "jobs", make_event(&i.to_string(), "", "test"))
+            .await
+            .unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), a.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .sequence,
+            2
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_retries_and_identical_schedules_in_distinct_streams() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    for name in ["jobs", "orders"] {
+        broker
+            .create_stream(StreamConfig::new("default", name))
+            .unwrap();
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..16 {
+        let b = broker.clone();
+        set.spawn(async move {
+            b.publish("default", "jobs", make_event("duplicate", "k", "v"))
+                .await
+                .unwrap()
+        });
+    }
+    let mut writes = 0;
+    while let Some(r) = set.join_next().await {
+        writes += usize::from(!r.unwrap().deduplicated);
+    }
+    assert_eq!(writes, 1);
+    let mut event = make_event("same", "k", "v");
+    event.deliver_at_ns = now_ns() + 500_000_000;
+    for name in ["jobs", "orders"] {
+        broker
+            .publish("default", name, event.clone())
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if broker
+                .read_events("default", "jobs", 1, 10)
+                .await
+                .unwrap()
+                .len()
+                == 2
+                && broker
+                    .read_events("default", "orders", 1, 10)
+                    .await
+                    .unwrap()
+                    .len()
+                    == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

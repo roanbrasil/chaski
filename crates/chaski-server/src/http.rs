@@ -81,7 +81,7 @@ pub fn build_router(
         .route("/admin/v1/streams", post(create_stream).get(list_streams))
         .route(
             "/admin/v1/streams/{ns}/{name}",
-            get(get_stream).delete(delete_stream),
+            get(get_stream).delete(delete_stream).patch(expand_stream),
         )
         .route(
             "/admin/v1/streams/{ns}/{name}/compact",
@@ -89,7 +89,7 @@ pub fn build_router(
         )
         .route(
             "/admin/v1/streams/{ns}/{name}/consumers",
-            get(list_consumer_groups),
+            get(list_consumer_groups).post(seek_group),
         )
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/events",
@@ -152,6 +152,14 @@ struct CreateStreamBody {
     schemaless: bool,
     #[serde(default)]
     compaction_enabled: bool,
+    #[serde(default)]
+    retention_max_age_ms: u64,
+    #[serde(default)]
+    retention_max_bytes: u64,
+    #[serde(default)]
+    sync_on_publish: bool,
+    #[serde(default)]
+    visibility_timeout_ms: u64,
 }
 
 const fn default_partitions() -> u32 {
@@ -168,6 +176,10 @@ struct StreamInfoJson {
     name: String,
     partitions: u32,
     schemaless: bool,
+    retention_max_age_ms: u64,
+    retention_max_bytes: u64,
+    compaction_enabled: bool,
+    sync_on_publish: bool,
     total_messages: u64,
     total_bytes: u64,
     created_at_ns: i64,
@@ -179,8 +191,14 @@ async fn create_stream(
 ) -> Result<(StatusCode, Json<StreamInfoJson>), HttpError> {
     let mut cfg = StreamConfig::new(body.namespace, body.name);
     cfg.partitions = body.partitions;
+    cfg.visibility_timeout_ms = body.visibility_timeout_ms;
     cfg.schemaless = body.schemaless;
     cfg.compaction_enabled = body.compaction_enabled;
+    cfg.retention_max_age_ms = body.retention_max_age_ms;
+    cfg.retention_max_bytes = body.retention_max_bytes;
+    if body.sync_on_publish {
+        cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
+    }
 
     let summary = state.broker.create_stream(cfg)?;
     Ok((
@@ -190,6 +208,13 @@ async fn create_stream(
             name: summary.meta.config.name,
             partitions: summary.meta.config.partitions,
             schemaless: summary.meta.config.schemaless,
+            retention_max_age_ms: summary.meta.config.retention_max_age_ms,
+            retention_max_bytes: summary.meta.config.retention_max_bytes,
+            compaction_enabled: summary.meta.config.compaction_enabled,
+            sync_on_publish: matches!(
+                summary.meta.config.fsync_policy,
+                chaski_log::FsyncPolicy::Always
+            ),
             total_messages: summary.total_messages,
             total_bytes: summary.total_bytes,
             created_at_ns: summary.meta.created_at_ns,
@@ -215,6 +240,10 @@ async fn list_streams(
             name: s.meta.config.name,
             partitions: s.meta.config.partitions,
             schemaless: s.meta.config.schemaless,
+            retention_max_age_ms: s.meta.config.retention_max_age_ms,
+            retention_max_bytes: s.meta.config.retention_max_bytes,
+            compaction_enabled: s.meta.config.compaction_enabled,
+            sync_on_publish: matches!(s.meta.config.fsync_policy, chaski_log::FsyncPolicy::Always),
             total_messages: s.total_messages,
             total_bytes: s.total_bytes,
             created_at_ns: s.meta.created_at_ns,
@@ -233,6 +262,10 @@ async fn get_stream(
         name: s.meta.config.name,
         partitions: s.meta.config.partitions,
         schemaless: s.meta.config.schemaless,
+        retention_max_age_ms: s.meta.config.retention_max_age_ms,
+        retention_max_bytes: s.meta.config.retention_max_bytes,
+        compaction_enabled: s.meta.config.compaction_enabled,
+        sync_on_publish: matches!(s.meta.config.fsync_policy, chaski_log::FsyncPolicy::Always),
         total_messages: s.total_messages,
         total_bytes: s.total_bytes,
         created_at_ns: s.meta.created_at_ns,
@@ -258,15 +291,71 @@ async fn compact_stream(
     })))
 }
 
+#[derive(Deserialize)]
+struct ExpandBody {
+    partitions: u32,
+}
+
+async fn expand_stream(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+    Json(body): Json<ExpandBody>,
+) -> Result<StatusCode, HttpError> {
+    state
+        .broker
+        .expand_partitions(&ns, &name, body.partitions)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SeekBody {
+    partition: u32,
+    #[serde(flatten)]
+    position: SubscribeQuery,
+}
+
+async fn seek_group(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+    Json(body): Json<SeekBody>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    if !matches!(
+        body.position.from.as_str(),
+        "earliest" | "latest" | "sequence" | "timestamp"
+    ) || (body.position.from == "sequence" && body.position.sequence == 0)
+        || (body.position.from == "timestamp" && body.position.timestamp_ns <= 0)
+    {
+        return Err(HttpError(BrokerError::InvalidArgument(
+            "expected earliest, latest, sequence or timestamp with a valid position".into(),
+        )));
+    }
+    let opts = query_to_opts(ns, name, body.position);
+    let next = state.broker.seek_group(&opts, body.partition).await?;
+    Ok(Json(serde_json::json!({"next_sequence":next})))
+}
+
 async fn list_consumer_groups(
     State(state): State<AppState>,
     Path((ns, name)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
+    let ends = state.broker.end_offsets(&ns, &name).await?;
     let groups = state.broker.list_consumer_groups(&ns, &name)?;
     let json_groups: Vec<serde_json::Value> = groups
         .into_iter()
         .map(|g| {
+            let lag: std::collections::BTreeMap<_, _> = ends
+                .iter()
+                .map(|(p, end)| {
+                    (
+                        *p,
+                        end.saturating_sub(g.committed_offsets.get(p).copied().unwrap_or_default()),
+                    )
+                })
+                .collect();
             serde_json::json!({
+                "lag_by_partition":lag,
+                "end_offsets":ends,
                 "namespace": g.namespace,
                 "stream": g.stream,
                 "group": g.group,
@@ -579,10 +668,13 @@ struct SubscribeQuery {
     from: String,
     #[serde(default)]
     sequence: u64,
+    #[serde(default)]
+    timestamp_ns: i64,
 }
 
 fn query_to_opts(ns: String, stream: String, q: SubscribeQuery) -> SubscriptionOptions {
     let start_position = match q.from.as_str() {
+        "timestamp" => StartPosition::Timestamp,
         "latest" => StartPosition::Latest,
         "sequence" => StartPosition::Sequence,
         _ => StartPosition::Earliest,
@@ -594,7 +686,7 @@ fn query_to_opts(ns: String, stream: String, q: SubscribeQuery) -> SubscriptionO
         consumer_id: String::new(),
         start_position,
         start_sequence: q.sequence,
-        start_timestamp_ns: 0,
+        start_timestamp_ns: q.timestamp_ns,
         max_in_flight: 64,
         visibility_timeout_ms: 0,
         max_deliveries: 0,

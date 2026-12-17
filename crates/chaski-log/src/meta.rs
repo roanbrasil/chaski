@@ -181,6 +181,33 @@ impl MetaStore {
         Ok(existed)
     }
 
+    /// Increase the partition count without overwriting concurrent metadata updates.
+    ///
+    /// # Errors
+    /// Returns storage or encoding errors.
+    pub fn expand(&self, id: &StreamId, partitions: u32) -> LogResult<bool> {
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        {
+            let mut streams = tx.open_table(STREAMS_TABLE).map_err(meta_error)?;
+            let key = id.key();
+            let mut stream: StreamMetadata = {
+                let Some(raw) = streams.get(key.as_str()).map_err(meta_error)? else {
+                    return Ok(false);
+                };
+                serde_json::from_str(raw.value())?
+            };
+            if partitions <= stream.config.partitions {
+                return Ok(false);
+            }
+            stream.config.partitions = partitions;
+            streams
+                .insert(key.as_str(), serde_json::to_string(&stream)?.as_str())
+                .map_err(meta_error)?;
+        }
+        tx.commit().map_err(meta_error)?;
+        Ok(true)
+    }
+
     // --- Idempotency ---
 
     /// Checks whether `message_id` was already published to `stream`.
@@ -425,13 +452,37 @@ impl MetaStore {
     /// # Errors
     /// Returns [`LogError::Meta`] or [`LogError::Serialization`].
     pub fn put_delayed(&self, record: &DelayedRecord) -> LogResult<()> {
-        let key = format!("{:020}/{}", record.deliver_at_ns.max(0), record.id);
+        self.schedule(record, None)
+    }
+
+    /// Persist the schedule and its optional producer receipt together.
+    ///
+    /// # Errors
+    /// Returns database and encoding errors.
+    pub fn schedule(
+        &self,
+        record: &DelayedRecord,
+        receipt: Option<&IdempotencyRecord>,
+    ) -> LogResult<()> {
+        let key = format!(
+            "{:020}/{}",
+            record.deliver_at_ns.max(0),
+            serde_json::to_string(&(&record.namespace, &record.stream, &record.id))?
+        );
         let encoded = serde_json::to_string(record)?;
         let write_txn = self
             .db
             .begin_write()
             .map_err(|e| LogError::Meta(e.to_string()))?;
         {
+            if let Some(receipt) = receipt {
+                let key = format!("{}/{}/{}", record.namespace, record.stream, record.id);
+                write_txn
+                    .open_table(IDEMPOTENCY_TABLE)
+                    .map_err(meta_error)?
+                    .insert(key.as_str(), serde_json::to_string(receipt)?.as_str())
+                    .map_err(meta_error)?;
+            }
             let mut table = write_txn
                 .open_table(DELAYED_TABLE)
                 .map_err(|e| LogError::Meta(e.to_string()))?;
@@ -445,52 +496,120 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Atomically pops all delayed messages with `deliver_at_ns <= now_ns` up to `limit`.
+    /// Read due schedules without removing them. Includes legacy keys.
     ///
     /// # Errors
-    /// Returns [`LogError::Meta`] or [`LogError::Serialization`].
-    pub fn pop_due_delayed(&self, now_ns: i64, limit: usize) -> LogResult<Vec<DelayedRecord>> {
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
-        let mut due_keys = Vec::new();
-        let mut due_records = Vec::new();
-        {
-            let table = write_txn
-                .open_table(DELAYED_TABLE)
-                .map_err(|e| LogError::Meta(e.to_string()))?;
-            for entry in table.iter().map_err(|e| LogError::Meta(e.to_string()))? {
-                if due_records.len() >= limit {
-                    break;
-                }
-                let (k, v) = entry.map_err(|e| LogError::Meta(e.to_string()))?;
-                let rec: DelayedRecord = serde_json::from_str(v.value())?;
-                if rec.deliver_at_ns <= now_ns {
-                    due_keys.push(k.value().to_owned());
-                    due_records.push(rec);
-                } else {
-                    break;
-                }
+    /// Returns storage or decoding errors.
+    pub fn due_delayed(
+        &self,
+        now_ns: i64,
+        limit: usize,
+    ) -> LogResult<Vec<(String, DelayedRecord)>> {
+        let tx = self.db.begin_read().map_err(meta_error)?;
+        let table = tx.open_table(DELAYED_TABLE).map_err(meta_error)?;
+        let mut due = Vec::new();
+        for entry in table.iter().map_err(meta_error)?.take(limit) {
+            let (key, value) = entry.map_err(meta_error)?;
+            let record: DelayedRecord = serde_json::from_str(value.value())?;
+            if record.deliver_at_ns > now_ns {
+                break;
             }
+            due.push((key.value().to_owned(), record));
         }
-
-        if !due_keys.is_empty() {
-            let mut table = write_txn
-                .open_table(DELAYED_TABLE)
-                .map_err(|e| LogError::Meta(e.to_string()))?;
-            for key in &due_keys {
-                let _ = table
-                    .remove(key.as_str())
-                    .map_err(|e| LogError::Meta(e.to_string()))?;
-            }
-        }
-
-        write_txn
-            .commit()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
-        Ok(due_records)
+        Ok(due)
     }
+
+    /// Complete a schedule only after its durable receipt exists.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub fn finish_delayed(&self, key: &str) -> LogResult<()> {
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        tx.open_table(DELAYED_TABLE)
+            .map_err(meta_error)?
+            .remove(key)
+            .map_err(meta_error)?;
+        tx.commit().map_err(meta_error)
+    }
+
+    /// Atomically advance dispatch and persist its lease, or skip an expired record.
+    ///
+    /// # Errors
+    /// Returns database or encoding errors.
+    pub fn dispatch(
+        &self,
+        stream: &StreamId,
+        group: &str,
+        partition: u32,
+        expected: Option<u64>,
+        next: u64,
+        lease: Option<&InFlightRecord>,
+    ) -> LogResult<bool> {
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        {
+            let mut cursors = tx.open_table(CURSORS_TABLE).map_err(meta_error)?;
+            let key = cursor_key(stream, group, partition);
+            if cursors
+                .get(key.as_str())
+                .map_err(meta_error)?
+                .map(|v| v.value())
+                != expected
+            {
+                return Ok(false);
+            }
+            cursors.insert(key.as_str(), next).map_err(meta_error)?;
+            if let Some(item) = lease {
+                tx.open_table(IN_FLIGHT_TABLE)
+                    .map_err(meta_error)?
+                    .insert(
+                        in_flight_key(stream, group, &item.delivery_id).as_str(),
+                        serde_json::to_string(item)?.as_str(),
+                    )
+                    .map_err(meta_error)?;
+            }
+        }
+        tx.commit().map_err(meta_error)?;
+        Ok(true)
+    }
+
+    /// Replace a lease only if no concurrent acknowledgement or retry won.
+    ///
+    /// # Errors
+    /// Returns database or encoding errors.
+    pub fn renew(
+        &self,
+        stream: &StreamId,
+        group: &str,
+        old: &InFlightRecord,
+        new: &InFlightRecord,
+    ) -> LogResult<bool> {
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        {
+            let mut table = tx.open_table(IN_FLIGHT_TABLE).map_err(meta_error)?;
+            let key = in_flight_key(stream, group, &old.delivery_id);
+            let encoded = serde_json::to_string(old)?;
+            if table
+                .get(key.as_str())
+                .map_err(meta_error)?
+                .is_none_or(|v| v.value() != encoded)
+            {
+                return Ok(false);
+            }
+            table.remove(key.as_str()).map_err(meta_error)?;
+            table
+                .insert(
+                    in_flight_key(stream, group, &new.delivery_id).as_str(),
+                    serde_json::to_string(new)?.as_str(),
+                )
+                .map_err(meta_error)?;
+        }
+        tx.commit().map_err(meta_error)?;
+        Ok(true)
+    }
+}
+
+fn meta_error(e: impl std::fmt::Display) -> LogError {
+    LogError::Meta(e.to_string())
 }
 
 fn cursor_key(stream: &StreamId, group: &str, partition: u32) -> String {

@@ -3,6 +3,9 @@ export interface OverviewData {
   version: string;
   uptime_secs: number;
   total_streams: number;
+  retention_max_age_ms?: number;
+  retention_max_bytes?: number;
+  compaction_enabled?: boolean;
   total_messages: number;
   total_bytes: number;
   total_subjects: number;
@@ -46,6 +49,8 @@ export interface ConsumerGroupInfo {
   namespace: string;
   stream: string;
   group: string;
+  lag_by_partition: Record<string, number>;
+  end_offsets: Record<string, number>;
   committed_offsets: Record<string, number>;
   in_flight_count: number;
 }
@@ -154,6 +159,9 @@ export const api = {
     partitions: number;
     schemaless: boolean;
     compaction_enabled: boolean;
+    retention_max_age_ms?: number;
+    retention_max_bytes?: number;
+    sync_on_publish?: boolean;
   }) =>
     reqJson<StreamInfo>("/admin/v1/streams", {
       method: "POST",
