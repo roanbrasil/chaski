@@ -68,7 +68,7 @@ struct InboxEntry {
 
 #[derive(Debug, Default)]
 struct GroupInbox {
-    entries: HashMap<String, InboxEntry>,
+    entries: HashMap<(String, String), InboxEntry>,
     total_claimed: AtomicU64,
     duplicates_absorbed: AtomicU64,
 }
@@ -88,17 +88,18 @@ impl InboxStore {
 
     /// Atomically checks and records `(source, event_id)` for `consumer_group`.
     pub async fn claim(&self, consumer_group: &str, req: &InboxClaimRequest) -> InboxClaimResponse {
-        let now = now_ns();
         let ttl_ns = i64::try_from(req.ttl_ms.max(1))
             .unwrap_or(86_400_000)
             .saturating_mul(1_000_000);
         let dedup_key = format!("{}::{}", req.source, req.event_id);
 
         let mut guard = self.groups.write().await;
+        let now = now_ns();
         let group = guard.entry(consumer_group.to_owned()).or_default();
         group.entries.retain(|_, v| v.expires_at_ns > now);
 
-        if let Some(existing) = group.entries.get(&dedup_key) {
+        let identity = (req.source.clone(), req.event_id.clone());
+        if let Some(existing) = group.entries.get(&identity) {
             group.duplicates_absorbed.fetch_add(1, Ordering::Relaxed);
             return InboxClaimResponse {
                 consumer_group: consumer_group.to_owned(),
@@ -111,7 +112,7 @@ impl InboxStore {
 
         let expires_at_ns = now.saturating_add(ttl_ns);
         group.entries.insert(
-            dedup_key.clone(),
+            identity,
             InboxEntry {
                 first_claimed_at_ns: now,
                 expires_at_ns,
@@ -130,8 +131,8 @@ impl InboxStore {
 
     /// Returns live deduplication stats for `consumer_group`.
     pub async fn stats(&self, consumer_group: &str) -> InboxStats {
-        let now = now_ns();
         let mut guard = self.groups.write().await;
+        let now = now_ns();
         let Some(group) = guard.get_mut(consumer_group) else {
             return InboxStats {
                 consumer_group: consumer_group.to_owned(),
@@ -148,4 +149,24 @@ impl InboxStore {
             duplicates_absorbed: group.duplicates_absorbed.load(Ordering::Relaxed),
         }
     }
+}
+
+#[tokio::test]
+async fn distinct_sources_with_delimiters_are_independent() {
+    let store = InboxStore::new();
+    let claim = |source: &str, id: &str| InboxClaimRequest {
+        source: source.into(),
+        event_id: id.into(),
+        ttl_ms: 60_000,
+    };
+    let first = claim("a::b", "c");
+    assert!(!store.claim("g", &first).await.already_processed);
+    assert!(
+        !store
+            .claim("g", &claim("a", "b::c"))
+            .await
+            .already_processed
+    );
+    assert!(store.claim("g", &first).await.already_processed);
+    assert_eq!(store.stats("g").await.active_keys, 2);
 }

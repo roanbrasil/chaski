@@ -553,6 +553,7 @@ dependencies = [
  "chaski-log",
  "chaski-proto",
  "prost",
+ "redb",
  "serde",
  "serde_json",
  "sha2",

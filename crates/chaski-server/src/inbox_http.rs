@@ -12,18 +12,18 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chaski_core::{Broker, InboxClaimRequest, InboxClaimResponse, InboxStats, InboxStore};
+use chaski_core::{Broker, DurableInbox, InboxClaimRequest, InboxClaimResponse, InboxStats};
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 struct InboxState {
     broker: Arc<Broker>,
-    inbox: Arc<InboxStore>,
+    inbox: Arc<DurableInbox>,
 }
 
 /// Builds the outbox batch flush & consumer inbox deduplication router.
-pub fn build_inbox_router(broker: Arc<Broker>, inbox: Arc<InboxStore>) -> Router {
+pub fn build_inbox_router(broker: Arc<Broker>, inbox: Arc<DurableInbox>) -> Router {
     let state = InboxState { broker, inbox };
     Router::new()
         .route(
@@ -165,14 +165,21 @@ async fn inbox_claim(
     State(state): State<InboxState>,
     Path(consumer_group): Path<String>,
     Json(req): Json<InboxClaimRequest>,
-) -> (StatusCode, Json<InboxClaimResponse>) {
-    let resp = state.inbox.claim(&consumer_group, &req).await;
-    (StatusCode::OK, Json(resp))
+) -> Result<Json<InboxClaimResponse>, StatusCode> {
+    tokio::task::spawn_blocking(move || state.inbox.claim(&consumer_group, &req))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 async fn inbox_stats(
     State(state): State<InboxState>,
     Path(consumer_group): Path<String>,
-) -> Json<InboxStats> {
-    Json(state.inbox.stats(&consumer_group).await)
+) -> Result<Json<InboxStats>, StatusCode> {
+    tokio::task::spawn_blocking(move || state.inbox.stats(&consumer_group))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }

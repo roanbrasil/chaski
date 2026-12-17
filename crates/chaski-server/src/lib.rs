@@ -46,7 +46,7 @@ use chaski_agents::{
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
-    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore,
+    Broker, CoalescingWindowEngine, DurableInbox, EventPipeEngine, EventScheduler,
     MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
 };
 use chaski_db::ChaskiDb;
@@ -231,7 +231,7 @@ where
         Some(Arc::clone(&broker)),
     )?);
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
-    let inbox = Arc::new(InboxStore::new());
+    let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
         security.egress(),
     ));
