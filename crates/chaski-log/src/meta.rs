@@ -41,9 +41,21 @@ impl MetaStore {
             .begin_write()
             .map_err(|e| LogError::Meta(e.to_string()))?;
         {
-            let _ = write_txn
-                .open_table(STREAMS_TABLE)
-                .map_err(|e| LogError::Meta(e.to_string()))?;
+            let mut streams = write_txn.open_table(STREAMS_TABLE).map_err(meta_error)?;
+            let mut legacy = Vec::new();
+            for row in streams.iter().map_err(meta_error)? {
+                let (k, v) = row.map_err(meta_error)?;
+                let mut meta: StreamMetadata = serde_json::from_str(v.value())?;
+                if meta.stream_id.is_empty() {
+                    meta.stream_id = uuid::Uuid::now_v7().to_string();
+                    legacy.push((k.value().to_owned(), serde_json::to_string(&meta)?));
+                }
+            }
+            for (key, encoded) in legacy {
+                streams
+                    .insert(key.as_str(), encoded.as_str())
+                    .map_err(meta_error)?;
+            }
             let _ = write_txn
                 .open_table(IDEMPOTENCY_TABLE)
                 .map_err(|e| LogError::Meta(e.to_string()))?;
@@ -77,6 +89,7 @@ impl MetaStore {
     ) -> LogResult<StreamMetadata> {
         let key = config.id().key();
         let meta = StreamMetadata {
+            stream_id: uuid::Uuid::now_v7().to_string(),
             config: config.clone(),
             created_at_ns,
         };
@@ -175,6 +188,30 @@ impl MetaStore {
                 .map_err(|e| LogError::Meta(e.to_string()))?
                 .is_some()
         };
+        if existed {
+            let prefix = format!("{key}/");
+            for definition in [IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE] {
+                write_txn
+                    .open_table(definition)
+                    .map_err(meta_error)?
+                    .retain(|k, _| !k.starts_with(&prefix))
+                    .map_err(meta_error)?;
+            }
+            write_txn
+                .open_table(CURSORS_TABLE)
+                .map_err(meta_error)?
+                .retain(|k, _| !k.starts_with(&prefix))
+                .map_err(meta_error)?;
+            // Schedules are sorted by time, including legacy keys.
+            write_txn
+                .open_table(DELAYED_TABLE)
+                .map_err(meta_error)?
+                .retain(|_, v| {
+                    !serde_json::from_str::<DelayedRecord>(v)
+                        .is_ok_and(|r| r.namespace == id.namespace && r.stream == id.name)
+                })
+                .map_err(meta_error)?;
+        }
         write_txn
             .commit()
             .map_err(|e| LogError::Meta(e.to_string()))?;

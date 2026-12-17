@@ -1,3 +1,4 @@
+import { Pricing } from "./Pricing";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -1489,7 +1490,7 @@ function AiGatewayView() {
           <div className="kpi-value">{(stats?.total_tokens ?? 0).toLocaleString()}</div>
         </div>
         <div className="card">
-          <div className="kpi-label">Total USD Spend</div>
+          <div className="kpi-label">Estimated USD Spend</div>
           <div className="kpi-value">${usd}</div>
         </div>
         <div className="card">
@@ -1498,6 +1499,7 @@ function AiGatewayView() {
         </div>
       </div>
 
+      <Pricing model={model} />
       <div className="split" style={{ marginBottom: 16 }}>
         <div className="card">
           <strong style={{ display: "block", marginBottom: 10 }}>Providers &amp; Circuit Breakers</strong>
@@ -1571,7 +1573,9 @@ function AiGatewayView() {
             }}
           >
             <div className="row">
-              <input value={model} onChange={(e) => setModel(e.target.value)} style={{ maxWidth: 220 }} />
+              <select aria-label="Chat model" value={model} onChange={(e) => { setModel(e.target.value); setReply(""); }}>
+                {Array.from(new Set([model, ...(stats?.providers.flatMap(p => p.models) ?? [])])).map(m => <option key={m}>{m}</option>)}
+              </select>
               <button type="submit" className="btn btn-accent">
                 <Send size={13} /> Send via /ai/v1/chat/completions
               </button>
@@ -1593,7 +1597,7 @@ function AiGatewayView() {
               <tr>
                 <th>Model / Provider</th>
                 <th>Agent</th>
-                <th>Tokens</th>
+                <th>Input / Output · USD</th>
                 <th>Cache / Guardrails</th>
                 <th>Latency</th>
               </tr>
@@ -1602,10 +1606,10 @@ function AiGatewayView() {
               {(stats?.recent_audits ?? []).map((a) => (
                 <tr key={a.call_id}>
                   <td className="mono">
-                    {a.model} <span className="muted">({a.provider})</span>
+                    {a.served_model || a.model} {a.served_model && a.served_model !== a.model && `(requested ${a.model})`} <span className="muted">({a.provider})</span>
                   </td>
                   <td className="mono">{a.agent_id}</td>
-                  <td className="mono">{a.usage.total_tokens}</td>
+                  <td className="mono">{a.usage.prompt_tokens} / {a.usage.completion_tokens} · ${(a.cost_usd_micros / 1e6).toFixed(6)}</td>
                   <td>
                     <div className="row">
                       {a.cache_hit && <span className="badge badge-teal">cache-hit</span>}

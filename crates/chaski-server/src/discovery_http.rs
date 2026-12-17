@@ -127,8 +127,7 @@ async fn get_asyncapi_spec(
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
     let subjects = state.schemas.list_subjects(false).unwrap_or_default();
 
-    let mut channels = Map::new();
-    let mut operations = Map::new();
+    let (mut channels, mut operations) = (Map::new(), Map::new());
     let mut component_schemas = Map::new();
 
     for subject in &subjects {
@@ -153,12 +152,10 @@ async fn get_asyncapi_spec(
                 "x-chaski-retention-max-age-ms":stream.meta.config.retention_max_age_ms,
                 "x-chaski-retention-max-bytes":stream.meta.config.retention_max_bytes,
                 "x-chaski-compaction":stream.meta.config.compaction_enabled,
+                "x-chaski-stream-id": stream.meta.stream_id,
+                "x-chaski-encrypted": stream.meta.config.encrypted,
                 "address": format!("/v1/namespaces/{ns}/streams/{name}/events"),
-                "description": format!(
-                    "Chaski durable stream '{name}' (partitions={}, schemaless={})",
-                    stream.meta.config.partitions,
-                    stream.meta.config.schemaless
-                ),
+                "description": format!("Chaski durable stream '{name}' (partitions={}, schemaless={})", stream.meta.config.partitions, stream.meta.config.schemaless),
                 "messages": {
                     msg_name.clone(): {
                         "name": msg_name,
@@ -189,6 +186,7 @@ async fn get_asyncapi_spec(
     }
 
     Json(json!({
+        "x-chaski-operational-controls": operational_controls(),
         "x-chaski-schema-governance":crate::schema_governance::capabilities(&policy),
         "asyncapi": "3.0.0",
         "info": {
@@ -476,6 +474,8 @@ async fn get_llmapi_spec(
                 "compaction_enabled":s.meta.config.compaction_enabled,
                 "namespace": s.meta.config.namespace,
                 "partitions": s.meta.config.partitions,
+                "stream_id": s.meta.stream_id,
+                "encrypted": s.meta.config.encrypted,
                 "schemaless": s.meta.config.schemaless,
                 "schema_subject": subjects.iter().find(|sub| *sub == &value_subject),
                 "publish_endpoint": format!("/v1/namespaces/{ns}/streams/{name}/events"),
@@ -486,6 +486,7 @@ async fn get_llmapi_spec(
 
     Json(json!({
         "schema_governance":crate::schema_governance::capabilities(&policy),
+        "operational_controls": operational_controls(),
         "llmapi": "1.0.0",
         "info": {
             "name": "Chaski",
@@ -530,12 +531,8 @@ async fn get_llms_txt(
     let tools = fetch_mcp_tools(&state.mcp).await;
 
     let mut md = String::new();
-    let _ = writeln!(
-        md,
-        "Schema governance for POST /subjects/{{subject}}/versions — {}",
-        crate::schema_governance::capabilities(&policy)
-    );
     let _ = writeln!(md, "# Chaski (v{})", env!("CARGO_PKG_VERSION"));
+    describe_controls(&mut md, &policy);
     let _ = writeln!(
         md,
         "\n> Self-hosted, single-binary Rust event broker built for AI agents (Event-Driven Agentic Architecture).\n"
@@ -630,14 +627,10 @@ async fn get_agents_md(
     let mut md = String::new();
     let _ = writeln!(
         md,
-        "Schema governance for POST /subjects/{{subject}}/versions — {}",
-        crate::schema_governance::capabilities(&policy)
-    );
-    let _ = writeln!(
-        md,
         "# AGENTS.md — Chaski Runtime (v{})\n",
         env!("CARGO_PKG_VERSION")
     );
+    describe_controls(&mut md, &policy);
     let _ = writeln!(
         md,
         "This is a live **Chaski** Event-Driven Agentic Architecture (EDAA) node.\nRead lag via GET /admin/v1/streams/{{ns}}/{{name}}/consumers. Seek and partition growth require operator authorization. Preserve correlation_id and set causation_id to the triggering event ID.\n"
@@ -734,6 +727,7 @@ async fn get_fleet_agbom(
 
     Json(json!({
         "schema_governance":crate::schema_governance::capabilities(&policy),
+        "operational_controls": operational_controls(),
         "agbom_version": "1.0.0",
         "generated_at_ns": now_ns(),
         "broker_version": env!("CARGO_PKG_VERSION"),
@@ -784,6 +778,7 @@ async fn get_agent_agbom(
     let guardrails = state.security.guardrail_policy().await;
 
     Ok(Json(json!({
+        "operational_controls": operational_controls(),
         "agbom_version": "1.0.0",
         "generated_at_ns": now_ns(),
         "namespace": ns,
@@ -863,4 +858,19 @@ async fn get_llms_full_txt(
         md,
     )
         .into_response()
+}
+
+fn operational_controls() -> Value {
+    json!({"pricing":"/admin/v1/ai/pricing","unit":"micro-USD per million input or output tokens",
+        "stream_access_if_enabled":"/admin/v1/streams/{ns}/{name}/access",
+        "encrypted_by_default":false, "encrypted_event_type":"chaski.sealed.v1"})
+}
+
+fn describe_controls(md: &mut String, policy: &crate::schema_governance::Policy) {
+    let _ = writeln!(
+        md,
+        "Schema governance for POST /subjects/{{subject}}/versions — {}\n\nOperational controls — {}\n",
+        crate::schema_governance::capabilities(policy),
+        operational_controls()
+    );
 }

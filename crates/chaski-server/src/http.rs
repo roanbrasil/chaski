@@ -28,6 +28,8 @@ use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
+use crate::stream_access::Permit;
+type AccessPermit = Option<axum::Extension<Permit>>;
 use crate::connect_http::ConnectorEngine;
 use crate::webhooks_http::OutboundWebhookEngine;
 
@@ -142,6 +144,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<serde_json::Valu
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent wire options in the HTTP contract.
 struct CreateStreamBody {
     #[serde(default)]
     namespace: String,
@@ -152,6 +155,8 @@ struct CreateStreamBody {
     schemaless: bool,
     #[serde(default)]
     compaction_enabled: bool,
+    #[serde(default)]
+    encrypted: bool,
     #[serde(default)]
     retention_max_age_ms: u64,
     #[serde(default)]
@@ -171,7 +176,10 @@ const fn default_true() -> bool {
 }
 
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)] // Independent wire options in the HTTP contract.
 struct StreamInfoJson {
+    stream_id: String,
+    encrypted: bool,
     namespace: String,
     name: String,
     partitions: u32,
@@ -193,6 +201,7 @@ async fn create_stream(
     cfg.partitions = body.partitions;
     cfg.visibility_timeout_ms = body.visibility_timeout_ms;
     cfg.schemaless = body.schemaless;
+    cfg.encrypted = body.encrypted;
     cfg.compaction_enabled = body.compaction_enabled;
     cfg.retention_max_age_ms = body.retention_max_age_ms;
     cfg.retention_max_bytes = body.retention_max_bytes;
@@ -204,6 +213,8 @@ async fn create_stream(
     Ok((
         StatusCode::CREATED,
         Json(StreamInfoJson {
+            stream_id: summary.meta.stream_id,
+            encrypted: summary.meta.config.encrypted,
             namespace: summary.meta.config.namespace,
             name: summary.meta.config.name,
             partitions: summary.meta.config.partitions,
@@ -236,6 +247,8 @@ async fn list_streams(
     let out = streams
         .into_iter()
         .map(|s| StreamInfoJson {
+            stream_id: s.meta.stream_id,
+            encrypted: s.meta.config.encrypted,
             namespace: s.meta.config.namespace,
             name: s.meta.config.name,
             partitions: s.meta.config.partitions,
@@ -258,6 +271,8 @@ async fn get_stream(
 ) -> Result<Json<StreamInfoJson>, HttpError> {
     let s = state.broker.get_stream(&ns, &name).await?;
     Ok(Json(StreamInfoJson {
+        stream_id: s.meta.stream_id,
+        encrypted: s.meta.config.encrypted,
         namespace: s.meta.config.namespace,
         name: s.meta.config.name,
         partitions: s.meta.config.partitions,
@@ -413,6 +428,7 @@ async fn inspect_dataplane_payload(
 
 #[allow(clippy::too_many_lines)]
 async fn publish_event(
+    permit: AccessPermit,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     headers: HeaderMap,
@@ -423,11 +439,18 @@ async fn publish_event(
         .get("x-client-cert-subject")
         .and_then(|v| v.to_str().ok());
 
-    let principal = state
-        .security
-        .authenticate(auth_hdr, mtls_hdr)
-        .await
-        .map_err(|e| auth_err_to_response(&e))?;
+    let principal = if let Some(p) = &permit {
+        if !p.producer(&ns, &stream) {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+        p.principal()
+    } else {
+        state
+            .security
+            .authenticate(auth_hdr, mtls_hdr)
+            .await
+            .map_err(|e| auth_err_to_response(&e))?
+    };
 
     state
         .security
@@ -561,6 +584,15 @@ async fn publish_event(
         }
     }
 
+    if permit.as_ref().is_some_and(|p| !p.valid()) {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    if let Ok(meta) = state.broker.stream_metadata(&ns, &stream)
+        && meta.config.encrypted
+    {
+        chaski_core::validate_sealed(&mut env, &meta.stream_id)
+            .map_err(|err| HttpError(err).into_response())?;
+    }
     let out = match state.broker.publish(&ns, &stream, env.clone()).await {
         Ok(out) => out,
         Err(BrokerError::SchemaValidation(msg)) => {
@@ -712,14 +744,22 @@ const fn default_limit() -> usize {
 }
 
 async fn list_events(
+    permit: AccessPermit,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<ListEventsQuery>,
-) -> Result<Json<serde_json::Value>, HttpError> {
+) -> Result<Json<serde_json::Value>, Response> {
+    if permit
+        .as_ref()
+        .is_some_and(|p| !p.history(&ns, &stream) || q.decrypt_pii)
+    {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
     let deliveries = state
         .broker
         .read_events(&ns, &stream, q.from_sequence, q.limit)
-        .await?;
+        .await
+        .map_err(|err| HttpError(err).into_response())?;
     let mut events: Vec<serde_json::Value> = deliveries.iter().map(delivery_to_json).collect();
     if q.decrypt_pii {
         let privacy = state.security.privacy();
@@ -768,34 +808,65 @@ fn delivery_to_json(d: &Delivery) -> serde_json::Value {
 }
 
 async fn subscribe_sse(
+    permit: AccessPermit,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<SubscribeQuery>,
-) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, HttpError> {
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, Response> {
     use futures::StreamExt;
     use tokio_stream::wrappers::ReceiverStream;
 
-    let rx = state.broker.subscribe(query_to_opts(ns, stream, q)).await?;
-    let stream = ReceiverStream::new(rx).map(|delivery| {
-        let data = delivery_to_json(&delivery).to_string();
-        Ok(SseEvent::default().event("message").data(data))
-    });
+    if permit
+        .as_ref()
+        .is_some_and(|p| !p.consumer(&ns, &stream, &q.group))
+    {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let rx = state
+        .broker
+        .subscribe(query_to_opts(ns, stream, q))
+        .await
+        .map_err(|err| HttpError(err).into_response())?;
+    let stream = ReceiverStream::new(rx)
+        .take_while(move |_| std::future::ready(permit.as_ref().is_none_or(|p| p.valid())))
+        .map(|delivery| {
+            let data = delivery_to_json(&delivery).to_string();
+            Ok(SseEvent::default().event("message").data(data))
+        });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn subscribe_ws(
+    permit: AccessPermit,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<SubscribeQuery>,
     ws: WebSocketUpgrade,
-) -> Result<Response, HttpError> {
-    let rx = state.broker.subscribe(query_to_opts(ns, stream, q)).await?;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx)))
+) -> Result<Response, Response> {
+    if permit
+        .as_ref()
+        .is_some_and(|p| !p.consumer(&ns, &stream, &q.group))
+    {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let rx = state
+        .broker
+        .subscribe(query_to_opts(ns, stream, q))
+        .await
+        .map_err(|err| HttpError(err).into_response())?;
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx, permit)))
 }
 
-async fn handle_ws(mut socket: WebSocket, mut rx: tokio::sync::mpsc::Receiver<Delivery>) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    mut rx: tokio::sync::mpsc::Receiver<Delivery>,
+    permit: AccessPermit,
+) {
     while let Some(delivery) = rx.recv().await {
+        if permit.as_ref().is_some_and(|p| !p.valid()) {
+            break;
+        }
         let text = delivery_to_json(&delivery).to_string();
         if socket.send(WsMessage::Text(text.into())).await.is_err() {
             break;

@@ -148,6 +148,8 @@ deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit &
 
 ## Documentation
 
+- [Exemplos por menu, avaliação e custos](docs/guides/samples.md) · [Permissões e criptografia](docs/guides/stream-access.md) · [Governança](docs/guides/schema-governance.md)
+
 - **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://roanbrasil.dev/chaski/)**
 - [Quickstart & SDKs](docs/guides/quickstart.md) · [ChaskiDB & Chaski Connect](docs/guides/chaskidb.md) · [Agentic & EIP Patterns](docs/guides/agentic-patterns.md) · [Zero-Trust Security & Privacy](docs/guides/security.md)
 - [Embedded Web Console & API Explorer Guide](docs/guides/web-console.md)

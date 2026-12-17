@@ -110,6 +110,11 @@ export interface ApprovalRequest {
   late_decisions: string[];
 }
 
+export interface ModelRates {
+  input_per_1m_usd_micros: number;
+  output_per_1m_usd_micros: number;
+}
+
 export interface AiGatewayStats {
   total_calls: number;
   cache_hits: number;
@@ -121,6 +126,7 @@ export interface AiGatewayStats {
     agent_id: string;
     task_id: string;
     model: string;
+    served_model: string;
     provider: string;
     latency_ms: number;
     usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
@@ -285,6 +291,13 @@ export const api = {
         comment,
         expected_args_sha256,
       }),
+    }),
+  aiPricing: () => reqJson<Record<string, ModelRates>>("/admin/v1/ai/pricing"),
+  aiSetPricing: (model: string, pricing: ModelRates | null) =>
+    reqJson<Record<string, ModelRates>>("/admin/v1/ai/pricing", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, pricing }),
     }),
   aiStats: () => reqJson<AiGatewayStats>("/admin/v1/ai/stats"),
   aiListKeys: () => reqJson<{ keys: VirtualKeyRecord[] }>("/admin/v1/ai/keys"),

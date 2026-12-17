@@ -92,6 +92,7 @@ class ChaskiClient:
         namespace: str | None = None,
         partitions: int = 1,
         schemaless: bool = True,
+        encrypted: bool = False,
     ) -> dict[str, Any]:
         ns = namespace or self.namespace
         return self._request(
@@ -102,12 +103,21 @@ class ChaskiClient:
                 "name": name,
                 "partitions": partitions,
                 "schemaless": schemaless,
+                **({"encrypted": True} if encrypted else {}),
             },
         )
 
     def list_streams(self) -> list[dict[str, Any]]:
         res = self._request("GET", "/admin/v1/streams")
-        return res.get("streams", [])
+        return res if isinstance(res, list) else res.get("streams", [])
+
+    def publish_sealed(self, stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
+        """Publish a sealed body from Recipient.seal without generating a new ID."""
+        if envelope.get("type") != "chaski.sealed.v1":
+            raise ValueError("expected a sealed agent envelope")
+        ns = urllib.parse.quote(self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        return self._request("POST", f"/v1/namespaces/{ns}/streams/{st}/events", envelope)
 
     def publish(
         self,

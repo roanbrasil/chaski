@@ -296,3 +296,45 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn producer_cannot_substitute_a_schema_from_another_subject() {
+    use chaski_core::SchemaValidator;
+    let dir = tempdir().unwrap();
+    let registry = SchemaRegistry::open(&dir.path().join("schemas.redb")).unwrap();
+    let register = |name: &str| {
+        registry
+            .register(
+                name,
+                SchemaType::Json,
+                r#"{"type":"number"}"#,
+                vec![],
+                ContractMetadata::default(),
+            )
+            .unwrap()
+            .id
+    };
+    let global = register("orders-value");
+    let other = register("returns-value");
+    assert!(
+        registry
+            .validate_publish("sales", "orders", global, b"3")
+            .is_ok()
+    );
+    assert!(
+        registry
+            .validate_publish("sales", "orders", other, b"3")
+            .is_err()
+    );
+    let local = register("sales/orders-value");
+    assert!(
+        registry
+            .validate_publish("sales", "orders", global, b"3")
+            .is_err()
+    );
+    assert!(
+        registry
+            .validate_publish("sales", "orders", local, b"3")
+            .is_ok()
+    );
+}

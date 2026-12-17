@@ -47,11 +47,23 @@ impl From<tonic::Status> for ClientError {
     }
 }
 
+#[derive(Debug, Clone)]
+struct Bearer(Option<tonic::metadata::AsciiMetadataValue>);
+impl tonic::service::Interceptor for Bearer {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        if let Some(value) = &self.0 {
+            req.metadata_mut().insert("authorization", value.clone());
+        }
+        Ok(req)
+    }
+}
+type AuthChannel = tonic::service::interceptor::InterceptedService<Channel, Bearer>;
+
 /// Async gRPC client for Chaski's `BrokerService` and `AdminService`.
 #[derive(Debug, Clone)]
 pub struct ChaskiClient {
-    broker: BrokerServiceClient<Channel>,
-    admin: AdminServiceClient<Channel>,
+    broker: BrokerServiceClient<AuthChannel>,
+    admin: AdminServiceClient<AuthChannel>,
 }
 
 impl ChaskiClient {
@@ -60,10 +72,29 @@ impl ChaskiClient {
     /// # Errors
     /// Returns [`ClientError::Transport`] if the endpoint is unreachable or invalid.
     pub async fn connect(endpoint: impl Into<String>) -> ClientResult<Self> {
-        let channel = Endpoint::from_shared(endpoint.into())?.connect().await?;
+        Self::connect_inner(endpoint.into(), Bearer(None)).await
+    }
+
+    /// Connect using a single stream grant or an administrative bearer.
+    ///
+    /// # Errors
+    /// Returns a transport error or an invalid credential error.
+    pub async fn connect_with_token(
+        endpoint: impl Into<String>,
+        token: &str,
+    ) -> ClientResult<Self> {
+        let mut value: tonic::metadata::AsciiMetadataValue = format!("Bearer {token}")
+            .parse()
+            .map_err(|_| tonic::Status::invalid_argument("invalid credential"))?;
+        value.set_sensitive(true);
+        Self::connect_inner(endpoint.into(), Bearer(Some(value))).await
+    }
+
+    async fn connect_inner(endpoint: String, auth: Bearer) -> ClientResult<Self> {
+        let channel = Endpoint::from_shared(endpoint)?.connect().await?;
         Ok(Self {
-            broker: BrokerServiceClient::new(channel.clone()),
-            admin: AdminServiceClient::new(channel),
+            broker: BrokerServiceClient::with_interceptor(channel.clone(), auth.clone()),
+            admin: AdminServiceClient::with_interceptor(channel, auth),
         })
     }
 
@@ -90,6 +121,7 @@ impl ChaskiClient {
             retention_max_bytes: 0,
             schemaless,
             compaction_enabled: false,
+            encrypted: false,
             max_deliveries: 5,
             visibility_timeout_ms: 30_000,
         };

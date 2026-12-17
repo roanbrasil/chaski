@@ -25,6 +25,7 @@ pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
 pub mod pipes_http;
+mod pricing_http;
 pub mod prompts_http;
 pub mod reflection_http;
 pub mod saga_http;
@@ -32,6 +33,7 @@ pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
 pub mod snapshot_http;
+mod stream_access;
 pub mod ui;
 pub mod webhooks_http;
 pub mod windows_http;
@@ -155,6 +157,7 @@ where
     let broker = Broker::open(&config.data_dir)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+    let access = stream_access::Access::load(&config.data_dir, &broker, &schema_registry)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
@@ -167,6 +170,7 @@ where
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
     let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
+    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
@@ -288,13 +292,20 @@ where
     let budgets_for_task = Arc::clone(&budgets);
     let handle = tokio::spawn(async move {
         let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
+        let admin = access.clone();
+        let mut grpc = GrpcBrokerService::new(Arc::clone(&broker_for_task));
+        grpc.access = access.clone();
         let grpc_future = TonicServer::builder()
-            .add_service(BrokerServiceServer::new(GrpcBrokerService::new(
-                Arc::clone(&broker_for_task),
-            )))
-            .add_service(AdminServiceServer::new(GrpcAdminService::new(Arc::clone(
-                &broker_for_task,
-            ))))
+            .add_service(BrokerServiceServer::new(grpc))
+            .add_service(AdminServiceServer::with_interceptor(
+                GrpcAdminService::new(Arc::clone(&broker_for_task)),
+                move |req: tonic::Request<()>| {
+                    if let Some(a) = &admin {
+                        a.check_admin(&req)?;
+                    }
+                    Ok(req)
+                },
+            ))
             .serve_with_incoming_shutdown(grpc_incoming, async move {
                 let _ = grpc_shutdown_rx.recv().await;
             });
@@ -356,6 +367,7 @@ where
             kv_store,
             object_store,
         ))
+        .merge(prices)
         .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
         .merge(mcp_http::build_mcp_router(
             Arc::clone(&mcp_for_task),
@@ -400,6 +412,11 @@ where
         .merge(ui::build_ui_router());
         let router = if let Some(policy) = governance {
             router.layer(axum::Extension(policy))
+        } else {
+            router
+        };
+        let router = if let Some(access) = access {
+            stream_access::protect(router, access)
         } else {
             router
         };

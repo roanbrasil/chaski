@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
-struct Server(Child);
+struct Server(Child, String);
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -38,6 +38,7 @@ async fn start_with(dir: &Path, options: &[(&str, &str)]) -> (Server, String, Ch
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
+        format!("http://{grpc}"),
     );
     for _ in 0..300 {
         assert!(server.0.try_wait().unwrap().is_none());
@@ -269,5 +270,162 @@ async fn grpc_judge_enforces_signed_decisions_and_local_filter() {
             .await
             .unwrap(),
         json!([1])
+    );
+}
+
+const ADMIN: &str = "only-used-in-isolated-local-tests-123456";
+async fn grant(http: &reqwest::Client, path: &str, id: &str, role: &str, group: &str) -> Value {
+    let result = http
+        .post(path)
+        .bearer_auth(ADMIN)
+        .json(&json!({
+            "principal":"billing","role":role,"ttl_seconds":120,"group":group,"stream_id":id
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    result.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn grants_bind_producer_consumer_group_and_stream_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = [("CHASKI_STREAM_ADMIN_TOKEN", ADMIN)];
+    let (server, base, mut anonymous) = start_with(dir.path(), &config).await;
+    let mut admin = ChaskiClient::connect_with_token(&server.1, ADMIN)
+        .await
+        .unwrap();
+    assert!(
+        anonymous
+            .create_stream("default", "orders", 1, true)
+            .await
+            .is_err()
+    );
+    let orders = admin
+        .create_stream("default", "orders", 1, true)
+        .await
+        .unwrap();
+    assert!(!orders.config.unwrap().encrypted);
+    let http = reqwest::Client::new();
+    let path = format!("{base}/admin/v1/streams/default/orders/access");
+    assert_eq!(http.get(&path).send().await.unwrap().status(), 401);
+    let writer = grant(&http, &path, &orders.stream_id, "producer", "").await;
+    let reader = grant(&http, &path, &orders.stream_id, "consumer", "invoices").await;
+    let wt = writer["token"].as_str().unwrap();
+    let rt = reader["token"].as_str().unwrap();
+    check_scopes(&server, wt, rt).await;
+    let catalog = http
+        .get(&path)
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!catalog.contains(wt) && !catalog.contains(rt));
+    assert!(catalog.contains("invoices"));
+    drop(server);
+    let (server, base, _) = start_with(dir.path(), &config).await;
+    let mut producer = ChaskiClient::connect_with_token(&server.1, wt)
+        .await
+        .unwrap();
+    producer
+        .publish_payload("default", "orders", "demo", "", "persisted")
+        .await
+        .unwrap();
+    let path = format!("{base}/admin/v1/streams/default/orders");
+    let revoke = format!("{path}/access/{}", writer["grant"]["id"].as_str().unwrap());
+    assert_eq!(
+        http.delete(revoke)
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(
+        producer
+            .publish_payload("default", "orders", "demo", "", "revoked")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        http.delete(&path)
+            .bearer_auth(ADMIN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut admin = ChaskiClient::connect_with_token(&server.1, ADMIN)
+        .await
+        .unwrap();
+    let new = admin
+        .create_stream("default", "orders", 1, true)
+        .await
+        .unwrap();
+    assert_ne!(orders.stream_id, new.stream_id);
+    let mut consumer = ChaskiClient::connect_with_token(&server.1, rt)
+        .await
+        .unwrap();
+    assert!(
+        consumer
+            .subscribe("default", "orders", "invoices", StartPosition::Earliest)
+            .await
+            .is_err()
+    );
+}
+
+async fn check_scopes(server: &Server, wt: &str, rt: &str) {
+    let mut producer = ChaskiClient::connect_with_token(&server.1, wt)
+        .await
+        .unwrap();
+    let mut consumer = ChaskiClient::connect_with_token(&server.1, rt)
+        .await
+        .unwrap();
+    assert!(
+        consumer
+            .publish_payload("default", "orders", "demo", "", "x")
+            .await
+            .is_err()
+    );
+    assert!(producer.get_stream("default", "orders").await.is_err());
+    assert!(
+        producer
+            .publish_payload("default", "other", "demo", "", "x")
+            .await
+            .is_err()
+    );
+    assert!(
+        consumer
+            .subscribe("default", "orders", "different", StartPosition::Earliest)
+            .await
+            .is_err()
+    );
+    let mut stream = consumer
+        .subscribe("default", "orders", "invoices", StartPosition::Earliest)
+        .await
+        .unwrap();
+    producer
+        .publish_payload("default", "orders", "demo", "", "hello")
+        .await
+        .unwrap();
+    let msg = timeout(Duration::from_secs(4), stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(msg.event.unwrap().sender, "agent:billing");
+    assert!(
+        consumer
+            .ack("default", "orders", "invoices", msg.delivery_id)
+            .await
+            .unwrap()
     );
 }

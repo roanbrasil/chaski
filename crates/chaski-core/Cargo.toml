@@ -12,6 +12,7 @@ authors.workspace = true
 anyhow.workspace = true
 redb.workspace = true
 bytes.workspace = true
+base64.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true
 prost.workspace = true

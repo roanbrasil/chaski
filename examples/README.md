@@ -1,5 +1,7 @@
 # Chaski Runnable Samples
 
+[Exemplos por menu e triagem integrada](../docs/guides/samples.md)
+
 | Sample | Command | What it demonstrates |
 | :--- | :--- | :--- |
 | **Pub/Sub + Request-Reply** | `cargo run -p chaski-client --example pubsub_reqrep` | Embedded server, partitioned streams, consumer group ack, and synchronous request-reply over gRPC. |

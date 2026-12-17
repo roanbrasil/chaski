@@ -1,5 +1,7 @@
 # Embedded Web Console v7 & OpenAPI 3.1 Explorer Guide
 
+[Exemplos executáveis dos 17 menus e fluxo integrado em português](samples.md)
+
 Chaski compiles its entire React + TypeScript operational control plane directly into the single binary (`web/dist/index.html`, zero external CDN dependencies) and serves it at **`/ui`**, alongside an air-gap-ready interactive **OpenAPI 3.1 Explorer** at **`/docs`**.
 
 ---

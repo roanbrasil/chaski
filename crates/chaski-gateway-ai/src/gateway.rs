@@ -198,6 +198,28 @@ impl AiGateway {
         routes.insert(model_alias.into(), provider_chain);
     }
 
+    /// Snapshot of configured rates. The wildcard is the fallback tariff.
+    pub async fn prices(&self) -> HashMap<String, ModelPricing> {
+        let mut prices = self.pricing.read().await.clone();
+        prices.entry("*".to_owned()).or_default();
+        prices
+    }
+
+    /// Atomically install a price catalog.
+    pub async fn replace_prices(&self, prices: HashMap<String, ModelPricing>) {
+        *self.pricing.write().await = prices;
+    }
+
+    async fn rate(&self, served: &str, requested: &str) -> ModelPricing {
+        let prices = self.pricing.read().await;
+        prices
+            .get(served)
+            .or_else(|| prices.get(requested))
+            .or_else(|| prices.get("*"))
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Configures per-model pricing in USD microdollars.
     pub async fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
         let mut map = self.pricing.write().await;
@@ -509,13 +531,7 @@ impl AiGateway {
         }
 
         // 6. Settle actual token/USD cost against reservation
-        let pricing = self
-            .pricing
-            .read()
-            .await
-            .get(&req.model)
-            .copied()
-            .unwrap_or_default();
+        let pricing = self.rate(&resp.model, &req.model).await;
         let cost_micros = pricing.cost_usd_micros(resp.usage);
         self.settle_reservation(
             reserved_key_hash.as_deref(),
@@ -573,7 +589,14 @@ impl AiGateway {
             };
             match provider.embeddings(&req).await {
                 Ok(resp) => {
-                    self.settle_reservation(reserved.as_deref(), 100, 10).await;
+                    let cost = self
+                        .rate(&resp.model, &req.model)
+                        .await
+                        .cost_usd_micros(resp.usage);
+                    self.settle_reservation(reserved.as_deref(), 100, cost)
+                        .await;
+                    self.record_usage(resp.usage.total_tokens, cost, false)
+                        .await;
                     return Ok(resp);
                 }
                 Err(err) => {
@@ -675,6 +698,16 @@ impl AiGateway {
         }
     }
 
+    async fn record_usage(&self, tokens: u64, cost: u64, cache_hit: bool) {
+        *self.stats_calls.write().await += 1;
+        if cache_hit {
+            *self.stats_cache_hits.write().await += 1;
+        }
+        *self.stats_tokens.write().await += tokens;
+        let mut spend = self.stats_cost_micros.write().await;
+        *spend = spend.saturating_add(cost);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn record_audit(
         &self,
@@ -687,12 +720,8 @@ impl AiGateway {
         cache_hit: bool,
         guardrail_notes: Vec<String>,
     ) {
-        *self.stats_calls.write().await += 1;
-        if cache_hit {
-            *self.stats_cache_hits.write().await += 1;
-        }
-        *self.stats_tokens.write().await += resp.usage.total_tokens;
-        *self.stats_cost_micros.write().await += cost_usd_micros;
+        self.record_usage(resp.usage.total_tokens, cost_usd_micros, cache_hit)
+            .await;
 
         let audit = LlmAuditEvent {
             call_id: resp.id.clone(),
@@ -704,6 +733,7 @@ impl AiGateway {
             },
             task_id: ctx.task_id.clone(),
             model: req.model.clone(),
+            served_model: resp.model.clone(),
             provider: provider.to_owned(),
             latency_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             usage: resp.usage,

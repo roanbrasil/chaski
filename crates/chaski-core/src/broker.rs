@@ -289,6 +289,11 @@ impl Broker {
                 "namespace and stream must each be a single path component".to_owned(),
             ));
         }
+        if config.encrypted && (!config.schemaless || config.compaction_enabled) {
+            return Err(BrokerError::InvalidArgument(
+                "encrypted streams require schemaless=true and compaction_enabled=false".into(),
+            ));
+        }
         if config.partitions > 4096 {
             return Err(BrokerError::InvalidArgument(
                 "at most 4096 partitions per stream".into(),
@@ -449,6 +454,20 @@ impl Broker {
         Ok(next)
     }
 
+    /// Read stream identity without opening partition files.
+    ///
+    /// # Errors
+    /// Returns a storage or missing-stream error.
+    pub fn stream_metadata(&self, namespace: &str, name: &str) -> BrokerResult<StreamMetadata> {
+        let id = StreamId::new(normalize_namespace(namespace), name);
+        self.meta
+            .get_stream(&id)?
+            .ok_or(BrokerError::StreamNotFound {
+                namespace: id.namespace,
+                name: id.name,
+            })
+    }
+
     /// Runs key compaction across all partitions of a stream.
     ///
     /// # Errors
@@ -542,6 +561,9 @@ impl Broker {
                 name: stream.to_owned(),
             })?;
 
+        if meta.config.encrypted {
+            crate::sealed::validate(&mut event, &meta.stream_id)?;
+        }
         normalize_envelope(&mut event);
         let message_id = event.id.clone();
 
@@ -820,7 +842,14 @@ impl Broker {
         tokio::spawn(async move {
             if opts.consumer_group.is_empty() {
                 broker
-                    .run_ephemeral_subscription(id, partitions, opts, tx, &mut live_rx)
+                    .run_ephemeral_subscription(
+                        id,
+                        partitions,
+                        &meta.stream_id,
+                        opts,
+                        tx,
+                        &mut live_rx,
+                    )
                     .await;
             } else {
                 let key = (id.clone(), opts.consumer_group.clone());
@@ -833,7 +862,7 @@ impl Broker {
                     .or_default()
                     .push(member);
                 broker
-                    .run_group_subscription(id, member, opts, tx, &mut live_rx)
+                    .run_group_subscription(id, member, &meta.stream_id, opts, tx, &mut live_rx)
                     .await;
                 let mut map = broker.members.write().await;
                 if let Some(members) = map.get_mut(&key) {
@@ -873,6 +902,7 @@ impl Broker {
         &self,
         id: StreamId,
         mut partitions: u32,
+        generation: &str,
         opts: SubscriptionOptions,
         tx: mpsc::Sender<Delivery>,
         live_rx: &mut broadcast::Receiver<LiveEvent>,
@@ -890,6 +920,9 @@ impl Broker {
             let Ok(Some(stream)) = self.meta.get_stream(&id) else {
                 return;
             };
+            if stream.stream_id != generation {
+                return;
+            }
             partitions = stream.config.partitions;
             next_seq.resize(partitions as usize, 1);
             for p in 0..partitions {
@@ -939,6 +972,7 @@ impl Broker {
         &self,
         id: StreamId,
         member: Uuid,
+        generation: &str,
         opts: SubscriptionOptions,
         tx: mpsc::Sender<Delivery>,
         live_rx: &mut broadcast::Receiver<LiveEvent>,
@@ -954,6 +988,9 @@ impl Broker {
             let Ok(Some(stream)) = self.meta.get_stream(&id) else {
                 return;
             };
+            if stream.stream_id != generation {
+                return;
+            }
             let partitions = stream.config.partitions;
             let key = (id.clone(), group.clone());
             let (rank, count) = {
