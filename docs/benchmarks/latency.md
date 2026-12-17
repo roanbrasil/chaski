@@ -91,3 +91,16 @@ A revisão local `91339d4` usou Docker com volumes persistentes. No Pi 5 a revis
 | Pi 5 completo | 300 | 26,25 | 35,12 | 70,71 | 28,47 |
 
 Os picos acima de um segundo persistem. O host continuou sob pressão de I/O em ambas as séries. Os perfis rodaram em sequência, sem controle da carga externa. Para verificar causalidade, alternar a ordem em disco dedicado e correlacionar o tempo de espera na fila de commits, a sincronização de cada arquivo e o agendamento do consumidor. Não usar esta amostra para escolher o perfil mais rápido.
+
+### Controle da ordem de execução
+
+Repetimos com a mesma imagem local e os mesmos volumes, alternando a ordem. Cada rodada teve 300 ciclos de 1 KiB e 50 aquecimentos. O indicador Linux de pressão de I/O `some avg10` no início das rodadas ficou entre 1,97% e 7,12%. Em amostras durante a série anterior ele chegou a 37,25%. Esse indicador descreve o host inteiro. Ele não identifica o processo responsável.
+
+| Ordem | Perfil | p50 (ms) | p99 (ms) | Máximo (ms) | Ciclos/s |
+|---|---|---:|---:|---:|---:|
+| 1 | Leve | 5,75 | 11,58 | 15,53 | 119,09 |
+| 2 | Completo | 5,14 | 9,63 | 15,19 | 124,29 |
+| 3 | Completo | 6,62 | 10,48 | 13,89 | 106,75 |
+| 4 | Leve | 6,54 | 12,06 | 16,19 | 104,57 |
+
+[Resultados brutos](results/profiles.txt). Execute `tools/bench_profiles.sh` com os dois serviços ativos. Defina `LATENCY` para o caminho do binário de benchmark, `FULL` e `LIGHT` para os endpoints gRPC, `COUNT` e `BYTES` para a carga. Cada execução cria quatro streams. O p99 menor desta repetição não garante um limite sob contenção.
