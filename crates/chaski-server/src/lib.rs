@@ -29,6 +29,7 @@ pub mod prompts_http;
 pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
+mod schema_governance;
 pub mod schema_http;
 pub mod snapshot_http;
 pub mod ui;
@@ -152,6 +153,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let broker = Broker::open(&config.data_dir)?;
+    let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
@@ -396,6 +398,11 @@ where
         ))
         .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());
+        let router = if let Some(policy) = governance {
+            router.layer(axum::Extension(policy))
+        } else {
+            router
+        };
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
         });

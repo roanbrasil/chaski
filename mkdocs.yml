@@ -69,6 +69,7 @@ nav:
   - Guides:
       - Quickstart & SDKs: guides/quickstart.md
       - Delivery and recovery (PT-BR): guides/delivery.md
+      - Schema governance (PT-BR): guides/schema-governance.md
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md

@@ -126,6 +126,13 @@ async fn openapi_spec() -> Json<Value> {
             "202",
         ),
         (
+            "/subjects/{subject}/versions",
+            "post",
+            "Schema Registry & CDC",
+            "Register a contract under optional security and semantic review",
+            "200",
+        ),
+        (
             "/subjects",
             "get",
             "Schema Registry & CDC",

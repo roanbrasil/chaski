@@ -117,6 +117,7 @@ fn channel_payload(name: &str, component_schemas: &Map<String, Value>) -> Value 
 }
 
 async fn get_asyncapi_spec(
+    policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
     headers: HeaderMap,
@@ -188,6 +189,7 @@ async fn get_asyncapi_spec(
     }
 
     Json(json!({
+        "x-chaski-schema-governance":crate::schema_governance::capabilities(&policy),
         "asyncapi": "3.0.0",
         "info": {
             "title": "Chaski Event-Driven Agentic Broker",
@@ -224,11 +226,62 @@ async fn get_asyncapi_spec(
     }))
 }
 
-async fn import_asyncapi_spec(
-    State(state): State<DiscoveryState>,
-    Query(query): Query<SpecQuery>,
-    Json(doc): Json<Value>,
-) -> Result<(StatusCode, Json<AsyncApiImportReport>), Response> {
+async fn review_import(
+    gate: &crate::schema_governance::Governance,
+    registry: &SchemaRegistry,
+    doc: &Value,
+) -> Result<(), Response> {
+    let mut schemas = std::collections::BTreeMap::new();
+    if let Some(components) = doc
+        .pointer("/components/schemas")
+        .and_then(Value::as_object)
+    {
+        schemas.extend(
+            components
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+    }
+    if let Some(channels) = doc.get("channels").and_then(Value::as_object) {
+        for (key, chan) in channels {
+            if let Some(raw) = extract_channel_payload_schema(chan) {
+                let name = chan
+                    .get("x-chaski-stream")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| sanitize_channel_to_stream(key), str::to_owned);
+                if schemas
+                    .insert(format!("{name}-value"), raw.clone())
+                    .is_some_and(|old| old != raw)
+                {
+                    return Err(
+                        (StatusCode::CONFLICT, "duplicate schema in import").into_response()
+                    );
+                }
+            }
+        }
+    }
+    if schemas.len() > 32 {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "split governed imports into at most 32 schemas",
+        )
+            .into_response());
+    }
+    for (subject, schema) in schemas {
+        gate.review(
+            registry,
+            &subject,
+            SchemaType::Json,
+            &schema.to_string(),
+            &ContractMetadata::default(),
+            &Value::Null,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn import_version(doc: &Value) -> Result<&str, Response> {
     let Some(version) = doc.get("asyncapi").and_then(Value::as_str) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -244,7 +297,21 @@ async fn import_asyncapi_spec(
             .into_response());
     }
 
+    Ok(version)
+}
+
+async fn import_asyncapi_spec(
+    policy: crate::schema_governance::Policy,
+    State(state): State<DiscoveryState>,
+    Query(query): Query<SpecQuery>,
+    Json(doc): Json<Value>,
+) -> Result<(StatusCode, Json<AsyncApiImportReport>), Response> {
+    let version = import_version(&doc)?;
     let ns = normalize_namespace(&query.namespace);
+    let _guard = crate::schema_governance::begin(&policy, None)?;
+    if let Some(gate) = &policy {
+        review_import(gate, &state.schemas, &doc).await?;
+    }
     let mut streams_created = Vec::new();
     let mut streams_existing = Vec::new();
     let mut schemas_registered = Vec::new();
@@ -377,6 +444,7 @@ async fn fetch_mcp_tools(mcp: &McpGateway) -> Vec<Value> {
 }
 
 async fn get_llmapi_spec(
+    policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
     headers: HeaderMap,
@@ -417,6 +485,7 @@ async fn get_llmapi_spec(
         .collect();
 
     Json(json!({
+        "schema_governance":crate::schema_governance::capabilities(&policy),
         "llmapi": "1.0.0",
         "info": {
             "name": "Chaski",
@@ -449,6 +518,7 @@ async fn get_llmapi_spec(
 }
 
 async fn get_llms_txt(
+    policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
     headers: HeaderMap,
@@ -460,6 +530,11 @@ async fn get_llms_txt(
     let tools = fetch_mcp_tools(&state.mcp).await;
 
     let mut md = String::new();
+    let _ = writeln!(
+        md,
+        "Schema governance for POST /subjects/{{subject}}/versions — {}",
+        crate::schema_governance::capabilities(&policy)
+    );
     let _ = writeln!(md, "# Chaski (v{})", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(
         md,
@@ -539,6 +614,7 @@ async fn get_llms_txt(
 /// Dynamic AAIF-standard `AGENTS.md` describing how autonomous agents should interact
 /// with this running Chaski node (protocols, safety guardrails, discovery specs & tools).
 async fn get_agents_md(
+    policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
     headers: HeaderMap,
@@ -552,6 +628,11 @@ async fn get_agents_md(
     let guardrails = state.security.guardrail_policy().await;
 
     let mut md = String::new();
+    let _ = writeln!(
+        md,
+        "Schema governance for POST /subjects/{{subject}}/versions — {}",
+        crate::schema_governance::capabilities(&policy)
+    );
     let _ = writeln!(
         md,
         "# AGENTS.md — Chaski Runtime (v{})\n",
@@ -627,6 +708,7 @@ async fn get_agents_md(
 
 /// Fleet-wide **Agent Bill of Materials (`AgBOM`)** aligned with CSA / OWASP Agentic standards.
 async fn get_fleet_agbom(
+    policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
     Query(query): Query<SpecQuery>,
 ) -> Json<Value> {
@@ -651,6 +733,7 @@ async fn get_fleet_agbom(
         .collect();
 
     Json(json!({
+        "schema_governance":crate::schema_governance::capabilities(&policy),
         "agbom_version": "1.0.0",
         "generated_at_ns": now_ns(),
         "broker_version": env!("CARGO_PKG_VERSION"),
