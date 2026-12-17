@@ -77,3 +77,17 @@ O script usa um Vault dev isolado, chave pública em cache e abertura da chave d
 O experimento comprime cada mensagem com Zstd nível 1, registra tamanho e SHA-256 dentro do envelope, depois cifra. O leitor autentica e abre AES-GCM antes de descomprimir, limita a saída a 1 MiB e verifica o hash. Um hash simples detecta corrupção acidental. Um emissor malicioso pode trocar tanto os dados quanto um hash externo. Para autenticar use o envelope autenticado ou assinatura com identidade confiável. Não exponha um hash de conteúdo sensível no cabeçalho.
 
 Evite comprimir no mesmo contexto segredos e texto controlável por terceiros. A variação do tamanho pode revelar informações mesmo após cifrar. Consulte a discussão de [compressão e confidencialidade na RFC 9114](https://www.rfc-editor.org/rfc/rfc9114.html). A compressão está restrita ao benchmark. O SDK e o protocolo continuam sem ativação automática.
+
+## Repetição nos serviços em execução
+
+A revisão local `91339d4` usou Docker com volumes persistentes. No Pi 5 a revisão foi `45a718a`. Cliente gRPC no próprio host, 1 KiB, 50 aquecimentos, sincronização dos segmentos por intervalo. Tempo em ms entre publicação e recebimento. A taxa inclui o ACK.
+
+| Ambiente | Ciclos | p50 | p99 | Máximo | Ciclos/s |
+|---|---:|---:|---:|---:|---:|
+| AMD64 completo durante testes | 300 | 6,92 | 95,89 | 565,21 | 60,47 |
+| AMD64 leve durante testes | 300 | 6,09 | 918,45 | 2081,63 | 12,05 |
+| AMD64 completo após testes | 1000 | 6,68 | 123,02 | 507,97 | 62,02 |
+| AMD64 leve após testes | 1000 | 6,84 | 1018,03 | 1838,19 | 12,21 |
+| Pi 5 completo | 300 | 26,25 | 35,12 | 70,71 | 28,47 |
+
+Os picos acima de um segundo persistem. O host continuou sob pressão de I/O em ambas as séries. Os perfis rodaram em sequência, sem controle da carga externa. Para verificar causalidade, alternar a ordem em disco dedicado e correlacionar o tempo de espera na fila de commits, a sincronização de cada arquivo e o agendamento do consumidor. Não usar esta amostra para escolher o perfil mais rápido.

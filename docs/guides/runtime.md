@@ -96,3 +96,16 @@ Teste local de referência em Docker AMD64, cliente e broker em build de desenvo
 Uma amostra do perfil leve levou cerca de 1 segundo até o recebimento. Antes de ativar TCP_NODELAY a mediana de recebimento era 46,52 ms no completo e 47,01 ms no leve. Houve compilação concorrente na máquina. Esses resultados são de uma rodada por perfil, servem para investigar regressões e não estimam capacidade máxima, desempenho do Pi ou latência de quórum. Repita com o mesmo hardware e política de disco, registrando também piores casos e falhas.
 
 Consulte também os [benchmarks de armazenamento e contexto](../benchmarks/latency.md).
+
+## Imagens de prévia
+
+A tag pública `1.3.0` consultada incluía apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.
+
+```sh
+export CHASKI_IMAGE="ghcr.io/roanbrasil/chaski:preview-${SHA:?defina o SHA da execução aprovada}"
+docker buildx imagetools inspect "$CHASKI_IMAGE"
+docker compose -p chaski -f deploy/docker-compose.pi.yml pull
+docker compose -p chaski -f deploy/docker-compose.pi.yml up -d
+```
+
+A prévia preserva a tag estável. Para voltar, restaure o valor anterior de `CHASKI_IMAGE` e recrie o serviço com o mesmo volume após verificar compatibilidade dos dados.
