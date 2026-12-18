@@ -10,7 +10,7 @@ use chaski_proto::v1::StartPosition;
 use chaski_schema::{
     AvroSchemaFormat, JsonSchemaFormat, ProtobufSchemaFormat, SchemaFormat, SchemaType,
 };
-use chaski_server::{ServerConfig, run_server};
+use chaski_server::{ServerConfig, run_version};
 use clap::{Parser, Subcommand};
 use tokio_stream::StreamExt;
 use tracing_subscriber::EnvFilter;
@@ -457,7 +457,7 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .init();
 
-            let mut cfg = ServerConfig::load(config.as_deref())?;
+            let (mut cfg, version) = ServerConfig::load_with_version(config.as_deref())?;
             if let Some(d) = data_dir {
                 cfg.data_dir = d;
             }
@@ -467,10 +467,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(a) = http_addr {
                 cfg.http_addr = a;
             }
-            run_server(cfg, async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
-            .await?;
+            run_version(cfg, version, chaski_server::shutdown_signal()).await?;
         }
 
         Commands::Streams { action } => {

@@ -68,13 +68,21 @@ nav:
   - Home: index.md
   - Guides:
       - Quickstart & SDKs: guides/quickstart.md
+      - Delivery and recovery (PT-BR): guides/delivery.md
+      - Schema governance (PT-BR): guides/schema-governance.md
+      - Samples por menu (PT-BR): guides/samples.md
+      - Lightweight, Docker, Kubernetes e ARM64: guides/runtime.md
+      - Stream access and encryption (PT-BR): guides/stream-access.md
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
+      - Cache semântico e roteamento (PT-BR): guides/semantic-engine.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md
       - Framework Adapters: guides/framework-adapters.md
       - Embedded Web Console: guides/web-console.md
   - Diagrams Gallery: diagrams.md
   - Architecture & Benchmarks:
+      - Análise dos 15 capítulos de EDAA: design/edaa-review.md
+      - Latência, armazenamento e compressão: benchmarks/latency.md
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Semantic Event Architecture: design/02-semantic-architecture-roadmap.md

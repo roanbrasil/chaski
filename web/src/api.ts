@@ -3,6 +3,9 @@ export interface OverviewData {
   version: string;
   uptime_secs: number;
   total_streams: number;
+  retention_max_age_ms?: number;
+  retention_max_bytes?: number;
+  compaction_enabled?: boolean;
   total_messages: number;
   total_bytes: number;
   total_subjects: number;
@@ -46,6 +49,8 @@ export interface ConsumerGroupInfo {
   namespace: string;
   stream: string;
   group: string;
+  lag_by_partition: Record<string, number>;
+  end_offsets: Record<string, number>;
   committed_offsets: Record<string, number>;
   in_flight_count: number;
 }
@@ -105,6 +110,11 @@ export interface ApprovalRequest {
   late_decisions: string[];
 }
 
+export interface ModelRates {
+  input_per_1m_usd_micros: number;
+  output_per_1m_usd_micros: number;
+}
+
 export interface AiGatewayStats {
   total_calls: number;
   cache_hits: number;
@@ -116,6 +126,7 @@ export interface AiGatewayStats {
     agent_id: string;
     task_id: string;
     model: string;
+    served_model: string;
     provider: string;
     latency_ms: number;
     usage: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
@@ -154,6 +165,9 @@ export const api = {
     partitions: number;
     schemaless: boolean;
     compaction_enabled: boolean;
+    retention_max_age_ms?: number;
+    retention_max_bytes?: number;
+    sync_on_publish?: boolean;
   }) =>
     reqJson<StreamInfo>("/admin/v1/streams", {
       method: "POST",
@@ -277,6 +291,13 @@ export const api = {
         comment,
         expected_args_sha256,
       }),
+    }),
+  aiPricing: () => reqJson<Record<string, ModelRates>>("/admin/v1/ai/pricing"),
+  aiSetPricing: (model: string, pricing: ModelRates | null) =>
+    reqJson<Record<string, ModelRates>>("/admin/v1/ai/pricing", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, pricing }),
     }),
   aiStats: () => reqJson<AiGatewayStats>("/admin/v1/ai/stats"),
   aiListKeys: () => reqJson<{ keys: VirtualKeyRecord[] }>("/admin/v1/ai/keys"),

@@ -239,7 +239,7 @@ impl LlmProvider for AnthropicProvider {
                 .map_or_else(|| format!("chatcmpl-{}", Uuid::now_v7()), ToOwned::to_owned),
             object: "chat.completion".to_owned(),
             created: unix_secs(),
-            model: req.model.clone(),
+            model: val["model"].as_str().unwrap_or(&req.model).to_owned(),
             choices: vec![ChatChoice {
                 index: 0,
                 message: ChatMessage {
@@ -342,7 +342,7 @@ impl LlmProvider for OllamaProvider {
             id: format!("chatcmpl-{}", Uuid::now_v7()),
             object: "chat.completion".to_owned(),
             created: unix_secs(),
-            model: req.model.clone(),
+            model: val["model"].as_str().unwrap_or(&req.model).to_owned(),
             choices: vec![ChatChoice {
                 index: 0,
                 message: ChatMessage {

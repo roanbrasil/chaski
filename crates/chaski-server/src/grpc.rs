@@ -3,6 +3,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
+use crate::stream_access::{Access, Permit};
 use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions};
 use chaski_log::{FsyncPolicy, StreamConfig};
 use chaski_proto::v1::admin_service_server::AdminService;
@@ -24,6 +25,7 @@ use tonic::{Request, Response, Status, Streaming};
 /// gRPC implementation of `chaski.v1.BrokerService`.
 #[derive(Debug, Clone)]
 pub struct GrpcBrokerService {
+    pub(crate) access: Option<Arc<Access>>,
     broker: Arc<Broker>,
 }
 
@@ -31,8 +33,39 @@ impl GrpcBrokerService {
     /// Creates a new [`GrpcBrokerService`].
     #[must_use]
     pub const fn new(broker: Arc<Broker>) -> Self {
-        Self { broker }
+        Self {
+            broker,
+            access: None,
+        }
     }
+    fn permit<T>(&self, req: &Request<T>) -> Result<Option<Permit>, Status> {
+        self.access.as_ref().map(|a| a.grpc(req)).transpose()
+    }
+}
+
+fn check_publish(
+    permit: Option<&Permit>,
+    ns: &str,
+    name: &str,
+    event: &mut v1::CloudEventEnvelope,
+) -> Result<(), Status> {
+    if let Some(p) = permit {
+        if !p.producer(ns, name)
+            || matches!(event.event_type.as_str(), "approval.decided")
+            || event.event_type.starts_with("hitl.decision.")
+        {
+            return Err(Status::permission_denied("producer grant required"));
+        }
+        chaski_auth::stamp_verified_sender(event, &p.principal());
+    }
+    Ok(())
+}
+
+fn check_consume(permit: Option<&Permit>, ns: &str, name: &str, group: &str) -> Result<(), Status> {
+    if permit.is_some_and(|p| !p.consumer(ns, name, group)) {
+        return Err(Status::permission_denied("consumer group grant required"));
+    }
+    Ok(())
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -48,10 +81,12 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<PublishRequest>,
     ) -> Result<Response<PublishResponse>, Status> {
+        let permit = self.permit(&request)?;
         let req = request.into_inner();
-        let event = req
+        let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+        check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
         let out = self
             .broker
             .publish(&req.namespace, &req.stream, event)
@@ -71,6 +106,7 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<PublishRequest>>,
     ) -> Result<Response<Self::PublishStreamStream>, Status> {
+        let permit = self.permit(&request)?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
         let (tx, rx) = mpsc::channel(128);
@@ -79,12 +115,18 @@ impl BrokerService for GrpcBrokerService {
             while let Some(item) = inbound.next().await {
                 match item {
                     Ok(req) => {
-                        let Some(event) = req.event else {
+                        let Some(mut event) = req.event else {
                             let _ = tx
                                 .send(Err(Status::invalid_argument("missing event envelope")))
                                 .await;
                             break;
                         };
+                        if let Err(err) =
+                            check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)
+                        {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
                         match broker.publish(&req.namespace, &req.stream, event).await {
                             Ok(out) => {
                                 let resp = PublishResponse {
@@ -119,13 +161,28 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
+        let permit = self.permit(&request)?;
         let req = request.into_inner();
+        check_consume(
+            permit.as_ref(),
+            &req.namespace,
+            &req.stream,
+            &req.consumer_group,
+        )?;
         let opts = sub_req_to_opts(req);
         let mut rx = self.broker.subscribe(opts).await.map_err(map_broker_err)?;
         let (tx, out_rx) = mpsc::channel(128);
 
         tokio::spawn(async move {
-            while let Some(delivery) = rx.recv().await {
+            while let Some(delivery) =
+                tokio::select! { () = tx.closed() => None, delivery=rx.recv()=>delivery }
+            {
+                if permit.as_ref().is_some_and(|p| !p.valid()) {
+                    let _ = tx
+                        .send(Err(Status::permission_denied("grant expired or revoked")))
+                        .await;
+                    break;
+                }
                 if tx.send(Ok(delivery)).await.is_err() {
                     break;
                 }
@@ -139,6 +196,7 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<ClientControl>>,
     ) -> Result<Response<Self::SubscribeBidiStream>, Status> {
+        let permit = self.permit(&request)?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
         let (tx, out_rx) = mpsc::channel(128);
@@ -149,14 +207,33 @@ impl BrokerService for GrpcBrokerService {
                 let Ok(ctrl) = item else { break };
                 match ctrl.control {
                     Some(v1::client_control::Control::Subscribe(sub_req)) => {
+                        if let Err(err) = check_consume(
+                            permit.as_ref(),
+                            &sub_req.namespace,
+                            &sub_req.stream,
+                            &sub_req.consumer_group,
+                        ) {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
                         if let Some(prev) = forward_task.take() {
                             prev.abort();
                         }
                         match broker.subscribe(sub_req_to_opts(sub_req)).await {
                             Ok(mut rx) => {
                                 let tx_clone = tx.clone();
+                                let permit = permit.clone();
                                 forward_task = Some(tokio::spawn(async move {
-                                    while let Some(delivery) = rx.recv().await {
+                                    while let Some(delivery) = tokio::select! { () = tx_clone.closed() => None, delivery=rx.recv()=>delivery }
+                                    {
+                                        if permit.as_ref().is_some_and(|p| !p.valid()) {
+                                            let _ = tx_clone
+                                                .send(Err(Status::permission_denied(
+                                                    "grant expired or revoked",
+                                                )))
+                                                .await;
+                                            break;
+                                        }
                                         if tx_clone.send(Ok(delivery)).await.is_err() {
                                             break;
                                         }
@@ -170,14 +247,34 @@ impl BrokerService for GrpcBrokerService {
                         }
                     }
                     Some(v1::client_control::Control::Ack(ack)) => {
-                        let _ = broker.ack(
+                        if let Err(err) = check_consume(
+                            permit.as_ref(),
                             &ack.namespace,
                             &ack.stream,
                             &ack.consumer_group,
-                            &ack.delivery_id,
-                        );
+                        ) {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
+                        let _ = broker
+                            .ack_async(
+                                &ack.namespace,
+                                &ack.stream,
+                                &ack.consumer_group,
+                                &ack.delivery_id,
+                            )
+                            .await;
                     }
                     Some(v1::client_control::Control::Nack(nack)) => {
+                        if let Err(err) = check_consume(
+                            permit.as_ref(),
+                            &nack.namespace,
+                            &nack.stream,
+                            &nack.consumer_group,
+                        ) {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
                         let _ = broker
                             .nack(
                                 &nack.namespace,
@@ -201,21 +298,36 @@ impl BrokerService for GrpcBrokerService {
     }
 
     async fn ack(&self, request: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
+        let permit = self.permit(&request)?;
         let req = request.into_inner();
+        check_consume(
+            permit.as_ref(),
+            &req.namespace,
+            &req.stream,
+            &req.consumer_group,
+        )?;
         let acknowledged = self
             .broker
-            .ack(
+            .ack_async(
                 &req.namespace,
                 &req.stream,
                 &req.consumer_group,
                 &req.delivery_id,
             )
+            .await
             .map_err(map_broker_err)?;
         Ok(Response::new(AckResponse { acknowledged }))
     }
 
     async fn nack(&self, request: Request<NackRequest>) -> Result<Response<NackResponse>, Status> {
+        let permit = self.permit(&request)?;
         let req = request.into_inner();
+        check_consume(
+            permit.as_ref(),
+            &req.namespace,
+            &req.stream,
+            &req.consumer_group,
+        )?;
         let out = self
             .broker
             .nack(
@@ -238,6 +350,12 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<ResponseMessage>, Status> {
+        let permit = self.permit(&request)?;
+        if permit.is_some() {
+            return Err(Status::permission_denied(
+                "dynamic reply streams require separate authorization",
+            ));
+        }
         let req = request.into_inner();
         let event = req
             .event
@@ -257,6 +375,12 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<Self::RequestStreamStream>, Status> {
+        let permit = self.permit(&request)?;
+        if permit.is_some() {
+            return Err(Status::permission_denied(
+                "dynamic reply streams require separate authorization",
+            ));
+        }
         let req = request.into_inner();
         let event = req
             .event
@@ -469,6 +593,7 @@ fn proto_to_stream_config(cfg: v1::StreamConfig) -> StreamConfig {
         retention_max_age_ms: cfg.retention_max_age_ms,
         retention_max_bytes: cfg.retention_max_bytes,
         schemaless: cfg.schemaless,
+        encrypted: cfg.encrypted,
         compaction_enabled: cfg.compaction_enabled,
         max_deliveries: cfg.max_deliveries,
         visibility_timeout_ms: cfg.visibility_timeout_ms,
@@ -483,6 +608,7 @@ fn summary_to_proto(summary: StreamSummary) -> StreamInfo {
         FsyncPolicy::Os => (v1::FsyncPolicy::Os as i32, 0),
     };
     StreamInfo {
+        stream_id: summary.meta.stream_id,
         config: Some(v1::StreamConfig {
             namespace: cfg.namespace,
             name: cfg.name,
@@ -492,6 +618,7 @@ fn summary_to_proto(summary: StreamSummary) -> StreamInfo {
             retention_max_age_ms: cfg.retention_max_age_ms,
             retention_max_bytes: cfg.retention_max_bytes,
             schemaless: cfg.schemaless,
+            encrypted: cfg.encrypted,
             compaction_enabled: cfg.compaction_enabled,
             max_deliveries: cfg.max_deliveries,
             visibility_timeout_ms: cfg.visibility_timeout_ms,

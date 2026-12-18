@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use chaski_server::{ServerConfig, run_server};
+use chaski_server::{ServerConfig, run_version};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -14,10 +14,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config_path = std::env::var("CHASKI_CONFIG").ok().map(PathBuf::from);
-    let config = ServerConfig::load(config_path.as_deref())?;
+    let (config, version) = ServerConfig::load_with_version(config_path.as_deref())?;
 
-    run_server(config, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
+    run_version(config, version, chaski_server::shutdown_signal()).await
 }

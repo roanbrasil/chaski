@@ -105,3 +105,69 @@ async fn openai_compatible_ai_gateway_http_and_sse_e2e() {
     let _ = shutdown_tx.send(());
     running.handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn pricing_overrides_fallback_and_cache() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_owned(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let base = format!("http://{}", server.http_addr);
+    let path = format!("{base}/admin/v1/ai/pricing");
+    let client = reqwest::Client::new();
+    for (name, input, output) in [("*", 2, 4), ("chaski-echo", 5, 7)] {
+        client
+            .put(&path)
+            .json(&serde_json::json!({"model":name,"pricing":{
+                "input_per_1m_usd_micros": input * 1_000_000,
+                "output_per_1m_usd_micros": output * 1_000_000
+            }}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let mut total = 0;
+    for (model, input, output) in [
+        ("gpt-4o-mini", 2u64, 4u64),
+        ("chaski-echo", 5, 7),
+        ("chaski-echo", 0, 0),
+    ] {
+        let chat: serde_json::Value = client.post(format!("{base}/ai/v1/chat/completions")).json(&serde_json::json!({
+            "model":model,"temperature":0.0,"messages":[{"role":"user","content":format!("demo {model}")}]
+        })).send().await.unwrap().json().await.unwrap();
+        total += chat["usage"]["prompt_tokens"].as_u64().unwrap() * input
+            + chat["usage"]["completion_tokens"].as_u64().unwrap() * output;
+        assert_eq!(server.ai_gateway.stats().await.total_cost_usd_micros, total);
+    }
+    let stats = server.ai_gateway.stats().await;
+    assert_eq!(stats.cache_hits, 1);
+    assert!(
+        stats
+            .recent_audits
+            .iter()
+            .any(|a| a.served_model == "chaski-echo")
+    );
+    let invalid = client.put(&path).json(&serde_json::json!({"model":"bad","pricing":{"input_per_1m_usd_micros":-1,"output_per_1m_usd_micros":0}})).send().await.unwrap();
+    assert_eq!(invalid.status(), 400);
+    client
+        .put(&path)
+        .json(&serde_json::json!({"model":"chaski-echo","pricing":null}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!server.ai_gateway.prices().await.contains_key("chaski-echo"));
+    let _ = tx.send(());
+    server.handle.await.unwrap().unwrap();
+}

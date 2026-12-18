@@ -1,0 +1,203 @@
+//! Exercise the gateway and the database together over HTTP.
+#![allow(clippy::unwrap_used)]
+use chaski_server::{ServerConfig, spawn_server};
+use serde_json::{Value, json};
+
+async fn start(
+    dir: &tempfile::TempDir,
+) -> (
+    chaski_server::RunningServer,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = spawn_server(
+        ServerConfig {
+            data_dir: dir.path().to_owned(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        async move {
+            let _ = rx.await;
+        },
+    )
+    .await
+    .unwrap();
+    (server, tx)
+}
+
+#[tokio::test]
+async fn new_fact_invalidates_both_caches_only_for_its_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, tx) = start(&dir).await;
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::new();
+    let query = |ns: &str, temp: f32| {
+        http.post(format!("{base}/ai/v1/chat/completions")).header("x-chaski-namespace",ns).json(&json!({"model":"chaski-echo","temperature":temp,"messages":[{"role":"user","content":"nearest hotels"}]}))
+    };
+    for temp in [0.0, 0.2] {
+        let mut ids = Vec::new();
+        for ns in ["blue", "green", "blue"] {
+            let result = query(ns, temp)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            ids.push(result["id"].as_str().unwrap().to_owned());
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0], ids[2]);
+        http.post(format!("{base}/v1/db/nodes"))
+            .json(&json!({"namespace":"blue","id":format!("hotel-{temp}"),"content":"New hotel"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        for (i, ns) in ["blue", "green"].iter().enumerate() {
+            let result = query(ns, temp)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            assert_eq!(result["id"] == ids[i], i == 1);
+        }
+    }
+    let r = http
+        .get(format!("{base}/v1/db/revision?namespace=blue"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(r["committed_revision"], 2);
+    tx.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn committed_revisions_survive_reopen_and_runtime_fences_rotate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("knowledge.redb");
+    let open = || chaski_db::ChaskiDb::open(&path, None).unwrap();
+    let db = open();
+    let initial = db.cache_revision("blue").unwrap();
+    let node =
+        serde_json::from_value(json!({"id":"a","namespace":"blue","content":"open"})).unwrap();
+    db.upsert_node(node).await.unwrap();
+    let changed = db.cache_revision("blue").unwrap();
+    assert_ne!(initial, changed);
+    drop(db);
+    let db = open();
+    assert_ne!(db.cache_revision("blue").unwrap(), changed);
+    assert_eq!(db.committed_revision("blue").unwrap(), 1);
+    assert_eq!(db.committed_revision("green").unwrap(), 0);
+    assert!(db.delete_node("blue", "a").await.unwrap());
+    assert_eq!(db.committed_revision("blue").unwrap(), 2);
+}
+
+#[tokio::test]
+async fn preview_rechecks_registry_and_contract_on_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, tx) = start(&dir).await;
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::new();
+    let agents = format!("{base}/admin/v1/agents");
+    for (ns, id) in [("blue", "geo"), ("blue", "quality"), ("green", "other")] {
+        http.post(&agents)
+            .json(&json!({"agent_id":id,"namespace":ns}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let mut body = json!({
+        "namespace":"blue","stream_id":"poi-v1","contract_version":"1",
+        "intent":"hotel closed","attributes":{"status":"permanent"},
+        "subscriptions":(["geo","quality","other"].map(|id|json!({
+            "agent_id":id,"interest":"hotel closed","min_similarity":0.8,
+            "requires":{"status":"permanent"}
+        })))
+    });
+    let preview = |data: &Value| {
+        http.post(format!("{agents}/subscriptions/preview"))
+            .json(data)
+    };
+    for (hit, expected) in [
+        (false, json!(["geo", "quality"])),
+        (true, json!(["quality"])),
+    ] {
+        let out = preview(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(out["dry_run"], true);
+        assert_eq!(out["cache_hit"], hit);
+        assert_eq!(out["candidates"], expected);
+        if !hit {
+            http.delete(format!("{agents}/blue/geo"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+    }
+    body["contract_version"] = json!("2");
+    let result = preview(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["cache_hit"], false);
+    body["subscriptions"][1]["requires"]["status"] = json!("temporary");
+    let result = preview(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["cache_hit"], false);
+    assert_eq!(result["candidates"], json!([]));
+    body["namespace"] = json!("");
+    assert_eq!(preview(&body).send().await.unwrap().status(), 400);
+    let impact = http
+        .post(format!("{base}/v1/db/impact"))
+        .json(&json!({
+            "k":1,"rows":[{"id":"A","rank":1000,"projection":"Hotel A"}],
+            "revision":7,"previous_revision":7,
+            "change":{"state":"eligible","row":{"id":"B","rank":500,"projection":"Hotel B"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(impact, json!({"reason":"enters_ranking","invalidate":true}));
+    tx.send(()).unwrap();
+}

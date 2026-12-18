@@ -214,11 +214,12 @@ pub async fn run_eval_compare(
         }
     }
 
-    let pass_rate = if total_cases == 0 {
-        1.0
-    } else {
-        (matched_cases as f64) / (total_cases as f64)
-    };
+    if total_cases == 0 {
+        return Err(BrokerError::InvalidArgument(
+            "baseline has no cases after filtering".to_owned(),
+        ));
+    }
+    let pass_rate = matched_cases as f64 / total_cases as f64;
     let gate_passed = pass_rate >= req.min_pass_rate;
 
     let eval_id = format!("eval-{}", Uuid::now_v7());

@@ -75,6 +75,9 @@ pub struct StreamConfig {
     pub retention_max_bytes: u64,
     /// Whether this stream skips schema validation.
     pub schemaless: bool,
+    /// Require client-encrypted agent envelopes.
+    #[serde(default)]
+    pub encrypted: bool,
     /// Whether key-based log compaction is enabled.
     pub compaction_enabled: bool,
     /// Maximum delivery attempts before routing to `<stream>.dlq`.
@@ -95,6 +98,7 @@ impl StreamConfig {
             retention_max_age_ms: 0,
             retention_max_bytes: 0,
             schemaless: true,
+            encrypted: false,
             compaction_enabled: false,
             max_deliveries: 5,
             visibility_timeout_ms: 30_000,
@@ -111,6 +115,9 @@ impl StreamConfig {
 /// Persisted stream metadata record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamMetadata {
+    /// Immutable identity of this incarnation of a stream.
+    #[serde(default)]
+    pub stream_id: String,
     /// Stream configuration.
     pub config: StreamConfig,
     /// Creation timestamp in nanoseconds since Unix epoch.

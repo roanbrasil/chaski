@@ -343,4 +343,16 @@ fn versioned_kv_cas_and_object_store() {
         obj.get(&h1).unwrap(),
         Bytes::from_static(b"large-artifact-bytes")
     );
+    assert!(obj.get("invalid").is_err());
+    assert!(obj.delete("invalid").is_err());
+    let blob = dir
+        .path()
+        .join("objects")
+        .join(&h1[..2])
+        .join(&h1[2..4])
+        .join(&h1);
+    std::fs::write(blob, b"damaged").unwrap();
+    assert!(
+        matches!(obj.get(&h1),Err(AgentError::Io(err)) if err.kind()==std::io::ErrorKind::InvalidData)
+    );
 }

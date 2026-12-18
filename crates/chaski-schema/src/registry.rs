@@ -79,6 +79,17 @@ impl SchemaRegistry {
         Ok(Self { db, formats })
     }
 
+    /// Resolve the active contract, preferring the namespace-specific subject.
+    ///
+    /// # Errors
+    /// Reports missing contracts or database errors.
+    pub fn stream_contract(&self, namespace: &str, stream: &str) -> SchemaResult<RegisteredSchema> {
+        match self.get_latest(&format!("{namespace}/{stream}-value")) {
+            Err(SchemaError::SubjectNotFound(_)) => self.get_latest(&format!("{stream}-value")),
+            other => other,
+        }
+    }
+
     /// Registers a custom [`SchemaFormat`] plugin (or overrides a built-in engine).
     pub fn register_format(&mut self, format: Arc<dyn SchemaFormat>) {
         self.formats.insert(format.schema_type(), format);
@@ -717,24 +728,24 @@ impl SchemaValidator for SchemaRegistry {
         schema_id: u32,
         payload: &[u8],
     ) -> BrokerResult<ValidatedSchema> {
-        let schema = if schema_id > 0 {
-            self.validate_payload_by_id(schema_id, payload)
+        let target = self
+            .stream_contract(namespace, stream)
+            .map_err(|e| BrokerError::SchemaValidation(e.to_string()))?;
+        let id = if schema_id == 0 { target.id } else { schema_id };
+        if id != target.id
+            && self
+                .get_by_id(id)
                 .map_err(|e| BrokerError::SchemaValidation(e.to_string()))?
-        } else {
-            // Try namespaced subject `<ns>/<stream>-value`, then `<stream>-value`.
-            let ns_subject = format!("{namespace}/{stream}-value");
-            let plain_subject = format!("{stream}-value");
-            let target = self
-                .get_latest(&ns_subject)
-                .or_else(|_| self.get_latest(&plain_subject))
-                .map_err(|e| {
-                    BrokerError::SchemaValidation(format!(
-                        "no schema registered for stream '{namespace}/{stream}' (expected subject '{plain_subject}' or '{ns_subject}'): {e}"
-                    ))
-                })?;
-            self.validate_payload_by_id(target.id, payload)
-                .map_err(|e| BrokerError::SchemaValidation(e.to_string()))?
-        };
+                .subject
+                != target.subject
+        {
+            return Err(BrokerError::SchemaValidation(
+                "schema ID does not belong to the stream subject".into(),
+            ));
+        }
+        let schema = self
+            .validate_payload_by_id(id, payload)
+            .map_err(|e| BrokerError::SchemaValidation(e.to_string()))?;
 
         Ok(ValidatedSchema {
             schema_id: schema.id,

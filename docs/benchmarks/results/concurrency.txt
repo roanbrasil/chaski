@@ -1,0 +1,74 @@
+{"status":"ok"}before
+stream=bench-1797542283279192684 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=114.01
+publish_us p50=3006 p95=6263 p99=8284 max=9484
+publish_to_receive_us p50=5682 p95=9993 p99=14788 max=18043
+ack_us p50=2566 p95=4903 p99=7683 max=13513
+stream=bench-1797542285911514847 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.61
+publish_us p50=20992 p95=45090 p99=55612 max=72091
+publish_to_receive_us p50=38447 p95=66615 p99=84561 max=1326867
+ack_us p50=20142 p95=41540 p99=58035 max=519282
+stream=bench-1797542285910770013 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.77
+publish_us p50=21090 p95=44385 p99=70129 max=70465
+publish_to_receive_us p50=38733 p95=70336 p99=163288 max=1331622
+ack_us p50=19227 p95=38127 p99=61970 max=95784
+stream=bench-1797542285910226052 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.62
+publish_us p50=21056 p95=43258 p99=61185 max=75243
+publish_to_receive_us p50=39009 p95=67161 p99=85153 max=589034
+ack_us p50=19389 p95=40717 p99=72857 max=1316121
+stream=bench-1797542285910867780 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.98
+publish_us p50=20970 p95=43340 p99=78988 max=1313331
+publish_to_receive_us p50=38178 p95=72107 p99=111915 max=1313335
+ack_us p50=18812 p95=38311 p99=62540 max=70235
+stream=bench-1797542285914298792 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.84
+publish_us p50=20666 p95=41016 p99=67892 max=78381
+publish_to_receive_us p50=37659 p95=69198 p99=93900 max=101023
+ack_us p50=19095 p95=44027 p99=107994 max=1311017
+stream=bench-1797542285911947341 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.80
+publish_us p50=20353 p95=43009 p99=53352 max=1327202
+publish_to_receive_us p50=38202 p95=72126 p99=119018 max=1329340
+ack_us p50=19775 p95=42883 p99=59952 max=72407
+stream=bench-1797542285912858129 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=14.75
+publish_us p50=20181 p95=41694 p99=62181 max=1313507
+publish_to_receive_us p50=38942 p95=71281 p99=98392 max=1329377
+ack_us p50=19251 p95=39048 p99=45595 max=58187
+stream=bench-1797542285912087037 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=15.00
+publish_us p50=20019 p95=39757 p99=58660 max=63063
+publish_to_receive_us p50=37925 p95=68769 p99=92438 max=574246
+ack_us p50=19189 p95=39022 p99=72099 max=1352586
+{"status":"ok"}after
+stream=bench-1797542308308924244 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=109.12
+publish_us p50=3049 p95=6001 p99=8782 max=9235
+publish_to_receive_us p50=6034 p95=10363 p99=11756 max=15943
+ack_us p50=2772 p95=5503 p99=6433 max=7726
+stream=bench-1797542311143813662 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=40.22
+publish_us p50=7539 p95=18578 p99=27333 max=31381
+publish_to_receive_us p50=15574 p95=33315 p99=47312 max=73367
+ack_us p50=7133 p95=12403 p99=15544 max=20491
+stream=bench-1797542311147165059 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=39.64
+publish_us p50=7973 p95=21234 p99=30656 max=34265
+publish_to_receive_us p50=15584 p95=32532 p99=40634 max=46701
+ack_us p50=7142 p95=12863 p99=15084 max=16466
+stream=bench-1797542311146876376 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=40.09
+publish_us p50=7656 p95=16738 p99=26095 max=40019
+publish_to_receive_us p50=15860 p95=30485 p99=45197 max=49914
+ack_us p50=7067 p95=13671 p99=16909 max=20919
+stream=bench-1797542311147064072 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=39.39
+publish_us p50=7496 p95=17434 p99=28050 max=31044
+publish_to_receive_us p50=15339 p95=32209 p99=57166 max=108327
+ack_us p50=7439 p95=13160 p99=17608 max=20486
+stream=bench-1797542311144865840 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=39.67
+publish_us p50=7529 p95=15435 p99=25811 max=40198
+publish_to_receive_us p50=16257 p95=37900 p99=54483 max=59056
+ack_us p50=7014 p95=11803 p99=16671 max=26990
+stream=bench-1797542311147544311 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=40.85
+publish_us p50=7687 p95=15547 p99=24159 max=29366
+publish_to_receive_us p50=15424 p95=28995 p99=36887 max=38636
+ack_us p50=7501 p95=12936 p99=17456 max=24382
+stream=bench-1797542311148494607 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=40.13
+publish_us p50=7963 p95=16776 p99=24676 max=25555
+publish_to_receive_us p50=15825 p95=28042 p99=38244 max=46869
+ack_us p50=7327 p95=14237 p99=18634 max=30412
+stream=bench-1797542311146245697 n=250 bytes=1024 warmup=50 fsync=interval sequential_msg_s=39.96
+publish_us p50=7656 p95=16766 p99=24307 max=27806
+publish_to_receive_us p50=15888 p95=29736 p99=40314 max=54684
+ack_us p50=7338 p95=13024 p99=17889 max=25050

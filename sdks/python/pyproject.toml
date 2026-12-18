@@ -11,6 +11,9 @@ license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+sealed = ["cryptography>=42"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["chaski*"]

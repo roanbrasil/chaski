@@ -1,11 +1,12 @@
 # Multi-stage production Dockerfile for the single-binary Chaski event broker.
-FROM rust:1.90-slim AS builder
+FROM rust:1.90-slim-bookworm AS builder
 
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p chaski-cli --bin chaski
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake && rm -rf /var/lib/apt/lists/*
+RUN cargo build --locked --release -p chaski-cli --bin chaski
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \

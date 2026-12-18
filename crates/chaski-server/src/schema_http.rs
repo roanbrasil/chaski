@@ -1,5 +1,6 @@
 //! Confluent Schema Registry v7-compatible REST API + Chaski contract metadata endpoints.
 
+use crate::schema_governance::{Policy, begin};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -109,23 +110,49 @@ fn default_avro_or_json() -> String {
 #[derive(Debug, Serialize)]
 struct RegisterSchemaResponse {
     id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    governance: Option<serde_json::Value>,
 }
 
 async fn register_schema(
+    policy: Policy,
     State(state): State<SchemaState>,
     Path(subject): Path<String>,
     Json(body): Json<RegisterSchemaBody>,
-) -> Result<Json<RegisterSchemaResponse>, SchemaHttpError> {
-    let schema_type =
-        SchemaType::from_str(&body.schema_type).map_err(SchemaError::InvalidSchema)?;
-    let reg = state.registry.register(
-        &subject,
-        schema_type,
-        &body.schema,
-        body.references,
-        body.metadata,
-    )?;
-    Ok(Json(RegisterSchemaResponse { id: reg.id }))
+) -> Result<Json<RegisterSchemaResponse>, Response> {
+    let _guard = begin(&policy, Some(&subject))?;
+    let schema_type = SchemaType::from_str(&body.schema_type)
+        .map_err(SchemaError::InvalidSchema)
+        .map_err(schema_error)?;
+    let governance = if let Some(gate) = &policy {
+        Some(
+            gate.review(
+                &state.registry,
+                &subject,
+                schema_type,
+                &body.schema,
+                &body.metadata,
+                &serde_json::json!(body.references),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let reg = state
+        .registry
+        .register(
+            &subject,
+            schema_type,
+            &body.schema,
+            body.references,
+            body.metadata,
+        )
+        .map_err(schema_error)?;
+    Ok(Json(RegisterSchemaResponse {
+        id: reg.id,
+        governance,
+    }))
 }
 
 async fn get_version(
@@ -152,27 +179,42 @@ async fn get_version(
 }
 
 async fn delete_version(
+    policy: Policy,
     State(state): State<SchemaState>,
     Path((subject, version)): Path<(String, String)>,
     Query(q): Query<DeletedQuery>,
-) -> Result<Json<u32>, SchemaHttpError> {
+) -> Result<Json<u32>, Response> {
+    let _guard = begin(&policy, Some(&subject))?;
     let v: u32 = if version.eq_ignore_ascii_case("latest") {
-        state.registry.get_latest(&subject)?.version
+        state
+            .registry
+            .get_latest(&subject)
+            .map_err(schema_error)?
+            .version
     } else {
         version
             .parse()
-            .map_err(|_| SchemaError::InvalidSchema(format!("invalid version '{version}'")))?
+            .map_err(|_| SchemaError::InvalidSchema(format!("invalid version '{version}'")))
+            .map_err(schema_error)?
     };
-    let deleted = state.registry.delete_version(&subject, v, q.permanent)?;
+    let deleted = state
+        .registry
+        .delete_version(&subject, v, q.permanent)
+        .map_err(schema_error)?;
     Ok(Json(deleted))
 }
 
 async fn delete_subject(
+    policy: Policy,
     State(state): State<SchemaState>,
     Path(subject): Path<String>,
     Query(q): Query<DeletedQuery>,
-) -> Result<Json<Vec<u32>>, SchemaHttpError> {
-    let deleted = state.registry.delete_subject(&subject, q.permanent)?;
+) -> Result<Json<Vec<u32>>, Response> {
+    let _guard = begin(&policy, Some(&subject))?;
+    let deleted = state
+        .registry
+        .delete_subject(&subject, q.permanent)
+        .map_err(schema_error)?;
     Ok(Json(deleted))
 }
 
@@ -265,15 +307,35 @@ async fn get_metadata(
 }
 
 async fn put_metadata(
+    policy: Policy,
     State(state): State<SchemaState>,
     Path(subject): Path<String>,
     Json(metadata): Json<ContractMetadata>,
-) -> Result<Json<ContractMetadata>, SchemaHttpError> {
-    let updated = state.registry.update_metadata(&subject, metadata)?;
+) -> Result<Json<ContractMetadata>, Response> {
+    let _guard = begin(&policy, Some(&subject))?;
+    if let Some(gate) = &policy {
+        let current = state.registry.get_latest(&subject).map_err(schema_error)?;
+        gate.review(
+            &state.registry,
+            &subject,
+            current.schema_type,
+            &current.schema,
+            &metadata,
+            &serde_json::json!(current.references),
+        )
+        .await?;
+    }
+    let updated = state
+        .registry
+        .update_metadata(&subject, metadata)
+        .map_err(schema_error)?;
     Ok(Json(updated.metadata))
 }
 
 struct SchemaHttpError(SchemaError);
+fn schema_error(error: SchemaError) -> Response {
+    SchemaHttpError(error).into_response()
+}
 
 async fn list_consumers(
     State(state): State<SchemaState>,
@@ -325,17 +387,44 @@ struct RegisterToolBody {
 }
 
 async fn register_tool(
+    policy: Policy,
     State(state): State<SchemaState>,
     Path(tool_name): Path<String>,
     Json(body): Json<RegisterToolBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), SchemaHttpError> {
+) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
+    let _guard = begin(&policy, None)?;
+    if let Some(gate) = &policy {
+        for (direction, schema) in [
+            ("input", Some(body.input_schema.as_str())),
+            ("output", body.output_schema.as_deref()),
+        ] {
+            if let Some(raw) = schema {
+                let subject = format!("tool:{tool_name}:{direction}");
+                let meta = ContractMetadata {
+                    owner: body.owner.clone(),
+                    description: format!("Tool schema contract for '{tool_name}'"),
+                    ..Default::default()
+                };
+                gate.review(
+                    &state.registry,
+                    &subject,
+                    SchemaType::Json,
+                    raw,
+                    &meta,
+                    &serde_json::Value::Null,
+                )
+                .await?;
+            }
+        }
+    }
     let (inp, out) = register_tool_schema(
         &state.registry,
         &tool_name,
         &body.input_schema,
         body.output_schema.as_deref(),
         &body.owner,
-    )?;
+    )
+    .map_err(schema_error)?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({

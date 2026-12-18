@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+uuid.workspace = true
 crc32fast.workspace = true
 redb.workspace = true
 serde.workspace = true

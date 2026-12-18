@@ -37,6 +37,8 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 
 ---
 
+See the [delivery and recovery guide (PT-BR)](docs/guides/delivery.md) for retention, compaction, group offsets, local durability and crash tests. Review existing cleanup policies before upgrading.
+
 ## Visual Tour (Embedded Web Console v7 & OpenAPI 3.1)
 
 | Streams & Live Tail (`/ui`) | Eval Drift Gate & Budget Guard (`/ui`) |
@@ -102,11 +104,15 @@ python3 examples/edaa-support-triage/run_triage_demo.py
 python3 examples/chaskidb-zero-trust-rag/run_demo.py
 ```
 
-### Option 4: 3-Node Raft Cluster
+### Option 4 — Three-node Raft component test
 
 ```bash
-docker compose -f deploy/docker-compose.cluster.yml up -d
+cargo test --locked -p chaski-server --test cluster_multinode_e2e
 ```
+
+The test writes directly through the Raft log. Regular REST and gRPC publication uses local storage. See the [EDAA review and failover acceptance criteria](docs/design/edaa-review.md) before planning a distributed deployment.
+See the [latency and storage benchmarks](docs/benchmarks/latency.md) for disk, concurrency, encryption and compression measurements.
+See the [semantic cache, ranked impact and routing preview guide](docs/guides/semantic-engine.md) for runnable examples.
 
 See also [Helm Chart](deploy/helm/chaski/) and [Hardened Systemd Unit](deploy/systemd/chaski.service).
 
@@ -141,10 +147,14 @@ web/                    # Embedded Web Console v8 (React + TypeScript -> single-
 sdks/                   # Zero-dependency Python & TypeScript SDKs (full API parity)
 examples/               # Runnable reference demos (`edaa-support-triage`, `chaskidb-zero-trust-rag`, `patterns/`)
 docs/                   # MkDocs Material documentation site + Mermaid diagrams gallery + benchmarks
-deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit & Prometheus config
+deploy/                 # Docker Compose lab, Helm chart, systemd unit & Prometheus config
 ```
 
 ## Documentation
+
+- [Lightweight, Docker, Kubernetes, ARM64 e benchmark](docs/guides/runtime.md)
+
+- [Exemplos por menu, avaliação e custos](docs/guides/samples.md) · [Permissões e criptografia](docs/guides/stream-access.md) · [Governança](docs/guides/schema-governance.md)
 
 - **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://roanbrasil.dev/chaski/)**
 - [Quickstart & SDKs](docs/guides/quickstart.md) · [ChaskiDB & Chaski Connect](docs/guides/chaskidb.md) · [Agentic & EIP Patterns](docs/guides/agentic-patterns.md) · [Zero-Trust Security & Privacy](docs/guides/security.md)
@@ -154,3 +164,7 @@ deploy/                 # 3-node Raft Docker Compose, Helm chart, systemd unit &
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+[Operational changes, verification and limitations](RELIABILITY.md)
+
+[AI priorities and evaluation criteria](AI-STRATEGY.md)

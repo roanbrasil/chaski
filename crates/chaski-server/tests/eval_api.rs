@@ -42,6 +42,11 @@ async fn eval_harness_detects_semantic_drift_and_gates_release() {
         assert_eq!(res.status(), 201);
     }
 
+    let empty = client.post(format!("{base}/admin/v1/evals/compare"))
+        .json(&serde_json::json!({"baseline_stream":"triage.baseline","candidate_stream":"triage.candidate.v2"}))
+        .send().await.unwrap();
+    assert_eq!(empty.status(), 400);
+
     // 4 baseline cases (c1..c4)
     let baseline = [
         ("c1", "billing", "high"),

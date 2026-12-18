@@ -25,12 +25,16 @@ pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
 pub mod pipes_http;
+mod pricing_http;
 pub mod prompts_http;
 pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
+mod schema_governance;
 pub mod schema_http;
 pub mod snapshot_http;
+mod stream_access;
+mod subscription_preview;
 pub mod ui;
 pub mod webhooks_http;
 pub mod windows_http;
@@ -46,7 +50,7 @@ use chaski_agents::{
 };
 use chaski_auth::SecurityManager;
 use chaski_core::{
-    Broker, CoalescingWindowEngine, EventPipeEngine, EventScheduler, InboxStore,
+    Broker, CoalescingWindowEngine, DurableInbox, EventPipeEngine, EventScheduler,
     MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
 };
 use chaski_db::ChaskiDb;
@@ -65,7 +69,7 @@ use tonic::transport::Server as TonicServer;
 use tracing::info;
 
 pub use cluster_http::{ClusterConfig, HttpRaftTransport};
-pub use config::ServerConfig;
+pub use config::{ServerConfig, Version};
 use grpc::{GrpcAdminService, GrpcBrokerService};
 
 /// Handle returned by [`spawn_server`] containing bound listener addresses (useful when binding `:0`).
@@ -152,7 +156,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let broker = Broker::open(&config.data_dir)?;
+    let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+    let access = stream_access::Access::load(&config.data_dir, &broker, &schema_registry)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
@@ -165,6 +171,7 @@ where
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
     let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
+    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
     let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
@@ -230,8 +237,12 @@ where
         &config.data_dir.join("chaskidb.redb"),
         Some(Arc::clone(&broker)),
     )?);
+    let knowledge = Arc::clone(&chaskidb);
+    ai_gateway
+        .set_revision_source(Arc::new(move |ns| knowledge.cache_revision(ns)))
+        .await;
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
-    let inbox = Arc::new(InboxStore::new());
+    let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
         security.egress(),
     ));
@@ -262,7 +273,7 @@ where
     );
 
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-    let mut grpc_shutdown_rx = shutdown_tx.subscribe();
+    let grpc_shutdown_rx = shutdown_tx.subscribe();
     let mut http_shutdown_rx = shutdown_tx.subscribe();
 
     let broker_for_task = Arc::clone(&broker);
@@ -285,17 +296,12 @@ where
     let reflection_for_task = Arc::clone(&reflection);
     let budgets_for_task = Arc::clone(&budgets);
     let handle = tokio::spawn(async move {
-        let grpc_incoming = tokio_stream::wrappers::TcpListenerStream::new(grpc_listener);
-        let grpc_future = TonicServer::builder()
-            .add_service(BrokerServiceServer::new(GrpcBrokerService::new(
-                Arc::clone(&broker_for_task),
-            )))
-            .add_service(AdminServiceServer::new(GrpcAdminService::new(Arc::clone(
-                &broker_for_task,
-            ))))
-            .serve_with_incoming_shutdown(grpc_incoming, async move {
-                let _ = grpc_shutdown_rx.recv().await;
-            });
+        let grpc_future = serve_grpc(
+            grpc_listener,
+            broker_for_task.clone(),
+            access.clone(),
+            grpc_shutdown_rx,
+        );
 
         let router = http::build_router(
             Arc::clone(&broker_for_task),
@@ -354,6 +360,7 @@ where
             kv_store,
             object_store,
         ))
+        .merge(prices)
         .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
         .merge(mcp_http::build_mcp_router(
             Arc::clone(&mcp_for_task),
@@ -396,6 +403,16 @@ where
         ))
         .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());
+        let router = if let Some(policy) = governance {
+            router.layer(axum::Extension(policy))
+        } else {
+            router
+        };
+        let router = if let Some(access) = access {
+            stream_access::protect(router, access)
+        } else {
+            router
+        };
         let http_future = axum::serve(http_listener, router).with_graceful_shutdown(async move {
             let _ = http_shutdown_rx.recv().await;
         });
@@ -504,8 +521,112 @@ async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
     ai_gateway
         .add_post_guardrail(Arc::new(JsonOutputGuardrail))
         .await;
+    if std::env::var("CHASKI_SEMANTIC_CACHE").map_or(true, |v| v == "on") {
+        ai_gateway
+            .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
+            .await;
+    }
     ai_gateway
-        .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
-        .await;
-    ai_gateway
+}
+
+async fn serve_grpc(
+    grpc_listener: TcpListener,
+    broker_for_task: Arc<Broker>,
+    access: Option<Arc<stream_access::Access>>,
+    mut grpc_shutdown_rx: tokio::sync::broadcast::Receiver<()>,
+) -> Result<(), tonic::transport::Error> {
+    use tokio_stream::StreamExt as _;
+    let grpc_incoming =
+        tokio_stream::wrappers::TcpListenerStream::new(grpc_listener).map(|incoming| {
+            let socket = incoming?;
+            socket.set_nodelay(true)?;
+            Ok::<_, std::io::Error>(socket)
+        });
+    let admin = access.clone();
+    let mut grpc = GrpcBrokerService::new(Arc::clone(&broker_for_task));
+    grpc.access = access.clone();
+    TonicServer::builder()
+        .add_service(BrokerServiceServer::new(grpc))
+        .add_service(AdminServiceServer::with_interceptor(
+            GrpcAdminService::new(Arc::clone(&broker_for_task)),
+            move |req: tonic::Request<()>| {
+                if let Some(a) = &admin {
+                    a.check_admin(&req)?;
+                }
+                Ok(req)
+            },
+        ))
+        .serve_with_incoming_shutdown(grpc_incoming, async move {
+            let _ = grpc_shutdown_rx.recv().await;
+        })
+        .await
+}
+
+/// Run the selected server profile with shared stream and transport semantics.
+///
+/// # Errors
+/// Returns storage, configuration and transport failures.
+pub async fn run_version<F>(
+    config: ServerConfig,
+    version: Version,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if version == Version::Default {
+        return run_server(config, shutdown).await;
+    }
+    let broker = Broker::open_lightweight(&config.data_dir)?;
+    let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas)?;
+    let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
+    broker.set_schema_validator(validator).await;
+    let security = Arc::new(SecurityManager::open(
+        broker.clone(),
+        false,
+        &config.data_dir.join("security.redb"),
+    )?);
+    let mut router = http::lightweight(broker.clone(), schemas.clone(), security)
+        .merge(schema_http::build_schema_router(schemas));
+    if let Some(policy) = schema_governance::Governance::load(&broker)? {
+        router = router.layer(axum::Extension(policy));
+    }
+    if let Some(policy) = &access {
+        router = stream_access::protect(router, policy.clone());
+    }
+    let grpc = TcpListener::bind(config.grpc_addr).await?;
+    let listener = TcpListener::bind(config.http_addr).await?;
+    info!(grpc=%grpc.local_addr()?,http=%listener.local_addr()?,"starting lightweight Chaski");
+    let (tx, rx) = tokio::sync::broadcast::channel(1);
+    let mut http_rx = tx.subscribe();
+    let http = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let _ = http_rx.recv().await;
+    });
+    let (a, b, ()) = tokio::join!(
+        serve_grpc(grpc, broker.clone(), access, rx),
+        http,
+        async move {
+            shutdown.await;
+            let _ = tx.send(());
+        }
+    );
+    broker.flush().await?;
+    a?;
+    b?;
+    Ok(())
+}
+
+/// Drain requests and flush the embedded log on Ctrl-C or a container stop.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

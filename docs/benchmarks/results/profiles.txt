@@ -1,0 +1,28 @@
+50191
+some avg10=1.97 avg60=6.35 avg300=14.16 total=11241743434
+full avg10=1.33 avg60=3.69 avg300=7.53 total=5944153073
+stream=bench-1797543394861439025 n=300 bytes=1024 warmup=50 fsync=interval sequential_msg_s=119.09
+publish_us p50=2918 p95=6195 p99=7730 max=9208
+publish_to_receive_us p50=5748 p95=9203 p99=11579 max=15529
+ack_us p50=2380 p95=4229 p99=5323 max=7376
+50051
+some avg10=3.64 avg60=6.37 avg300=14.06 total=11242133193
+full avg10=1.80 avg60=3.61 avg300=7.46 total=5944340528
+stream=bench-1797543397889355101 n=300 bytes=1024 warmup=50 fsync=interval sequential_msg_s=124.29
+publish_us p50=2931 p95=5768 p99=8321 max=15182
+publish_to_receive_us p50=5139 p95=8307 p99=9630 max=15186
+ack_us p50=2461 p95=4075 p99=7512 max=9829
+50051
+some avg10=5.70 avg60=6.65 avg300=14.06 total=11242503998
+full avg10=3.10 avg60=3.79 avg300=7.47 total=5944484652
+stream=bench-1797543400686964519 n=300 bytes=1024 warmup=50 fsync=interval sequential_msg_s=106.75
+publish_us p50=3184 p95=6134 p99=7747 max=8938
+publish_to_receive_us p50=6616 p95=9340 p99=10475 max=13891
+ack_us p50=2816 p95=4575 p99=6026 max=8100
+50191
+some avg10=7.12 avg60=6.87 avg300=14.01 total=11242844365
+full avg10=3.13 avg60=3.74 avg300=7.41 total=5944624722
+stream=bench-1797543403927507578 n=300 bytes=1024 warmup=50 fsync=interval sequential_msg_s=104.57
+publish_us p50=3195 p95=6157 p99=7352 max=11287
+publish_to_receive_us p50=6535 p95=9716 p99=12063 max=16188
+ack_us p50=2859 p95=4436 p99=6008 max=6881

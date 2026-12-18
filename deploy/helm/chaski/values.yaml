@@ -1,8 +1,9 @@
+version: default
 replicaCount: 1
 
 image:
   repository: ghcr.io/roanbrasil/chaski
-  tag: "v1.2.0"
+  tag: "latest"
   pullPolicy: IfNotPresent
 
 service:

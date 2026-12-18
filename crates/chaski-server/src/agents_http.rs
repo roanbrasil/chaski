@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 #[derive(Clone)]
 struct AgentsState {
+    preview: Arc<crate::subscription_preview::PreviewCache>,
     registry: Arc<AgentRegistry>,
     tasks: Arc<TaskManager>,
     kv: Arc<KvStore>,
@@ -31,6 +32,7 @@ pub fn build_agents_router(
     objects: Arc<ObjectStore>,
 ) -> Router {
     let state = AgentsState {
+        preview: Arc::default(),
         registry,
         tasks,
         kv,
@@ -62,6 +64,10 @@ pub fn build_agents_router(
         .route(
             "/admin/v1/agents/{ns}/{agent_id}/circuit/reset",
             post(agent_circuit_reset),
+        )
+        .route(
+            "/admin/v1/agents/subscriptions/preview",
+            post(subscription_preview),
         )
         .route("/admin/v1/agents/route", post(route_capability))
         .route(
@@ -278,18 +284,18 @@ const fn default_min_similarity() -> f32 {
     0.15
 }
 
+async fn subscription_preview(
+    State(state): State<AgentsState>,
+    Json(req): Json<crate::subscription_preview::Preview>,
+) -> Result<Json<crate::subscription_preview::Decision>, StatusCode> {
+    state.preview.evaluate(req, &state.registry).await.map(Json)
+}
+
 async fn route_semantic_intent(
     State(state): State<AgentsState>,
     Json(body): Json<SemanticRouteBody>,
 ) -> Result<Json<serde_json::Value>, AgentHttpError> {
-    let now = now_ns();
-    let candidates: Vec<AgentCard> = state
-        .registry
-        .list(&body.namespace)
-        .await
-        .into_iter()
-        .filter(|c| c.is_healthy(now) && c.has_capacity())
-        .collect();
+    let candidates = state.registry.semantic_candidates(&body.namespace).await;
     let router = CosineSemanticRouter::new(body.min_similarity);
     let ranked = router.rank_candidates(&body.intent, &candidates);
     let selected = ranked

@@ -1,7 +1,5 @@
-# 3-Node Chaski Raft Cluster (Docker Compose)
-# Usage: docker compose -f deploy/docker-compose.cluster.yml up -d
-# Web Console: http://127.0.0.1:8081/ui (node 1), :8082/ui (node 2), :8083/ui (node 3)
-# OpenAPI Docs: http://127.0.0.1:8081/docs
+# Topology example only. The standalone server does not consume CHASKI_PEERS.
+# These brokers have independent stores. See docs/design/edaa-review.md.
 
 services:
   chaski-1:

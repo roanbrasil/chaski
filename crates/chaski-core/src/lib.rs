@@ -1,7 +1,11 @@
 //! Core domain models, `CloudEvents` agent envelope, consumer groups, and broker engine.
 
 pub mod broker;
+mod durable_inbox;
 pub mod eip;
+mod sealed;
+pub use durable_inbox::DurableInbox;
+pub use sealed::validate as validate_sealed;
 pub mod envelope;
 pub mod error;
 pub mod eval;

@@ -125,16 +125,13 @@ impl Default for ModelPricing {
 impl ModelPricing {
     /// Computes exact cost in USD microdollars for `usage`.
     #[must_use]
-    pub const fn cost_usd_micros(self, usage: Usage) -> u64 {
-        let in_cost = usage
-            .prompt_tokens
-            .saturating_mul(self.input_per_1m_usd_micros)
+    pub fn cost_usd_micros(self, usage: Usage) -> u64 {
+        let in_cost =
+            u128::from(usage.prompt_tokens) * u128::from(self.input_per_1m_usd_micros) / 1_000_000;
+        let out_cost = u128::from(usage.completion_tokens)
+            * u128::from(self.output_per_1m_usd_micros)
             / 1_000_000;
-        let out_cost = usage
-            .completion_tokens
-            .saturating_mul(self.output_per_1m_usd_micros)
-            / 1_000_000;
-        in_cost.saturating_add(out_cost)
+        u64::try_from(in_cost + out_cost).unwrap_or(u64::MAX)
     }
 }
 
@@ -194,6 +191,9 @@ pub struct LlmAuditEvent {
     pub task_id: String,
     /// Requested model or alias.
     pub model: String,
+    /// Model reported by the response, falling back to the requested name.
+    #[serde(default)]
+    pub served_model: String,
     /// Provider that served the request.
     pub provider: String,
     /// Latency in milliseconds.
