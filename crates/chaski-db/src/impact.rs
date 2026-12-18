@@ -35,7 +35,18 @@ pub enum Change {
         /// Changed entity.
         id: String,
     },
-    /// Missing information or a change to the ranking function or policy.
+    /// Query-owner evaluation of both images. A null image means ineligible.
+    Transition {
+        /// Stable entity ID, even when both images are ineligible.
+        id: String,
+        /// Eligible row before the change.
+        before: Option<RankedRow>,
+        /// Eligible row after the change.
+        after: Option<RankedRow>,
+    },
+    /// A policy, predicate or ranking change can affect the entire candidate set.
+    PolicyChanged,
+    /// Missing information.
     Unknown,
 }
 
@@ -86,29 +97,32 @@ impl ImpactRequest {
         {
             return Impact::Revalidate;
         }
-        match &self.change {
-            Change::Unknown => Impact::Revalidate,
-            Change::Excluded { id } if id.trim().is_empty() => Impact::Revalidate,
-            Change::Excluded { id } if ids.contains(id) => Impact::SelectedChanged,
-            Change::Excluded { .. } => Impact::Keep,
-            Change::Eligible { row } => {
-                if row.id.trim().is_empty() {
+        let (id, after) = match &self.change {
+            Change::Unknown | Change::PolicyChanged => return Impact::Revalidate,
+            Change::Excluded { id } => (id, None),
+            Change::Eligible { row } => (&row.id, Some(row)),
+            Change::Transition { id, before, after } => {
+                let selected = self.rows.iter().find(|r| r.id == *id);
+                if before.iter().chain(after).any(|r| r.id != *id)
+                    || (selected.is_some() && selected != before.as_ref())
+                    || (selected.is_none() && before.as_ref().is_some_and(|r| self.qualifies(r)))
+                {
                     return Impact::Revalidate;
                 }
-                if let Some(old) = self.rows.iter().find(|r| r.id == row.id) {
-                    if old == row {
-                        Impact::Keep
-                    } else {
-                        Impact::SelectedChanged
-                    }
-                } else if self.rows.len() < self.k
-                    || self.rows.last().is_some_and(|last| row.key() < last.key())
-                {
-                    Impact::EntersRanking
-                } else {
-                    Impact::Keep
-                }
+                (id, after.as_ref())
             }
+        };
+        if id.trim().is_empty() {
+            return Impact::Revalidate;
         }
+        match self.rows.iter().find(|r| r.id == *id) {
+            Some(old) if Some(old) != after => Impact::SelectedChanged,
+            None if after.is_some_and(|r| self.qualifies(r)) => Impact::EntersRanking,
+            _ => Impact::Keep,
+        }
+    }
+
+    fn qualifies(&self, row: &RankedRow) -> bool {
+        self.rows.len() < self.k || self.rows.last().is_some_and(|last| row.key() < last.key())
     }
 }
