@@ -329,8 +329,7 @@ fn compact_context(graph: &chaski_db::Subgraph, max_tokens: usize) -> Value {
     let mut total = 0;
     let mut edges = 0;
     for node in &graph.nodes {
-        let line = serde_json::to_string(&(&node.id, &node.kind, &node.label, &node.content))
-            .expect("string tuple serialization");
+        let line = json!([&node.id, &node.kind, &node.label, &node.content]).to_string();
         total += line.len() + 1;
         if text.len() + line.len() < limit {
             sources.insert(node.id.as_str());
@@ -339,8 +338,7 @@ fn compact_context(graph: &chaski_db::Subgraph, max_tokens: usize) -> Value {
         }
     }
     for edge in &graph.edges {
-        let line = serde_json::to_string(&(&edge.from_id, &edge.relation, &edge.to_id))
-            .expect("string tuple serialization");
+        let line = json!([&edge.from_id, &edge.relation, &edge.to_id]).to_string();
         total += line.len() + 1;
         if sources.contains(edge.from_id.as_str())
             && sources.contains(edge.to_id.as_str())
@@ -366,7 +364,8 @@ mod compact_tests {
     use super::*;
 
     #[test]
-    fn skips_large_nodes_and_dangling_edges_without_cutting_unicode() {
+    fn skips_large_nodes_and_dangling_edges_without_cutting_unicode()
+    -> Result<(), Box<dyn std::error::Error>> {
         let node = |id: &str, content: &str| {
             json!({
                 "id":id, "namespace":"n","kind":"fact","label":"x","content":content,
@@ -384,16 +383,16 @@ mod compact_tests {
                 node("a", &"z".repeat(500)),
                 node("b", "não 🏨"),
                 node("c", "sim")
-            ]))
-            .unwrap(),
-            edges: serde_json::from_value(json!([edge("a"), edge("c")])).unwrap(),
+            ]))?,
+            edges: serde_json::from_value(json!([edge("a"), edge("c")]))?,
         };
         let packed = compact_context(&graph, 25);
         assert_eq!(packed["omitted_nodes"], 1);
         assert_eq!(packed["omitted_edges"], 1);
-        let text = packed["context_text"].as_str().unwrap();
+        let text = packed["context_text"].as_str().ok_or("missing context")?;
         assert!(text.len() <= 100 && text.contains("não 🏨") && !text.contains("\"a\""));
         assert_eq!(compact_context(&graph, 0)["context_text"], "");
         assert_eq!(compact_context(&graph, usize::MAX)["omitted_edges"], 0);
+        Ok(())
     }
 }
