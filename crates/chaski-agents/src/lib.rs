@@ -11,6 +11,7 @@ pub mod prompts;
 pub mod registry;
 pub mod saga;
 pub mod semantic;
+pub mod semantic_effect;
 pub mod state;
 pub mod tasks;
 
