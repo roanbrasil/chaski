@@ -437,7 +437,7 @@ async fn openapi_spec() -> Json<Value> {
             "/v1/db/rag",
             "post",
             "ChaskiDB (Vector + GraphRAG)",
-            "End-to-end Hybrid GraphRAG (vector+BM25 anchor -> N-hop graph -> token-budgeted context)",
+            "Hybrid GraphRAG. Use ?compact=true for budgeted JSON lines and omission counts",
             "200",
         ),
         (

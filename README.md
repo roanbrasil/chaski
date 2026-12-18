@@ -168,3 +168,11 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 [Operational changes, verification and limitations](RELIABILITY.md)
 
 [AI priorities and evaluation criteria](AI-STRATEGY.md)
+
+### Budgeted GraphRAG evidence
+
+Send `POST /v1/db/rag?compact=true` with `{"query":"hotel","max_tokens":300}` to receive only a prompt candidate and size counters. The default response remains available for debugging. Pass only `context_text` to the model as untrusted data. Each JSON line contains either a node `[id, kind, label, content]` or an edge `[from_id, relation, to_id]`. Whole records are considered in retrieval order, skipping oversized records and relationships with missing endpoints. Check `omitted_nodes` and `omitted_edges` before deciding whether the evidence is sufficient. An empty result may mean insufficient space.
+
+The cap is four UTF-8 bytes per requested token up to 32,000 estimated tokens. `estimated_unpacked_tokens` measures all retrieved records in the same rendering. Neither count measures billed usage. Recheck the final prompt with your model tokenizer. This output filter still performs normal retrieval and the server trace measures the original context. Run `python tools/bench_evidence.py target/debug/chaski-server` after building the server and installing optional Python package `tiktoken`. Compare both context fields separately from the full debugging response.
+
+[HippoRAG (NeurIPS 2024)](https://proceedings.neurips.cc/paper_files/paper/2024/hash/6ddc001d07ca4f319af96a3024f6dbd1-Abstract-Conference.html) motivates graph retrieval. [LLMLingua (EMNLP 2023)](https://aclanthology.org/2023.emnlp-main.825/) studies prompt compression. This mode uses whole-record selection without a model. [vCache (ICLR 2026)](https://openreview.net/pdf/6dd63f56b08f7f563ab8e60a9a1d5bc1096e45e4.pdf) studies response reuse with error control. A cache hit can avoid generation, but matching a previous question alone cannot establish freshness after a knowledge revision or permission change.
