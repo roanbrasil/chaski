@@ -243,11 +243,22 @@ async fn list_communities(
     Json(json!({ "communities": communities }))
 }
 
+#[derive(Default, Deserialize)]
+struct RagOptions {
+    #[serde(default)]
+    compact: bool,
+}
+
 async fn graphrag_query(
+    Query(options): Query<RagOptions>,
     State(state): State<DbState>,
     Json(req): Json<GraphRagRequest>,
 ) -> Json<Value> {
+    let budget = req.max_tokens;
     let ctx = state.db.graphrag(req).await;
+    if options.compact {
+        return Json(compact_context(&ctx.subgraph, budget));
+    }
     Json(serde_json::to_value(ctx).unwrap_or_default())
 }
 
@@ -308,4 +319,80 @@ fn db_err_response(err: &DbError) -> Response {
         DbError::Storage(_) | DbError::Serialization(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+// Render complete JSON records so a budget boundary cannot cut a qualifier in half.
+fn compact_context(graph: &chaski_db::Subgraph, max_tokens: usize) -> Value {
+    let limit = max_tokens.min(32_000) * 4;
+    let mut text = String::new();
+    let mut sources = std::collections::HashSet::new();
+    let mut total = 0;
+    let mut edges = 0;
+    for node in &graph.nodes {
+        let line = json!([&node.id, &node.kind, &node.label, &node.content]).to_string();
+        total += line.len() + 1;
+        if text.len() + line.len() < limit {
+            sources.insert(node.id.as_str());
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    for edge in &graph.edges {
+        let line = json!([&edge.from_id, &edge.relation, &edge.to_id]).to_string();
+        total += line.len() + 1;
+        if sources.contains(edge.from_id.as_str())
+            && sources.contains(edge.to_id.as_str())
+            && text.len() + line.len() < limit
+        {
+            edges += 1;
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    json!({
+        "estimated_tokens": text.len().div_ceil(4),
+        "estimated_unpacked_tokens": total.div_ceil(4),
+        "token_estimator": "utf8_bytes_div_4",
+        "omitted_nodes": graph.nodes.len() - sources.len(),
+        "omitted_edges": graph.edges.len() - edges,
+        "context_text": text,
+    })
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn skips_large_nodes_and_dangling_edges_without_cutting_unicode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let node = |id: &str, content: &str| {
+            json!({
+                "id":id, "namespace":"n","kind":"fact","label":"x","content":content,
+                "valid_from_ns":0,"updated_at_ns":0,"embedding":[1.0]
+            })
+        };
+        let edge = |to: &str| {
+            json!({
+                "id":to,"namespace":"n","from_id":"b","relation":"ref","to_id":to,
+                "weight":1.0,"valid_from_ns":0,"updated_at_ns":0
+            })
+        };
+        let graph = chaski_db::Subgraph {
+            nodes: serde_json::from_value(json!([
+                node("a", &"z".repeat(500)),
+                node("b", "não 🏨"),
+                node("c", "sim")
+            ]))?,
+            edges: serde_json::from_value(json!([edge("a"), edge("c")]))?,
+        };
+        let packed = compact_context(&graph, 25);
+        assert_eq!(packed["omitted_nodes"], 1);
+        assert_eq!(packed["omitted_edges"], 1);
+        let text = packed["context_text"].as_str().ok_or("missing context")?;
+        assert!(text.len() <= 100 && text.contains("não 🏨") && !text.contains("\"a\""));
+        assert_eq!(compact_context(&graph, 0)["context_text"], "");
+        assert_eq!(compact_context(&graph, usize::MAX)["omitted_edges"], 0);
+        Ok(())
+    }
 }
