@@ -38,6 +38,7 @@ pub struct SemanticCacheStats {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
+    scope: String,
     model: String,
     embedding: Vec<f32>,
     response: ChatCompletionResponse,
@@ -121,20 +122,38 @@ impl InMemorySemanticCache {
 #[async_trait]
 impl SemanticCache for InMemorySemanticCache {
     async fn lookup(&self, req: &ChatCompletionRequest) -> Option<ChatCompletionResponse> {
-        let prompt = prompt_text(req);
+        self.lookup_scoped("", req).await
+    }
+    async fn lookup_scoped(
+        &self,
+        scope: &str,
+        req: &ChatCompletionRequest,
+    ) -> Option<ChatCompletionResponse> {
+        let prompt = if scope.is_empty() {
+            prompt_text(req)
+        } else {
+            req.messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        };
         let qvec = (self.embedder)(&prompt);
         let entries = self.entries.read().await;
         let mut best: Option<(f32, &ChatCompletionResponse)> = None;
 
         for entry in entries.iter() {
-            if entry.model != req.model || entry.inserted_at.elapsed() >= self.ttl {
+            if entry.scope != scope
+                || entry.model != req.model
+                || entry.inserted_at.elapsed() >= self.ttl
+            {
                 continue;
             }
-            let score = cosine_similarity(&qvec, &entry.embedding);
-            if score >= self.similarity_threshold
-                && best.is_none_or(|(best_score, _)| score > best_score)
+            let similarity = cosine_similarity(&qvec, &entry.embedding);
+            if similarity > 0.0
+                && similarity >= self.similarity_threshold
+                && best.is_none_or(|(best_score, _)| similarity > best_score)
             {
-                best = Some((score, &entry.response));
+                best = Some((similarity, &entry.response));
             }
         }
 
@@ -148,7 +167,22 @@ impl SemanticCache for InMemorySemanticCache {
     }
 
     async fn store(&self, req: &ChatCompletionRequest, resp: &ChatCompletionResponse) {
-        let prompt = prompt_text(req);
+        self.store_scoped("", req, resp).await;
+    }
+    async fn store_scoped(
+        &self,
+        scope: &str,
+        req: &ChatCompletionRequest,
+        resp: &ChatCompletionResponse,
+    ) {
+        let prompt = if scope.is_empty() {
+            prompt_text(req)
+        } else {
+            req.messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        };
         let embedding = (self.embedder)(&prompt);
         let mut entries = self.entries.write().await;
         entries.retain(|e| e.inserted_at.elapsed() < self.ttl);
@@ -156,6 +190,7 @@ impl SemanticCache for InMemorySemanticCache {
             entries.pop_front();
         }
         entries.push_back(CacheEntry {
+            scope: scope.to_owned(),
             model: req.model.clone(),
             embedding,
             response: resp.clone(),

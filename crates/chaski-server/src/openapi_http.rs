@@ -441,6 +441,27 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/admin/v1/agents/subscriptions/preview",
+            "post",
+            "Agents, Tasks & HITL",
+            "Simulate subscription matching without delivery",
+            "200",
+        ),
+        (
+            "/v1/db/revision",
+            "get",
+            "ChaskiDB (Vector + GraphRAG)",
+            "Get committed namespace revision",
+            "200",
+        ),
+        (
+            "/v1/db/impact",
+            "post",
+            "ChaskiDB (Vector + GraphRAG)",
+            "Evaluate top-k impact from projected rows",
+            "200",
+        ),
+        (
             "/v1/db/stats",
             "get",
             "ChaskiDB (Vector + GraphRAG)",

@@ -16,6 +16,7 @@
 
 pub mod graph_algo;
 pub mod hnsw;
+pub mod impact;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -48,6 +49,7 @@ pub const CHASKIDB_AUDIT_STREAM: &str = "_sys.chaskidb";
 const NODES_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_nodes");
 const EDGES_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_edges");
 const HNSW_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("chaskidb_hnsw");
+const REVISIONS: TableDefinition<'_, &str, u64> = TableDefinition::new("knowledge_revisions");
 const RRF_K: f32 = 60.0;
 
 /// Errors returned by [`ChaskiDb`].
@@ -519,6 +521,8 @@ struct DbTelemetry {
 
 #[derive(Debug, Default)]
 struct DbMem {
+    // Cache validity follows visible state under the same lock as the graph.
+    versions: HashMap<String, Uuid>,
     /// Keyed by `(namespace, node_id)`.
     nodes: HashMap<(String, String), GraphNode>,
     /// Keyed by `(namespace, edge_id)`.
@@ -530,6 +534,7 @@ struct DbMem {
 /// Embedded Hybrid Vector (HNSW) + BM25 + Bi-Temporal Knowledge Graph database persisted on `redb`.
 pub struct ChaskiDb {
     db: Database,
+    boot: Uuid,
     broker: Option<Arc<Broker>>,
     mem: RwLock<DbMem>,
     telemetry: DbTelemetry,
@@ -556,6 +561,9 @@ impl ChaskiDb {
             .begin_write()
             .map_err(|e| DbError::Storage(e.to_string()))?;
         {
+            write_txn
+                .open_table(REVISIONS)
+                .map_err(|e| DbError::Storage(e.to_string()))?;
             let _ = write_txn
                 .open_table(NODES_TABLE)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
@@ -637,6 +645,7 @@ impl ChaskiDb {
 
         Ok(Self {
             db,
+            boot: Uuid::now_v7(),
             broker,
             mem: RwLock::new(mem),
             telemetry: DbTelemetry::default(),
@@ -739,6 +748,7 @@ impl ChaskiDb {
                 .or_default()
                 .upsert(id.clone(), embedding);
             guard.nodes.insert((ns.clone(), id.clone()), node.clone());
+            guard.versions.insert(ns.clone(), Uuid::now_v7());
         }
 
         self.emit_audit(
@@ -800,6 +810,9 @@ impl ChaskiDb {
                 .collect();
             for eid in &edge_ids {
                 guard.edges.remove(&(ns.clone(), eid.clone()));
+            }
+            if existed || !edge_ids.is_empty() {
+                guard.versions.insert(ns.clone(), Uuid::now_v7());
             }
             (existed, edge_ids)
         };
@@ -865,11 +878,11 @@ impl ChaskiDb {
 
         let bytes = serde_json::to_vec(&edge)?;
         self.persist_kv(EDGES_TABLE, &storage_key(&ns, &id), &bytes)?;
-        self.mem
-            .write()
-            .await
-            .edges
-            .insert((ns.clone(), id.clone()), edge.clone());
+        {
+            let mut guard = self.mem.write().await;
+            guard.edges.insert((ns.clone(), id.clone()), edge.clone());
+            guard.versions.insert(ns.clone(), Uuid::now_v7());
+        }
 
         self.emit_audit(
             &ns,
@@ -916,7 +929,9 @@ impl ChaskiDb {
                 })?;
             edge.valid_to_ns = Some(cutoff);
             edge.updated_at_ns = now;
-            edge.clone()
+            let changed = edge.clone();
+            guard.versions.insert(ns.clone(), Uuid::now_v7());
+            changed
         };
 
         let old_bytes = serde_json::to_vec(&superseded_edge)?;
@@ -1013,6 +1028,7 @@ impl ChaskiDb {
             if let Some(hnsw) = guard.hnsw_by_ns.get_mut(&ns) {
                 hnsw.remove(source_id);
             }
+            guard.versions.insert(ns.clone(), Uuid::now_v7());
             updated
         };
 
@@ -1682,6 +1698,9 @@ impl ChaskiDb {
         let mut guard = self.mem.write().await;
         for node in nodes_to_load {
             guard
+                .versions
+                .insert(node.namespace.clone(), Uuid::now_v7());
+            guard
                 .hnsw_by_ns
                 .entry(node.namespace.clone())
                 .or_default()
@@ -1691,6 +1710,9 @@ impl ChaskiDb {
                 .insert((node.namespace.clone(), node.id.clone()), node);
         }
         for edge in edges_to_load {
+            guard
+                .versions
+                .insert(edge.namespace.clone(), Uuid::now_v7());
             guard
                 .edges
                 .insert((edge.namespace.clone(), edge.id.clone()), edge);
@@ -1817,6 +1839,38 @@ impl ChaskiDb {
         out
     }
 
+    /// Opaque process-local fence for a namespace. A busy writer forces a cache miss.
+    #[must_use]
+    pub fn cache_revision(&self, namespace: &str) -> Option<String> {
+        let guard = self.mem.try_read().ok()?;
+        Some(
+            guard
+                .versions
+                .get(&normalize_namespace(namespace))
+                .unwrap_or(&self.boot)
+                .to_string(),
+        )
+    }
+
+    /// Number of committed graph record writes in this namespace since tracking began.
+    /// Multi-record operations can advance it more than once.
+    ///
+    /// # Errors
+    /// Returns a storage error if the revision table cannot be read.
+    pub fn committed_revision(&self, namespace: &str) -> DbResult<u64> {
+        let txn = self
+            .db
+            .begin_read()
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        let table = txn
+            .open_table(REVISIONS)
+            .map_err(|e| DbError::Storage(e.to_string()))?;
+        Ok(table
+            .get(normalize_namespace(namespace).as_str())
+            .map_err(|e| DbError::Storage(e.to_string()))?
+            .map_or(0, |v| v.value()))
+    }
+
     fn persist_kv(
         &self,
         table: TableDefinition<'_, &str, &[u8]>,
@@ -1834,6 +1888,7 @@ impl ChaskiDb {
             tbl.insert(key, value)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
         }
+        advance_revision(&txn, key)?;
         txn.commit().map_err(|e| DbError::Storage(e.to_string()))
     }
 
@@ -1850,6 +1905,7 @@ impl ChaskiDb {
                 .remove(key)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
         }
+        advance_revision(&txn, key)?;
         txn.commit().map_err(|e| DbError::Storage(e.to_string()))
     }
 
@@ -1887,6 +1943,26 @@ impl ChaskiDb {
         };
         let _ = broker.publish(namespace, CHASKIDB_AUDIT_STREAM, env).await;
     }
+}
+
+fn advance_revision(txn: &redb::WriteTransaction, key: &str) -> DbResult<()> {
+    let (ns, _) = key
+        .split_once('\0')
+        .ok_or_else(|| DbError::InvalidArgument("missing namespace".to_owned()))?;
+    let mut table = txn
+        .open_table(REVISIONS)
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+    let current = table
+        .get(ns)
+        .map_err(|e| DbError::Storage(e.to_string()))?
+        .map_or(0, |v| v.value());
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| DbError::Storage("revision exhausted".to_owned()))?;
+    table
+        .insert(ns, next)
+        .map_err(|e| DbError::Storage(e.to_string()))?;
+    Ok(())
 }
 
 fn storage_key(ns: &str, id: &str) -> String {

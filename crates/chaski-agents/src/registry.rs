@@ -445,6 +445,28 @@ impl AgentRegistry {
         Ok(card.clone())
     }
 
+    /// List currently available candidates without reserving a task slot.
+    pub async fn semantic_candidates(&self, namespace: &str) -> Vec<AgentCard> {
+        let ns = normalize_namespace(namespace);
+        let current_ns = now_ns();
+        let candidates: Vec<AgentCard> = {
+            let map = self.agents.read().await;
+            let mut circuits = self.circuits.write().await;
+            map.values()
+                .filter(|a| a.namespace == ns)
+                .filter(|a| {
+                    let circuit_ok = circuits
+                        .get_mut(&(a.namespace.clone(), a.agent_id.clone()))
+                        .is_none_or(|c| c.effective_state(current_ns) != CircuitState::Open);
+                    a.is_healthy(current_ns) && a.has_capacity() && circuit_ok
+                })
+                .cloned()
+                .collect()
+        };
+
+        candidates
+    }
+
     /// Routes using the attached [`SemanticRouter`] plugin against all healthy agents with capacity.
     ///
     /// # Errors
@@ -458,29 +480,28 @@ impl AgentRegistry {
         };
 
         let ns = normalize_namespace(namespace);
-        let current_ns = now_ns();
-        let candidates: Vec<AgentCard> = {
-            let map = self.agents.read().await;
-            let mut circuits = self.circuits.write().await;
-            map.values()
-                .filter(|a| {
-                    let circuit_ok = circuits
-                        .get_mut(&(a.namespace.clone(), a.agent_id.clone()))
-                        .is_none_or(|c| c.effective_state(current_ns) != CircuitState::Open);
-                    a.namespace == ns && a.is_healthy(current_ns) && a.has_capacity() && circuit_ok
-                })
-                .cloned()
-                .collect()
-        };
-
+        let candidates = self.semantic_candidates(&ns).await;
         let Some(chosen_id) = router.select_agent(intent, &candidates).await else {
             return Err(AgentError::NoHealthyAgent(intent.to_owned()));
         };
 
         let mut map = self.agents.write().await;
         let card = map
-            .get_mut(&(ns, chosen_id.clone()))
-            .ok_or(AgentError::AgentNotFound(chosen_id))?;
+            .get_mut(&(ns.clone(), chosen_id.clone()))
+            .ok_or_else(|| AgentError::AgentNotFound(chosen_id.clone()))?;
+        let now = now_ns();
+        if !candidates.iter().any(|c| c.agent_id == chosen_id)
+            || !card.has_capacity()
+            || !card.is_healthy(now)
+            || self
+                .circuits
+                .write()
+                .await
+                .get_mut(&(ns, chosen_id.clone()))
+                .is_some_and(|c| c.effective_state(now) == CircuitState::Open)
+        {
+            return Err(AgentError::NoHealthyAgent(intent.to_owned()));
+        }
         card.in_flight = card.in_flight.saturating_add(1);
         Ok(card.clone())
     }

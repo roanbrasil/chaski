@@ -112,6 +112,7 @@ cargo test --locked -p chaski-server --test cluster_multinode_e2e
 
 The test writes directly through the Raft log. Regular REST and gRPC publication uses local storage. See the [EDAA review and failover acceptance criteria](docs/design/edaa-review.md) before planning a distributed deployment.
 See the [latency and storage benchmarks](docs/benchmarks/latency.md) for disk, concurrency, encryption and compression measurements.
+See the [semantic cache, ranked impact and routing preview guide](docs/guides/semantic-engine.md) for runnable examples.
 
 See also [Helm Chart](deploy/helm/chaski/) and [Hardened Systemd Unit](deploy/systemd/chaski.service).
 

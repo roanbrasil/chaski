@@ -1,0 +1,107 @@
+# Cache semântico, conhecimento e roteamento
+
+No perfil completo, o AI Gateway decide se pode reutilizar uma resposta. O ChaskiDB informa quando o conhecimento visível mudou. A prévia de assinaturas calcula candidatos sem publicar, reservar agentes, modificar offsets ou confirmar entregas. O perfil lightweight continua sem esses endpoints.
+
+## Validade das respostas
+
+O cache exato atende requisições com temperatura zero. O aproximado usa similaridade por cosseno com vetores locais de palavras e trigramas. A configuração padrão do servidor conserva o comportamento anterior, com limiar 0,85, 512 entradas por cache e validade de cinco minutos. Use `CHASKI_SEMANTIC_CACHE=off` para desligar a aproximação no servidor. O cache exato continua disponível. O cache de prévia de assinaturas é separado.
+
+A autorização, a reserva de orçamento e os filtros de entrada precedem a consulta. O escopo de reutilização inclui namespace, agente, hash da chave virtual, tarefa, modelo, mensagens anteriores, parâmetros de saída e versões de conhecimento e configuração. Apenas o último turno do usuário admite variação. Números e alguns marcadores explícitos de negação exigem texto idêntico. A regra é conservadora e limitada. Duas frases afirmativas com significados opostos ainda podem parecer próximas. Desligue a aproximação em aplicações que exigem equivalência exata.
+
+Use chaves virtuais distintas e um perímetro autenticado para clientes diferentes. Chamadas sem chave com os mesmos cabeçalhos compartilham o escopo anônimo. Cabeçalhos fornecidos pelo próprio chamador não provam identidade. Não use conteúdo reutilizado como autorização para ações externas.
+
+### Reproduzir em uma instância descartável
+
+```bash
+export BASE=http://127.0.0.1:8080
+ask() {
+  curl -fsS "$BASE/ai/v1/chat/completions" -H 'Content-Type: application/json' \
+    -H 'X-Chaski-Namespace: demo' -H 'X-Chaski-Task-Id: ranking' \
+    -d '{"model":"chaski-echo","temperature":0.2,"messages":[{"role":"user","content":"nearest hotels"}]}' | jq -r .id
+}
+ask
+ask
+curl -fsS "$BASE/v1/db/nodes" -H 'Content-Type: application/json' \
+  -d '{"id":"hotel-f","namespace":"demo","kind":"Hotel","content":"New hotel near YUL"}'
+curl -fsS "$BASE/v1/db/revision?namespace=demo"
+ask
+```
+
+As duas primeiras chamadas reutilizam o mesmo ID. A última gera outro. O provedor echo simula a resposta. Este teste verifica a invalidação e não calcula distâncias.
+
+O contador persistido avança junto com cada escrita de registro no redb. Uma operação com vários registros pode avançá-lo várias vezes. Não use esse contador como offset do broker ou versão de uma transação distribuída. Para reutilização local, uma versão opaca muda sob o mesmo bloqueio que atualiza o grafo em memória e também muda após reinício. O gateway verifica a versão antes de aceitar um acerto e antes de armazenar uma resposta. Se o banco estiver ocupado na leitura da versão, a chamada segue sem reutilização. Uma inferência já iniciada pode terminar com o contexto anterior. Ela não preenche a nova versão.
+
+Cada alteração do grafo invalida logicamente as respostas do namespace inteiro, inclusive quando um registro novo passa a ser candidato. Entradas antigas podem ocupar espaço até expirar ou serem substituídas. Dependências externas, mudança de validade apenas pelo relógio e alterações internas do provedor exigem um sinal explícito de revisão ou invalidação. A biblioteca expõe `set_revision_source` e `invalidate_responses`. Plugins de cache existentes precisam implementar `lookup_scoped` e `store_scoped` para voltar a servir acertos no gateway. O comportamento de compatibilidade ignora plugins sem suporte a escopo.
+
+## Avaliar seletivamente um ranking
+
+```bash
+curl -fsS "$BASE/v1/db/impact" -H 'Content-Type: application/json' -d '{
+  "k":3, "revision":7, "previous_revision":7,
+  "rows":[
+    {"id":"A","rank":1000,"projection":"Hotel A"},
+    {"id":"B","rank":2000,"projection":"Hotel B"},
+    {"id":"C","rank":3000,"projection":"Hotel C"}
+  ],
+  "change":{"state":"eligible","row":{"id":"F","rank":500,"projection":"Hotel F"}}
+}'
+```
+
+Neste exemplo o cliente já verificou quatro estrelas, estabelecimento aberto e distância ao mesmo aeroporto em metros. O resultado é `{"invalidate":true,"reason":"enters_ranking"}`. A projeção contém os campos efetivamente exibidos. Uma mudança de telefone que mantém a projeção, a elegibilidade e a distância não exige revalidação.
+
+| Evento | Resultado |
+|---|---|
+| Candidato elegível a 20 km com três posições preenchidas | keep |
+| Candidato elegível com vaga livre | enters_ranking |
+| Empate na distância | Desempate por ID crescente |
+| Exclusão de B com `{"state":"excluded","id":"B"}` | selected_changed |
+| Dados insuficientes, mudança de política ou referência | Envie `{"state":"unknown"}` para revalidate |
+| Revisão anterior diferente da revisão do resultado | revalidate |
+
+O endpoint é uma função sem estado. O chamador fornece o snapshot completo dos primeiros k itens, a versão e a imagem depois de uma mudança individual. Use a mesma ordenação por inteiro crescente e ID. O chamador controla a continuidade do fluxo, filtra duplicatas, calcula a elegibilidade e aplica a decisão. Não há ligação automática entre esse cálculo seletivo e a invalidação ampla do gateway. Para mudanças em lote ou que afetam várias entidades de uma só vez, recalcule a consulta.
+
+## Simular assinaturas
+
+```bash
+curl -fsS "$BASE/admin/v1/agents" -H 'Content-Type: application/json' \
+  -d '{"namespace":"demo","agent_id":"geo"}'
+curl -fsS "$BASE/admin/v1/agents/subscriptions/preview" -H 'Content-Type: application/json' -d '{
+  "namespace":"demo","stream_id":"poi-demo","contract_version":"v1",
+  "intent":"hotel coordinates changed","attributes":{"province":"QC"},
+  "subscriptions":[{"agent_id":"geo","interest":"hotel coordinates changed",
+                    "min_similarity":0.8,"requires":{"province":"QC"}}]
+}'
+```
+
+A primeira resposta inclui `dry_run=true`, `cache_hit=false` e `candidates=["geo"]`. Repita a prévia para observar um acerto. Mude a província para ON e a lista ficará vazia. Os filtros comparam strings por igualdade e são combinados por AND. Use campos estruturados para restrições obrigatórias. O limite é 128 assinaturas por requisição. O cache FIFO guarda até 512 hashes e listas de índices, sem guardar o corpo do evento. O resultado é uma lista ordenada sem duplicatas.
+
+O hash considera o corpo completo desserializado, inclusive contrato, stream, namespace e assinaturas. A cada consulta o registro verifica disponibilidade, capacidade e circuito. Os identificadores de stream e contrato são dados de simulação. A prévia não consulta permissões de consumo, não cria inscrições persistentes e não entrega payloads. Não envie segredos nem eventos cifrados para classificação. Para entrega real continuam valendo as [autorizações do stream](stream-access.md).
+
+## Testes e medição
+
+```bash
+cargo test --locked -p chaski-db --test impact
+cargo test --locked -p chaski-gateway-ai --test semantic_cache_tests
+cargo test --locked -p chaski-server --test knowledge_cache
+cargo build --locked --release -p chaski-server
+python3 tools/bench_semantic.py --binary target/release/chaski-server --count 300
+```
+
+O benchmark inicia servidores temporários, verifica a opção de desligamento, alterna versões de contrato e repete cada pedido. Usa 10 e 100 assinaturas com metade dos agentes elegíveis. Mede HTTP local, serialização da resposta e seleção. Não mede entrega com ACK, precisão multilíngue nem custo de inferência. Os testes de ranking comparam 180 combinações com a ordenação completa. O conjunto é sintético.
+
+## Referências e limites
+
+A separação de vocabulários já aparece no [S-ToPSS, VLDB 2003](https://www.vldb.org/conf/2003/papers/S36P06.pdf). O [trabalho sobre tópicos em evolução](https://ieeexplore.ieee.org/document/11629459) motiva testar mudanças de assinatura. O [Neural Router](https://arxiv.org/abs/2605.25701) descreve matching com LLM. A prévia aqui usa apenas cálculo local determinístico. A [documentação de cache do RedisVL](https://redis.io/docs/latest/develop/ai/redisvl/api/cache/) oferece outra referência para separar filtros e similaridade. Nenhum desses componentes é dependência de execução.
+
+### Medição local em AMD64
+
+Os [dados brutos](../benchmarks/results/semantic-preview.csv) registram uma rodada inicial de 300 pares durante outros testes e três repetições de 500 pares por tamanho. O binário foi compilado em release e os dois processos rodaram no mesmo host. Cada par teve primeiro uma versão inédita do contrato e depois uma repetição idêntica. O script descarta dez pares de aquecimento por tamanho e confere os candidatos em todas as chamadas. Os valores abaixo medem os 100 assinantes em milissegundos.
+
+| Rodada | p50 sem acerto | p50 com acerto | p99 sem acerto | p99 com acerto |
+|---|---:|---:|---:|---:|
+| Inicial | 1,226 | 1,138 | 4,602 | 6,559 |
+| 1 | 0,359 | 0,293 | 3,687 | 3,669 |
+| 2 | 0,315 | 0,248 | 1,129 | 1,223 |
+| 3 | 0,376 | 0,312 | 1,954 | 2,380 |
+
+Nesse cenário a mediana caiu em todas as rodadas. O p99 subiu em três das quatro. A ordem fixa, o mesmo texto para todas as assinaturas e a carga variável do host limitam a comparação. Não extrapole para tráfego de produção. A operação de prévia é independente da [publicação e entrega](../benchmarks/latency.md).

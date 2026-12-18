@@ -3,7 +3,10 @@
 //! and `_sys.audit.llm` audit event emission.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -26,6 +29,9 @@ use crate::types::{
     EmbeddingResponse, LlmAuditEvent, ModelPricing, VirtualKeyRecord,
 };
 
+/// Return a non-reused knowledge version, or None while validity is unknown.
+pub type RevisionSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Optional semantic cache plugin trait.
 #[async_trait]
 pub trait SemanticCache: Send + Sync {
@@ -33,6 +39,22 @@ pub trait SemanticCache: Send + Sync {
     async fn lookup(&self, req: &ChatCompletionRequest) -> Option<ChatCompletionResponse>;
     /// Stores a response in the semantic cache.
     async fn store(&self, req: &ChatCompletionRequest, resp: &ChatCompletionResponse);
+    /// Gateway lookups require an opaque isolation scope. Legacy plugins safely miss.
+    async fn lookup_scoped(
+        &self,
+        _scope: &str,
+        _req: &ChatCompletionRequest,
+    ) -> Option<ChatCompletionResponse> {
+        None
+    }
+    /// Store only within the supplied isolation scope.
+    async fn store_scoped(
+        &self,
+        _scope: &str,
+        _req: &ChatCompletionRequest,
+        _resp: &ChatCompletionResponse,
+    ) {
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -105,7 +127,9 @@ pub struct AiGateway {
     pricing: RwLock<HashMap<String, ModelPricing>>,
     keys: RwLock<HashMap<String, VirtualKeyRecord>>,
     rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
-    exact_cache: RwLock<HashMap<String, ChatCompletionResponse>>,
+    exact_cache: RwLock<HashMap<String, (Instant, ChatCompletionResponse)>>,
+    cache_generation: AtomicU64,
+    revision_source: RwLock<Option<RevisionSource>>,
     semantic_cache: RwLock<Option<Arc<dyn SemanticCache>>>,
     pre_guardrails: RwLock<Vec<Arc<dyn PreCallGuardrail>>>,
     post_guardrails: RwLock<Vec<Arc<dyn PostCallGuardrail>>>,
@@ -143,6 +167,8 @@ impl AiGateway {
             keys: RwLock::new(HashMap::new()),
             rate_windows: RwLock::new(HashMap::new()),
             exact_cache: RwLock::new(HashMap::new()),
+            cache_generation: AtomicU64::new(0),
+            revision_source: RwLock::new(None),
             semantic_cache: RwLock::new(None),
             pre_guardrails: RwLock::new(Vec::new()),
             post_guardrails: RwLock::new(Vec::new()),
@@ -190,12 +216,14 @@ impl AiGateway {
                 chain.push(name.clone());
             }
         }
+        self.invalidate_responses();
     }
 
     /// Sets an explicit fallback chain of provider names for `model_alias`.
     pub async fn set_route(&self, model_alias: impl Into<String>, provider_chain: Vec<String>) {
         let mut routes = self.routes.write().await;
         routes.insert(model_alias.into(), provider_chain);
+        self.invalidate_responses();
     }
 
     /// Snapshot of configured rates. The wildcard is the fallback tariff.
@@ -229,16 +257,30 @@ impl AiGateway {
     /// Registers a pre-call guardrail.
     pub async fn add_pre_guardrail(&self, g: Arc<dyn PreCallGuardrail>) {
         self.pre_guardrails.write().await.push(g);
+        self.invalidate_responses();
     }
 
     /// Registers a post-call guardrail.
     pub async fn add_post_guardrail(&self, g: Arc<dyn PostCallGuardrail>) {
         self.post_guardrails.write().await.push(g);
+        self.invalidate_responses();
     }
 
     /// Attaches an optional [`SemanticCache`] plugin.
     pub async fn set_semantic_cache(&self, cache: Arc<dyn SemanticCache>) {
         *self.semantic_cache.write().await = Some(cache);
+        self.invalidate_responses();
+    }
+
+    /// Fence earlier entries and in-flight fills after a policy or provider change.
+    pub fn invalidate_responses(&self) {
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Attach a namespace revision provider. An unavailable source bypasses both caches.
+    pub async fn set_revision_source(&self, source: RevisionSource) {
+        *self.revision_source.write().await = Some(source);
+        self.invalidate_responses();
     }
 
     /// Issues a new virtual key (`chk_<uuid>`) for an agent/team and returns `(raw_key, record)`.
@@ -384,6 +426,21 @@ impl AiGateway {
             .authorize_and_reserve(&mut ctx, &req.model, estimated_reservation_micros)
             .await?;
 
+        let generation = self.cache_generation.load(Ordering::Acquire);
+        let namespace = normalize_namespace(&ctx.namespace);
+        let source = self.revision_source.read().await.clone();
+        let revision = || {
+            source
+                .as_ref()
+                .map_or_else(|| Some(String::new()), |read| read(&namespace))
+        };
+        let initial = revision();
+        let current = || {
+            initial.is_some()
+                && self.cache_generation.load(Ordering::Acquire) == generation
+                && revision() == initial
+        };
+
         // 2. Pre-call guardrails
         let mut guardrail_notes = Vec::new();
         {
@@ -405,14 +462,66 @@ impl AiGateway {
         }
 
         // 3. Exact-match cache (when temperature == Some(0.0)) + optional semantic cache
-        let cache_key = if req.temperature == Some(0.0) {
-            Some(compute_cache_key(&req))
+        // Only the final user turn is eligible for approximate comparison.
+        let (history, literal) = match req.messages.split_last() {
+            Some((last, earlier)) if last.role == "user" => {
+                // Numeric identifiers and explicit negation must match literally.
+                let sensitive = last.content.chars().any(char::is_numeric)
+                    || last.content.split(|c: char| !c.is_alphanumeric()).any(|w| {
+                        matches!(
+                            w.to_lowercase().as_str(),
+                            "not"
+                                | "never"
+                                | "no"
+                                | "não"
+                                | "nao"
+                                | "pas"
+                                | "jamais"
+                                | "sans"
+                                | "without"
+                                | "sem"
+                                | "cannot"
+                                | "don"
+                                | "isn"
+                                | "won"
+                        )
+                    });
+                (earlier, Some(sensitive.then_some(&last.content)))
+            }
+            _ => (req.messages.as_slice(), None),
+        };
+        let scope = initial.as_ref().and_then(|version| {
+            let raw = serde_json::to_vec(&(
+                &namespace,
+                &ctx.agent_id,
+                &ctx.task_id,
+                &reserved_key_hash,
+                generation,
+                version,
+                &req.model,
+                (history, literal),
+                req.temperature.map(f32::to_bits),
+                req.max_tokens,
+                req.stream,
+                &req.response_format,
+            ))
+            .ok()?;
+            Some(sha256_hex(&raw))
+        });
+        let cache_key = scope
+            .as_ref()
+            .filter(|_| req.temperature == Some(0.0))
+            .and_then(|partition| serde_json::to_vec(&(partition, &req)).ok())
+            .map(|bytes| sha256_hex(&bytes));
+        let plugin = if literal.is_some() {
+            self.semantic_cache.read().await.clone()
         } else {
             None
         };
-
         if let Some(ck) = &cache_key
-            && let Some(cached) = self.exact_cache.read().await.get(ck).cloned()
+            && let Some((created, cached)) = self.exact_cache.read().await.get(ck).cloned()
+            && created.elapsed() < Duration::from_secs(300)
+            && current()
         {
             self.settle_reservation(
                 reserved_key_hash.as_deref(),
@@ -434,8 +543,9 @@ impl AiGateway {
             return Ok(cached);
         }
 
-        if let Some(sc) = self.semantic_cache.read().await.clone()
-            && let Some(cached) = sc.lookup(&req).await
+        if let (Some(sc), Some(partition)) = (&plugin, &scope)
+            && let Some(cached) = sc.lookup_scoped(partition, &req).await
+            && current()
         {
             self.settle_reservation(
                 reserved_key_hash.as_deref(),
@@ -543,12 +653,23 @@ impl AiGateway {
             .record_tokens(resp.usage.total_tokens)
             .await;
 
-        // 7. Populate caches
-        if let Some(ck) = cache_key {
-            self.exact_cache.write().await.insert(ck, resp.clone());
-        }
-        if let Some(sc) = self.semantic_cache.read().await.clone() {
-            sc.store(&req, &resp).await;
+        // Never fill a newer revision with an older inference.
+        if current() {
+            if let Some(ck) = cache_key {
+                let mut exact = self.exact_cache.write().await;
+                if exact.len() >= 512
+                    && let Some(oldest) = exact
+                        .iter()
+                        .min_by_key(|(_, (at, _))| *at)
+                        .map(|(k, _)| k.clone())
+                {
+                    exact.remove(&oldest);
+                }
+                exact.insert(ck, (Instant::now(), resp.clone()));
+            }
+            if let (Some(sc), Some(partition)) = (&plugin, &scope) {
+                sc.store_scoped(partition, &req, &resp).await;
+            }
         }
 
         // 8. Emit audit event to `_sys.audit.llm`
@@ -790,11 +911,6 @@ impl AiGateway {
             }
         }
     }
-}
-
-fn compute_cache_key(req: &ChatCompletionRequest) -> String {
-    let raw = serde_json::to_vec(&(&req.model, &req.messages)).unwrap_or_default();
-    sha256_hex(&raw)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

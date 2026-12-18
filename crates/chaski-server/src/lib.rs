@@ -34,6 +34,7 @@ mod schema_governance;
 pub mod schema_http;
 pub mod snapshot_http;
 mod stream_access;
+mod subscription_preview;
 pub mod ui;
 pub mod webhooks_http;
 pub mod windows_http;
@@ -236,6 +237,10 @@ where
         &config.data_dir.join("chaskidb.redb"),
         Some(Arc::clone(&broker)),
     )?);
+    let knowledge = Arc::clone(&chaskidb);
+    ai_gateway
+        .set_revision_source(Arc::new(move |ns| knowledge.cache_revision(ns)))
+        .await;
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
     let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
@@ -516,9 +521,11 @@ async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
     ai_gateway
         .add_post_guardrail(Arc::new(JsonOutputGuardrail))
         .await;
-    ai_gateway
-        .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
-        .await;
+    if std::env::var("CHASKI_SEMANTIC_CACHE").map_or(true, |v| v == "on") {
+        ai_gateway
+            .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
+            .await;
+    }
     ai_gateway
 }
 

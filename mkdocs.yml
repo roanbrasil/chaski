@@ -74,6 +74,7 @@ nav:
       - Lightweight, Docker, Kubernetes e ARM64: guides/runtime.md
       - Stream access and encryption (PT-BR): guides/stream-access.md
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
+      - Cache semântico e roteamento (PT-BR): guides/semantic-engine.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md
       - Framework Adapters: guides/framework-adapters.md
