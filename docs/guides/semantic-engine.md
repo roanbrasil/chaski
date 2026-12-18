@@ -105,3 +105,20 @@ Os [dados brutos](../benchmarks/results/semantic-preview.csv) registram uma roda
 | 3 | 0,376 | 0,312 | 1,954 | 2,380 |
 
 Nesse cenário a mediana caiu em todas as rodadas. O p99 subiu em três das quatro. A ordem fixa, o mesmo texto para todas as assinaturas e a carga variável do host limitam a comparação. Não extrapole para tráfego de produção. A operação de prévia é independente da [publicação e entrega](../benchmarks/latency.md).
+
+## Comparar efeitos entre fontes
+
+A biblioteca Rust `chaski_agents::semantic_effect` oferece uma comparação opcional e local. O consumidor guarda cada evento original, resolve a entidade e consulta o último efeito confirmado no seu registro durável. Em seguida chama `compare(&confirmado, &recebido, Some(&politica))`. Sem política explícita, a função nunca recomenda reaproveitar um efeito.
+
+Para duas fontes que relatam o fechamento do mesmo hotel, use o mesmo identificador de ocorrência, a mesma revisão do estado e um efeito canônico que inclua os parâmetros relevantes. O par de origem e ID do evento identifica a evidência individual. A janela usa o horário do evento em milissegundos e inclui o instante limite.
+
+| Retorno | Interpretação |
+|---|---|
+| `Replay` | A mesma origem repetiu o mesmo evento normalizado. |
+| `Corroborated` | Outra evidência confirma o efeito. Preserve ambas as fontes. |
+| `Review` | A informação é incompleta, tardia ou contraditória. Reconcilie antes de agir. |
+| `Independent` | Siga o processamento normal, incluindo autorização e controles de idempotência. |
+
+Um fechamento temporário e um permanente na mesma ocorrência exigem revisão. A reabertura incrementa a revisão. Um fechamento posterior constitui uma nova ocorrência. O consumidor precisa verificar a revisão vigente antes de aproveitar a recomendação e coordenar os efeitos externos com o registro durável. A comparação não grava estado, concede acesso, altera a entrega ou dá ACK.
+
+Execute `cargo test -p chaski-agents --test semantic_effect` para reproduzir os casos sem rede ou modelo.
