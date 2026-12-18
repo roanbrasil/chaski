@@ -118,12 +118,38 @@ Extend `Eval Drift Gate` (`_sys.evals`) and `chaski-schema` to track **behaviora
 
 ---
 
+## 8. Semantic Broker Positioning & Comparative Matrix
+
+Literature on **Semantic Message Brokers / Semantic Publish-Subscribe** evolved across three waves — none of which yet unifies semantic routing with a production durable log, Schema Registry, contract evolution, and cryptographic governance:
+
+| Approach | Latency | Determinism | Delivery & Audit Guarantees | Contract / Governance Fit | Notable Works |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Topic / Exact Filter** (Kafka, NATS, RabbitMQ) | Sub-ms | 100% deterministic | Strong (durable log, offsets, DLQ) | High (Schema Registry + ACLs), zero semantic matching | Kafka, NATS, **LLM-X** (Lorenzoni, ACM 2026) |
+| **Wave 1: Ontology-Based Pub/Sub** | Low–Medium | Deterministic (within ontology) | Moderate | Rigid ontology maintenance; poor fit for free-form LLM payloads | **S-ToPSS** (Petrovic, VLDB 2003), Wang (Middleware 2004) |
+| **Wave 2: Vector / Embedding Pub/Sub** | Sub-ms – few ms (`HNSW`) | Approximate (recall trade-off, e.g., ~50% in pure P2P) | Weak unless paired with durable log | Strong when combined with policy predicates (EU AI Act / GDPR) | **OpenPubSub** (Zaarour, IEEE IoT 2022), **DISPS** (Yao, ICDE 2026), **AIngram** (2026) |
+| **Wave 3: LLM-in-the-Loop Router** | High (100ms–2s) | Non-deterministic | Hard to audit/replay without decision logs | High expressiveness, prohibitive cost at high event volume | **Neural Router** (2026), **UAPS** (Guo, IEEE JCC 2026), **Federation of Agents** (NeurIPS 2025) |
+| **CHASKI Governed Hybrid** (Target) | Sub-ms (Tier 0–2), fallback Tier 3 | **Deterministic contracts + bounded semantic matching** | **Strong** (durable log, Ed25519 provenance, hash-chained audit, DLQ) | **Full**: Schema Registry (JSON/Avro/Protobuf) + Policy Predicates + PII Crypto-Shredding + Tool Sandbox | **CHASKI** |
+
+### Key Engineering Takeaway for CHASKI
+Purely approximate semantic matching introduces non-determinism (recall drops and unpredictable fan-out), which undermines **delivery guarantees, compliance auditing, and contract compatibility**. CHASKI's unique positioning is **deterministic governance first** (Schema Registry, RBAC/ACL, Ed25519 provenance, policy predicates, tamper-evident audit) combined with **cost-aware, auditable hybrid semantic routing and caching** (`HNSW v2` + predicate filters + logged routing decisions).
+
+---
+
 ## References
+- Petrovic, M., Burcea, I., & Jacobsen, H.-A. (2003), *S-ToPSS: Semantic Toronto Publish/Subscribe System*, VLDB.
+- Wang, J., Jin, B., & Li, J. (2004), *An Ontology-Based Publish/Subscribe System*, Middleware (LNCS).
 - Dar et al. (1996), *Semantic Data Caching and Replacement*, VLDB.
 - Iwerks, Samet & Smith (2003), *Continuous K-Nearest Neighbor Queries for Continuously Moving Points with Updates*, VLDB.
 - Blanco et al. (2010), *Caching Search Engine Results over Incremental Indices*, SIGIR.
+- Zaarour, T., & Curry, E. (2022), *OpenPubSub: Supporting Large Semantic Content Spaces in Peer-to-Peer Publish/Subscribe Systems*, IEEE Internet of Things Journal.
+- Isahagian et al. (2023), *Natural-Language Subscriptions with LLM-Generated Notifications*, ACM.
 - Rasmussen et al. (2025), *Zep: A Temporal Knowledge Graph Architecture for Agent Memory*.
 - Zhang, Wornow & Olukotun (2025), *Agentic Plan Caching*, NeurIPS.
+- *Federation of Agents* (2025), NeurIPS (MQTT pub/sub + HNSW agent matching).
+- Yao et al. (2026), *DISPS: Dynamic Index for Semantic Publish/Subscribe*, IEEE ICDE.
+- Guo et al. (2026), *UAPS: Semantic Publish/Subscribe for LLM Inference Routing*, IEEE JCC.
+- Lorenzoni et al. (2026), *LLM-X: Schema-Validated Policy-Enforced Message Bus for LLM Agents*, ACM.
 - Schroeder et al. (2026), *vCache: Verified Semantic Prompt Caching*, ICLR.
 - Dang et al. (2026), *CacheSense: Freshness-Aware Semantic Caching with Selective Invalidation*.
+- *AIngram* (2026, preprint), *Vector Subscriptions with Policy Predicates (EU AI Act / GDPR)*.
 - *GroundedCache* (2026), *TRACE* (2026), *Neural Router* (2026), *DKC-LLM* (IEEE Access 2026).
