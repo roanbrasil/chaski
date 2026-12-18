@@ -458,7 +458,7 @@ async fn openapi_spec() -> Json<Value> {
             "/v1/db/impact",
             "post",
             "ChaskiDB (Vector + GraphRAG)",
-            "Evaluate top-k impact from projected rows",
+            "Evaluate top-k impact from projected rows, transitions or policy changes",
             "200",
         ),
         (
