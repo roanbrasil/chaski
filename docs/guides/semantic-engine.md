@@ -122,3 +122,25 @@ Para duas fontes que relatam o fechamento do mesmo hotel, use o mesmo identifica
 Um fechamento temporário e um permanente na mesma ocorrência exigem revisão. A reabertura incrementa a revisão. Um fechamento posterior constitui uma nova ocorrência. O consumidor precisa verificar a revisão vigente antes de aproveitar a recomendação e coordenar os efeitos externos com o registro durável. A comparação não grava estado, concede acesso, altera a entrega ou dá ACK.
 
 Execute `cargo test -p chaski-agents --test semantic_effect` para reproduzir os casos sem rede ou modelo.
+
+## Optional consumer batching under load
+
+Use `chaski_agents::backpressure` on a bounded batch from one ordered consumer partition. The default `Policy::EveryEvent` yields one delivery per operation. A projection that needs only the latest complete state can opt in when lag grows.
+
+```rust
+use chaski_agents::backpressure::{batches, Policy, Snapshot};
+
+let events = [Some(1), Some(2), None, Some(3)];
+let plan = batches(&events, Policy::LatestSnapshot, |event| {
+    event.map(|revision| Snapshot {
+        scope: "org1/orders/partition0/v1",
+        entity: "order-7",
+        revision,
+    })
+});
+assert_eq!(plan.map(|group| group.len()).collect::<Vec<_>>(), [2, 1, 1]);
+```
+
+Classify from trusted contracts. Return `None` for payments, deltas, deletes, commands, and ambiguous events. A change in scope or entity, a non-increasing revision or an unknown event breaks the run. Keep audit groups on the default policy.
+
+Apply the last delivery of each group and durably record its revision before acknowledging each original delivery in order. Stop on failure. Guard against stale revisions and duplicate effects on redelivery, including after a crash between acknowledgments. The iterator borrows the input and never edits the log, commits offsets, or sends ACKs. Recovery and idempotency belong to the consumer.

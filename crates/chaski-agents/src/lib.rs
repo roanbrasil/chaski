@@ -1,6 +1,7 @@
 //! Agent registry, capability routing, A2A-aligned Task FSM, interceptors,
 //! action-bound HITL approvals, and shared KV/Object state for Chaski.
 
+pub mod backpressure;
 pub mod budget;
 pub mod dag;
 pub mod error;
