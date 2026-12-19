@@ -1,6 +1,6 @@
 site_name: CHASKI
 site_description: Single-Binary Rust Event-Driven Agentic Architecture (EDAA) Broker & Embedded Hybrid Vector/GraphRAG Database
-site_url: https://roanbrasil.github.io/chaski/
+site_url: https://roanbrasil.dev/chaski/
 repo_name: roanbrasil/chaski
 repo_url: https://github.com/roanbrasil/chaski
 edit_uri: edit/main/docs/

@@ -121,3 +121,11 @@ flowchart TD
 | Webhooks & Canary Routing | Interactive OpenAPI 3.1 Docs |
 | :---: | :---: |
 | ![Webhooks & Canary](assets/screenshots/05-webhooks-canary.png) | ![OpenAPI Docs](assets/screenshots/06-openapi-docs.png) |
+
+| ChaskiDB & GraphRAG Studio | DAGs, Prompts & Chaski Connect |
+| :---: | :---: |
+| ![ChaskiDB & GraphRAG](assets/screenshots/07-chaskidb-graphrag.png) | ![DAGs, Prompts & Connect](assets/screenshots/08-dags-prompts-connect.png) |
+
+| Enterprise Security & AAIF Discovery Hub |
+| :---: |
+| ![Security & Discovery Hub](assets/screenshots/09-security-discovery.png) |

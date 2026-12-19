@@ -2,9 +2,9 @@
 
 [Revisão de arquitetura por capítulo e critérios de alta disponibilidade](design/edaa-review.md)
 
-<p align="center">
-  <img src="assets/logo.jpg" alt="Chaski Logo" width="160" style="border-radius: 14px;" />
-</p>
+<div align="center" markdown>
+![Chaski Logo](assets/logo.jpg){ width="160" style="border-radius: 14px;" }
+</div>
 
 **CHASKI** is an open-source (Apache-2.0), **single-binary Rust** event broker and embedded Hybrid Vector/GraphRAG database (`ChaskiDB`) engineered specifically for **Event-Driven Agentic Architectures (EDAA)**.
 
