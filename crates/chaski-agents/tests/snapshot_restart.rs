@@ -87,7 +87,11 @@ async fn partial_ack_restart() {
     assert!(status.success());
     let broker = Broker::open(dir.path()).unwrap();
     for (group, start) in [("projection", 3), ("audit", 1)] {
-        let mut rx = broker.subscribe(group_opts(group)).await.unwrap();
+        // Fresh deliveries can wait for the entire old lease plus retry polling
+        // and durable processing. Give them a separate recovery budget.
+        let mut recovery = group_opts(group);
+        recovery.visibility_timeout_ms = 15_000;
+        let mut rx = broker.subscribe(recovery).await.unwrap();
         let mut seen = Vec::new();
         let mut buffer = chaski_agents::backpressure::SequenceBuffer::new(start, 8);
         for _ in start..=256 {

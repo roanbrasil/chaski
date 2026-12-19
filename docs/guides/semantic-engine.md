@@ -156,7 +156,10 @@ arrive before 3, only the call for 3 releases work, in order 3, 4, 5. Persist th
 result and checkpoint before acknowledging each original delivery. An empty
 result means wait. The buffer itself is volatile and never acknowledges anything.
 
-Bound capacity by the delivery window and monitor lease expiry. On a full window,
+Bound capacity by the delivery window and monitor lease expiry.
+Size the recovery visibility timeout above the remaining old lease plus retry
+polling and durable processing time. Equal timeouts can cause a newly held
+delivery to expire just as the missing one returns. On a full window,
 an expired lease, a persistent gap or reassignment, stop processing, recover held
 handles with `into_pending()` and arrange redelivery from the checkpoint. Handle
 rejected items explicitly. A past sequence alone does not prove durable success.
