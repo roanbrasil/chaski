@@ -1,6 +1,100 @@
 //! Consumer-side planning for a bounded, ordered delivery batch.
 //! Retain the original log and acknowledge every delivery only after durable success.
 
+/// A refused delivery remains owned by the caller, including its ACK handle.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejected<T> {
+    /// Already released, or the sequence space has ended.
+    Past(T),
+    /// Already waiting for a gap to close.
+    Duplicate(T),
+    /// No space for another future delivery.
+    Full(T),
+}
+
+/// One contiguous sequence domain per buffer. Never skips gaps or sends ACKs.
+#[derive(Debug)]
+pub struct SequenceBuffer<T> {
+    next: Option<u64>,
+    capacity: usize,
+    pending: std::collections::BTreeMap<u64, T>,
+}
+
+impl<T> SequenceBuffer<T> {
+    /// Start at the first delivery after the durable checkpoint.
+    #[must_use]
+    pub fn new(expected: u64, capacity: usize) -> Self {
+        Self {
+            next: Some(expected),
+            capacity,
+            pending: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Release the contiguous prefix. The expected item always fits.
+    ///
+    /// # Errors
+    /// Returns the original item for old, duplicate or excess future deliveries.
+    pub fn offer(&mut self, sequence: u64, item: T) -> Result<Vec<T>, Rejected<T>> {
+        let Some(next) = self.next else {
+            return Err(Rejected::Past(item));
+        };
+        if sequence < next {
+            return Err(Rejected::Past(item));
+        }
+        if sequence > next {
+            if self.pending.contains_key(&sequence) {
+                return Err(Rejected::Duplicate(item));
+            }
+            if self.pending.len() >= self.capacity {
+                return Err(Rejected::Full(item));
+            }
+            self.pending.insert(sequence, item);
+            return Ok(Vec::new());
+        }
+        let mut ready = vec![item];
+        self.next = next.checked_add(1);
+        while let Some(n) = self.next {
+            let Some(value) = self.pending.remove(&n) else {
+                break;
+            };
+            ready.push(value);
+            self.next = n.checked_add(1);
+        }
+        Ok(ready)
+    }
+
+    /// Recover all held deliveries when abandoning a gap or changing assignment.
+    pub fn into_pending(self) -> impl Iterator<Item = T> {
+        self.pending.into_values()
+    }
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+    #[test]
+    fn gap_and_capacity() {
+        let mut b = SequenceBuffer::new(3, 2);
+        assert_eq!(b.offer(5, 50), Ok(vec![]));
+        assert_eq!(b.offer(4, 40), Ok(vec![]));
+        assert_eq!(b.offer(4, 41), Err(Rejected::Duplicate(41)));
+        assert_eq!(b.offer(6, 60), Err(Rejected::Full(60)));
+        assert_eq!(b.offer(3, 30), Ok(vec![30, 40, 50]));
+        assert_eq!(b.offer(3, 31), Err(Rejected::Past(31)));
+        assert_eq!(b.offer(7, 70), Ok(vec![]));
+        assert_eq!(b.into_pending().collect::<Vec<_>>(), [70]);
+    }
+    #[test]
+    fn zero_capacity_and_no_wrap() {
+        let mut b = SequenceBuffer::new(u64::MAX - 1, 0);
+        assert_eq!(b.offer(u64::MAX, 2), Err(Rejected::Full(2)));
+        assert_eq!(b.offer(u64::MAX - 1, 1), Ok(vec![1]));
+        assert_eq!(b.offer(u64::MAX, 2), Ok(vec![2]));
+        assert_eq!(b.offer(0, 3), Err(Rejected::Past(3)));
+    }
+}
+
 /// Default to preserving every transition, including for audit groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {

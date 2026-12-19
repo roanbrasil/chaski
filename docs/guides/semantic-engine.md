@@ -146,3 +146,23 @@ Classify from trusted contracts. Return `None` for payments, deltas, deletes, co
 Apply the last delivery of each group and durably record its revision before acknowledging each original delivery in order. Stop on failure. Guard against stale revisions and duplicate effects on redelivery, including after a crash between acknowledgments. The iterator borrows the input and never edits the log, commits offsets, or sends ACKs. Recovery and idempotency belong to the consumer.
 
 After a restart, an unacknowledged delivery can remain invisible until its lease expires. Later offsets may arrive first. For order-sensitive projections, buffer gaps and restore partition order before planning batches, or use individual delivery with one in-flight record. Never treat arrival order as revision order. The snapshot_restart integration test exits a broker process after two ACKs, checks all pending retries and independently replays the ordered audit stream.
+
+### Ordered recovery after a partial ACK
+
+For a single contiguous, unfiltered sequence owned by one consumer, create
+`SequenceBuffer::new(first_uncommitted, capacity)` from a durable checkpoint.
+Call `offer(delivery.sequence, delivery)` before grouping snapshots. If 5 and 4
+arrive before 3, only the call for 3 releases work, in order 3, 4, 5. Persist the
+result and checkpoint before acknowledging each original delivery. An empty
+result means wait. The buffer itself is volatile and never acknowledges anything.
+
+Bound capacity by the delivery window and monitor lease expiry.
+Size the recovery visibility timeout above the remaining old lease plus retry
+polling and durable processing time. Equal timeouts can cause a newly held
+delivery to expire just as the missing one returns. On a full window,
+an expired lease, a persistent gap or reassignment, stop processing, recover held
+handles with `into_pending()` and arrange redelivery from the checkpoint. Handle
+rejected items explicitly. A past sequence alone does not prove durable success.
+A filtered feed, shared partition or permanent gap can stall indefinitely.
+Use ordinary delivery for those cases. See the executable restart example in
+`crates/chaski-agents/tests/snapshot_restart.rs`.

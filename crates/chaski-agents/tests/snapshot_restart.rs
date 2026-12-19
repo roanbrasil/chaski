@@ -87,8 +87,13 @@ async fn partial_ack_restart() {
     assert!(status.success());
     let broker = Broker::open(dir.path()).unwrap();
     for (group, start) in [("projection", 3), ("audit", 1)] {
-        let mut rx = broker.subscribe(group_opts(group)).await.unwrap();
+        // Fresh deliveries can wait for the entire old lease plus retry polling
+        // and durable processing. Give them a separate recovery budget.
+        let mut recovery = group_opts(group);
+        recovery.visibility_timeout_ms = 15_000;
+        let mut rx = broker.subscribe(recovery).await.unwrap();
         let mut seen = Vec::new();
+        let mut buffer = chaski_agents::backpressure::SequenceBuffer::new(start, 8);
         for _ in start..=256 {
             let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
@@ -97,15 +102,21 @@ async fn partial_ack_restart() {
             // Unexpired leases permit later deliveries before retry.
             let retry = group == "projection" && (3..=8).contains(&d.sequence);
             assert_eq!(d.delivery_attempt, if retry { 2 } else { 1 });
-            seen.push(d.sequence);
-            assert!(
-                broker
-                    .ack("default", "jobs", group, &d.delivery_id)
-                    .unwrap()
-            );
-        }
-        if group == "projection" {
-            seen.sort_unstable();
+            let ready = if group == "projection" {
+                buffer
+                    .offer(d.sequence, d)
+                    .unwrap_or_else(|_| panic!("unexpected gap or duplicate"))
+            } else {
+                vec![d]
+            };
+            for d in ready {
+                seen.push(d.sequence);
+                assert!(
+                    broker
+                        .ack("default", "jobs", group, &d.delivery_id)
+                        .unwrap()
+                );
+            }
         }
         assert_eq!(seen, (start..=256).collect::<Vec<_>>());
     }
