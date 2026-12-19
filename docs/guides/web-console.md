@@ -51,3 +51,27 @@ Push events to serverless HTTP endpoints with anti-replay `X-Chaski-Signature-25
 Filter every Chaski REST endpoint by path, tag, or summary, inspect status codes, and download the raw OpenAPI 3.1 specification at `/openapi.json` — completely offline.
 
 ![OpenAPI 3.1 Explorer](../assets/screenshots/06-openapi-docs.png)
+
+---
+
+## 7. ChaskiDB & GraphRAG Studio (`v1.3.0`)
+
+Query the embedded `redb` Hybrid Vector (`HNSW v2` + `SQ8` + `MMR`) + `BM25` + Temporal Knowledge Graph database with live HippoRAG Personalized PageRank, inspect the rendered SVG Knowledge Subgraph, ingest auto-chunked documents, and export NDJSON snapshots or Prometheus metrics.
+
+![ChaskiDB & GraphRAG Studio](../assets/screenshots/07-chaskidb-graphrag.png)
+
+---
+
+## 8. DAGs, Versioned Prompts & Chaski Connect
+
+Orchestrate event-sourced DAG workflows (`_sys.dags`), manage immutable SHA-256 pinned prompts with aliases (`_sys.prompts`), and configure live `Chaski Connect` pipelines (`chaski_db_sink`, `graph_rag_enricher`, `lakehouse_sink`).
+
+![DAGs, Prompts & Chaski Connect](../assets/screenshots/08-dags-prompts-connect.png)
+
+---
+
+## 9. Enterprise Security & AAIF Discovery Hub
+
+Manage SSRF Egress Firewall, Data-Plane Secret Redaction & Prompt-Injection Guardrails, Ed25519 Provenance, LGPD/GDPR PII Crypto-Shredding, Policy-as-Code Tool Sandbox & Auto-HITL evaluation, and AsyncAPI 3.0 imports in one screen.
+
+![Enterprise Security & AAIF Discovery Hub](../assets/screenshots/09-security-discovery.png)
