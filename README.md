@@ -18,6 +18,8 @@
 
 ---
 
+[Architecture diagrams and integration boundaries](AGENT_ARCHITECTURE.md)
+
 ## Why Chaski?
 
 Agents are easy to write. The hard part of a multi-agent system is the **substrate between them**: durable logs, contract enforcement, deduplication, cost protection, human-in-the-loop approvals, saga compensation, and replayable evaluations.
