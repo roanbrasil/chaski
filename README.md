@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
   <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.3.0-green.svg" alt="Release: v1.3.0" /></a>
-  <a href="https://roanbrasil.dev/chaski/"><img src="https://img.shields.io/badge/docs-MkDocs%20Material-00bcd4.svg" alt="Documentation" /></a>
+  <a href="https://chaski.daath.ai/"><img src="https://img.shields.io/badge/docs-MkDocs%20Material-00bcd4.svg" alt="Documentation" /></a>
 </p>
 
 ---
@@ -158,7 +158,7 @@ deploy/                 # Docker Compose lab, Helm chart, systemd unit & Prometh
 
 - [Exemplos por menu, avaliação e custos](docs/guides/samples.md) · [Permissões e criptografia](docs/guides/stream-access.md) · [Governança](docs/guides/schema-governance.md)
 
-- **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://roanbrasil.dev/chaski/)**
+- **[Live Documentation Site & Diagrams Gallery (GitHub Pages)](https://chaski.daath.ai/)**
 - [Quickstart & SDKs](docs/guides/quickstart.md) · [ChaskiDB & Chaski Connect](docs/guides/chaskidb.md) · [Agentic & EIP Patterns](docs/guides/agentic-patterns.md) · [Zero-Trust Security & Privacy](docs/guides/security.md)
 - [Embedded Web Console & API Explorer Guide](docs/guides/web-console.md)
 - [Architecture & System Design](docs/design/00-architecture.md) · [Roadmap](docs/design/01-roadmap.md) · [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Changelog](CHANGELOG.md)
