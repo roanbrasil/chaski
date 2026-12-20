@@ -89,6 +89,36 @@ python3 tools/bench_semantic.py --binary target/release/chaski-server --count 30
 
 O benchmark inicia servidores temporários, verifica a opção de desligamento, alterna versões de contrato e repete cada pedido. Usa 10 e 100 assinaturas com metade dos agentes elegíveis. Mede HTTP local, serialização da resposta e seleção. Não mede entrega com ACK, precisão multilíngue nem custo de inferência. Os testes de ranking comparam 180 combinações com a ordenação completa. O conjunto é sintético.
 
+### Mudanças de inscrição
+
+Após medir a latência, o script registra 20 agentes em outro namespace e executa
+100 passos com dois pedidos por passo. Ele inclui, restringe e remove interesses,
+altera a província do evento e avança a versão do contrato. Em cada resposta,
+confere os destinatários pela igualdade da província e verifica se aquela
+combinação já apareceu no cache. As 200 chamadas ficam fora dos percentis.
+Uma divergência encerra o processo com erro. Todos os interesses têm o mesmo
+texto para isolar o efeito das mudanças estruturadas.
+
+### Como avaliar uma futura troca de modelo
+
+O [DISPS](https://doi.org/10.1109/ICDE65706.2026.00103) estuda tópicos que evoluem.
+O [Drift-Adapter](https://aclanthology.org/2025.emnlp-main.805/) avalia a adaptação
+de consultas a um índice anterior. Para avaliar uma migração no broker, mantenha
+o mesmo evento, conjunto de inscrições e política. Compare três listas em sombra,
+sem enviar mensagens.
+
+1. Calcule A com o modelo anterior.
+2. Calcule B após reconstruir todas as representações com o novo modelo.
+3. Calcule C com a estratégia de migração proposta.
+
+A diferença entre A e B mostra a mudança de comportamento do modelo. Os membros
+de B ausentes em C indicam omissões de migração. Os membros adicionais de C
+indicam inclusões indevidas em relação à referência. Avalie a qualidade de B
+com casos rotulados independentes. Vetores de igual dimensão podem representar
+eixos diferentes. Separe as chaves por revisão do modelo e pré-processamento,
+e revalide permissões antes de qualquer entrega. A prévia atual usa um único
+encoder local fixo. Esse protocolo de comparação é uma proposta.
+
 ## Referências e limites
 
 A separação de vocabulários já aparece no [S-ToPSS, VLDB 2003](https://www.vldb.org/conf/2003/papers/S36P06.pdf). O [trabalho sobre tópicos em evolução](https://ieeexplore.ieee.org/document/11629459) motiva testar mudanças de assinatura. O [Neural Router](https://arxiv.org/abs/2605.25701) descreve matching com LLM. A prévia aqui usa apenas cálculo local determinístico. A [documentação de cache do RedisVL](https://redis.io/docs/latest/develop/ai/redisvl/api/cache/) oferece outra referência para separar filtros e similaridade. Nenhum desses componentes é dependência de execução.
