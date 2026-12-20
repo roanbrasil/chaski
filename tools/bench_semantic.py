@@ -89,6 +89,68 @@ def check_toggle(conn, mode):
         raise RuntimeError("unexpected semantic cache behavior")
 
 
+def check_churn(conn):
+    """Check changing subscriptions against an independent equality oracle."""
+    agents = "/admin/v1/agents"
+    intent = "hotel coordinates changed"
+    names = [f"worker-{i:02}" for i in range(20)]
+    for name in names:
+        post(
+            conn,
+            agents,
+            {"namespace": "churn", "agent_id": name, "heartbeat_ttl_ms": 600000},
+        )
+
+    active = {}
+    seen = set()
+    province = "QC"
+    version = 1
+    for step in range(100):
+        # Change one input per step. Keep half the agents as the set grows.
+        name = names[(step // 5) % len(names)]
+        if step % 5 == 0:
+            active[name] = "QC"
+        elif step % 5 == 1:
+            active[name] = "ON"
+        elif step % 5 == 2:
+            province = "ON" if province == "QC" else "QC"
+        elif step % 5 == 3:
+            if step % 10 == 3:
+                del active[name]
+            else:
+                active[name] = "QC"
+        else:
+            version += 1
+
+        snapshot = (version, province, tuple(sorted(active.items())))
+        expected = sorted(k for k, area in active.items() if area == province)
+        request = {
+            "namespace": "churn",
+            "stream_id": "poi",
+            "contract_version": str(version),
+            "intent": intent,
+            "attributes": {"province": province},
+            "subscriptions": [
+                {
+                    "agent_id": agent,
+                    "interest": intent,
+                    "min_similarity": 0.8,
+                    "requires": {"province": area},
+                }
+                for agent, area in sorted(active.items())
+            ],
+        }
+        for _ in range(2):
+            result, _ = post(conn, agents + "/subscriptions/preview", request)
+            if result != {
+                "dry_run": True,
+                "cache_hit": snapshot in seen,
+                "candidates": expected,
+            }:
+                raise RuntimeError(f"step {step}: expected {expected}, got {result}")
+            seen.add(snapshot)
+
+
 def run(conn, count, size):
     agents = "/admin/v1/agents"
     intent = "hotel coordinates changed"
@@ -152,3 +214,4 @@ if __name__ == "__main__":
         check_toggle(connection, "on")
         for size in (10, 100):
             run(connection, args.count, size)
+        check_churn(connection)
