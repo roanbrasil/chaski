@@ -15,6 +15,7 @@ use crate::types::{
     DelayedRecord, IdempotencyRecord, InFlightRecord, StreamConfig, StreamId, StreamMetadata,
 };
 
+const PAIR: TableDefinition<'_, &str, &str> = TableDefinition::new("storage_pair");
 const STREAMS_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("streams");
 const IDEMPOTENCY_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("idempotency");
 const CURSORS_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("cursors");
@@ -38,6 +39,44 @@ impl MetaStore {
         }
         let db = Database::create(path).map_err(|e| LogError::Meta(e.to_string()))?;
 
+        Self::initialize(db)
+    }
+
+    /// Create a new split-volume store, binding the file to its directory pair.
+    ///
+    /// # Errors
+    /// Refuses to overwrite an existing database.
+    pub fn create_paired(path: &Path, id: &str) -> LogResult<()> {
+        std::fs::File::create_new(path)?;
+        let db = Database::create(path).map_err(meta_error)?;
+        let txn = db.begin_write().map_err(meta_error)?;
+        txn.open_table(PAIR)
+            .map_err(meta_error)?
+            .insert("id", id)
+            .map_err(meta_error)?;
+        txn.commit().map_err(meta_error)?;
+        Self::initialize(db)?;
+        Ok(())
+    }
+
+    /// Verify the volume binding before initializing any metadata tables.
+    ///
+    /// # Errors
+    /// Fails when the database is missing, invalid or belongs to another pair.
+    pub fn open_paired(path: &Path, expected: &str) -> LogResult<Self> {
+        let db = Database::open(path).map_err(meta_error)?;
+        {
+            let txn = db.begin_read().map_err(meta_error)?;
+            let table = txn.open_table(PAIR).map_err(meta_error)?;
+            let id = table.get("id").map_err(meta_error)?;
+            if id.as_ref().is_none_or(|v| v.value() != expected) {
+                return Err(LogError::Meta("wrong metadata volume".into()));
+            }
+        }
+        Self::initialize(db)
+    }
+
+    fn initialize(db: Database) -> LogResult<Self> {
         // Ensure all tables exist.
         let write_txn = db
             .begin_write()

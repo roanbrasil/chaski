@@ -198,7 +198,7 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] if storage initialization fails.
     pub fn open(data_dir: impl AsRef<Path>) -> BrokerResult<Arc<Self>> {
-        Self::open_profile(data_dir, false)
+        Self::open_profile(data_dir, false, None)
     }
 
     /// Open a local queue with one outstanding delivery per durable subscriber.
@@ -206,13 +206,22 @@ impl Broker {
     /// # Errors
     /// Returns a storage error if opening the data directory fails.
     pub fn open_lightweight(data_dir: impl AsRef<Path>) -> BrokerResult<Arc<Self>> {
-        Self::open_profile(data_dir, true)
+        Self::open_profile(data_dir, true, None)
     }
 
-    fn open_profile(data_dir: impl AsRef<Path>, lightweight: bool) -> BrokerResult<Arc<Self>> {
-        let log = Arc::new(EmbeddedLogStore::open(&data_dir)?);
-        let metadata_path = data_dir.as_ref().join("meta.redb");
-        let meta = Arc::new(MetaStore::open(&metadata_path)?);
+    /// Open a broker with an optional previously initialized metadata volume.
+    ///
+    /// # Errors
+    /// Fails on missing or mismatched storage, or a metadata open error.
+    pub fn open_profile(
+        data_dir: impl AsRef<Path>,
+        lightweight: bool,
+        metadata_dir: Option<&Path>,
+    ) -> BrokerResult<Arc<Self>> {
+        let data_dir = data_dir.as_ref();
+        let (metadata_path, store) = crate::volumes::open(data_dir, metadata_dir)?;
+        let meta = Arc::new(store);
+        let log = Arc::new(EmbeddedLogStore::open(data_dir)?);
         #[cfg(unix)]
         let metadata_identity = {
             use std::os::unix::fs::MetadataExt;

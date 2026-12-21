@@ -155,7 +155,8 @@ pub async fn spawn_server_with_cluster<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let broker = Broker::open(&config.data_dir)?;
+    let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
+    let broker = Broker::open_profile(&config.data_dir, false, metadata.as_deref())?;
     configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
@@ -578,7 +579,8 @@ where
     if version == Version::Default {
         return run_server(config, shutdown).await;
     }
-    let broker = Broker::open_lightweight(&config.data_dir)?;
+    let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
+    let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(&config.data_dir, &broker, &schemas)?;
