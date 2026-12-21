@@ -4,6 +4,7 @@
 //! replication is additive without rewriting upper broker layers.
 
 mod durable;
+mod snapshot;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};

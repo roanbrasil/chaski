@@ -1,5 +1,5 @@
 //! Protected semantic fan-out through the existing HTTP publishing boundary.
-use crate::subscription_preview::{MATCHER, Preview, PreviewCache};
+use crate::subscription_preview::{Preview, PreviewCache};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -168,11 +168,12 @@ async fn deliver(
         return Err(BAD);
     }
     let key = digest(&(&req.namespace, &req.stream_id, &body.event_id))?;
-    let fingerprint = digest(&(MATCHER, req, &body.event_type, &body.payload, &body.routes))?;
+    let matcher = req.matcher()?;
+    let fingerprint = digest(&(&matcher, req, &body.event_type, &body.payload, &body.routes))?;
     let existing = service.store.get("delivery", &key).map_err(|_| FAILED)?;
     let (mut plan, mut version) = if let Some(entry) = existing {
         let saved: Plan = serde_json::from_value(entry.value).map_err(|_| FAILED)?;
-        if saved.fingerprint != fingerprint || saved.matcher != MATCHER {
+        if saved.fingerprint != fingerprint || saved.matcher != matcher {
             return Err(CONFLICT);
         }
         (saved, entry.version)
@@ -191,7 +192,7 @@ async fn deliver(
             targets.insert(agent, id);
         }
         let plan = Plan {
-            matcher: MATCHER.into(),
+            matcher,
             fingerprint,
             targets,
             cache_hit: decision.cache_hit,

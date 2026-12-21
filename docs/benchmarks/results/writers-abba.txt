@@ -1,0 +1,20 @@
+3 accepted 21 429, 24 after retry
+(0, None, None, None) 246 0 98.08 120.5 158.57 ['chaski_storage_duration_microseconds_count{stage="commit"} 976', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 783 0 32.8 40.59 55.07 ['chaski_storage_duration_microseconds_count{stage="commit"} 280', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 684 0 36.41 48.54 70.44 ['chaski_storage_duration_microseconds_count{stage="commit"} 278', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(0, None, None, None) 235 0 99.61 125.21 164.6 ['chaski_storage_duration_microseconds_count{stage="commit"} 972', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+1 accepted 23 429, 24 after retry
+(0, None, None, None) 185 0 129.62 158.94 207.33 ['chaski_storage_duration_microseconds_count{stage="commit"} 967', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 586 0 46.0 58.4 71.3 ['chaski_storage_duration_microseconds_count{stage="commit"} 262', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 656 0 39.09 48.69 74.98 ['chaski_storage_duration_microseconds_count{stage="commit"} 262', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(0, None, None, None) 184 0 136.38 209.67 276.92 ['chaski_storage_duration_microseconds_count{stage="commit"} 981', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+3 accepted 21 429, 24 after retry
+(0, None, None, None) 181 0 149.78 367.72 404.92 ['chaski_storage_duration_microseconds_count{stage="commit"} 954', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 721 0 40.24 55.8 73.65 ['chaski_storage_duration_microseconds_count{stage="commit"} 272', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 739 0 35.67 47.09 68.08 ['chaski_storage_duration_microseconds_count{stage="commit"} 257', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(0, None, None, None) 168 0 228.91 353.54 519.59 ['chaski_storage_duration_microseconds_count{stage="commit"} 968', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+6 accepted 18 429, 24 after retry
+(0, None, None, None) 243 0 97.36 126.87 209.96 ['chaski_storage_duration_microseconds_count{stage="commit"} 966', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 841 0 30.22 37.47 52.57 ['chaski_storage_duration_microseconds_count{stage="commit"} 274', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(2, None, None, None) 779 0 34.07 42.75 56.93 ['chaski_storage_duration_microseconds_count{stage="commit"} 277', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']
+(0, None, None, None) 249 0 96.58 124.41 169.02 ['chaski_storage_duration_microseconds_count{stage="commit"} 984', 'chaski_storage_duration_microseconds_count{stage="queue"} 1000']

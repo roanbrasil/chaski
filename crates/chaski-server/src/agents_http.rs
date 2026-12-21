@@ -289,15 +289,18 @@ async fn subscription_preview(
     headers: axum::http::HeaderMap,
     Json(req): Json<crate::subscription_preview::Preview>,
 ) -> Response {
-    use crate::subscription_preview::MATCHER;
     const HEADER: &str = "chaski-matcher";
+    let matcher = match req.matcher() {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
     let mut pins = headers.get_all(HEADER).iter();
-    let revision = [(HEADER, MATCHER)];
+    let revision = [(HEADER, matcher.as_str())];
     if let Some(pin) = pins.next() {
         if pins.next().is_some() {
             return (StatusCode::BAD_REQUEST, revision).into_response();
         }
-        if pin.as_bytes() != MATCHER.as_bytes() {
+        if pin.as_bytes() != matcher.as_bytes() {
             return (StatusCode::CONFLICT, revision).into_response();
         }
     }

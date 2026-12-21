@@ -1,6 +1,52 @@
 //! Group independent metadata writes already waiting for the same durable commit.
 use redb::ReadableTable;
-use std::sync::Arc;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+/// Per-writer count of metadata publications over the queue-delay budget.
+#[derive(Default, Debug)]
+pub struct Feedback {
+    target_us: AtomicU64,
+    misses: AtomicU64,
+    linger_us: AtomicU64,
+}
+impl Feedback {
+    /// Configure a queue-delay budget at startup.
+    pub fn set_target(&self, us: u64) {
+        self.target_us.store(us, Relaxed);
+    }
+    /// Limit optional batch collection time in microseconds.
+    pub fn set_linger(&self, us: u64) {
+        self.linger_us.store(us.min(1000), Relaxed);
+    }
+    /// Return and clear the current window.
+    #[must_use]
+    pub fn take_misses(&self) -> u64 {
+        self.misses.swap(0, Relaxed)
+    }
+    fn observe(&self, delay: Duration, publish: bool) {
+        let us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
+        crate::timing::QUEUE.observe(us);
+        let target = self.target_us.load(Relaxed);
+        if publish && target > 0 && us > target {
+            self.misses.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn linger(max: u64, last: Duration, grouped: bool, age: Duration) -> Duration {
+    if !grouped {
+        return Duration::ZERO;
+    }
+    Duration::from_micros(max)
+        .min(last / 16)
+        .saturating_sub(age)
+}
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -23,7 +69,7 @@ enum Change {
     AuditedAck(String, StreamId, String, i64),
 }
 
-type Pending = (Change, oneshot::Sender<LogResult<bool>>);
+type Pending = (Change, oneshot::Sender<LogResult<bool>>, Instant);
 
 fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
     let tx = store.db.begin_write().map_err(meta_error)?;
@@ -34,7 +80,7 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
         let mut receipts = None;
         let mut cursors = None;
         let mut leases = None;
-        for (op, _) in requests {
+        for (op, _, _) in requests {
             macro_rules! table {
                 ($slot:ident, $definition:ident) => {
                     match &mut $slot {
@@ -97,13 +143,20 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
     Ok(results)
 }
 
-/// Bounded, single-writer metadata queue. Never sleeps to accumulate a batch.
+/// Bounded, single-writer metadata queue. Extra collection time is disabled by default.
 #[derive(Debug)]
 pub struct CommitQueue {
     sender: mpsc::Sender<Pending>,
+    feedback: Arc<Feedback>,
 }
 
 impl CommitQueue {
+    /// Feedback for this database only.
+    #[must_use]
+    pub fn feedback(&self) -> Arc<Feedback> {
+        Arc::clone(&self.feedback)
+    }
+
     /// Start the metadata writer outside the async runtime.
     ///
     /// # Errors
@@ -111,11 +164,22 @@ impl CommitQueue {
     pub fn start(store: &Arc<MetaStore>) -> LogResult<Self> {
         let store = Arc::downgrade(store);
         let (sender, mut receiver) = mpsc::channel::<Pending>(1024);
+        let feedback = Arc::new(Feedback::default());
+        let stats = Arc::clone(&feedback);
         std::thread::Builder::new()
             .name("chaski-commit".into())
             .spawn(move || {
                 let mut batch = Vec::with_capacity(128);
+                let mut last = Duration::ZERO;
+                let mut grouped = false;
                 while let Some(first) = receiver.blocking_recv() {
+                    let max = stats.linger_us.load(Relaxed);
+                    if max > 0 && receiver.is_empty() && matches!(first.0, Change::Publish(..)) {
+                        let wait = linger(max, last, grouped, first.2.elapsed());
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                    }
                     batch.push(first);
                     while batch.len() < 128 {
                         let Ok(next) = receiver.try_recv() else {
@@ -126,21 +190,27 @@ impl CommitQueue {
                     let Some(db) = store.upgrade() else {
                         break;
                     };
+                    let start = Instant::now();
+                    for (op, _, at) in &batch {
+                        stats.observe(start.duration_since(*at), matches!(op, Change::Publish(..)));
+                    }
                     let result = commit(&db, &batch);
+                    last = start.elapsed();
+                    grouped = batch.len() > 1 && result.is_ok();
                     drop(db);
-                    for (i, (_, signal)) in batch.drain(..).enumerate() {
+                    for (i, (_, signal, _)) in batch.drain(..).enumerate() {
                         let _ = signal.send(result.as_ref().map(|v| v[i]).map_err(meta_error));
                     }
                 }
             })?;
-        Ok(Self { sender })
+        Ok(Self { sender, feedback })
     }
 
     async fn submit(&self, change: Change) -> LogResult<bool> {
         let _elapsed = crate::timing::WRITER.start();
         let (tx, rx) = oneshot::channel();
         self.sender
-            .send((change, tx))
+            .send((change, tx, Instant::now()))
             .await
             .map_err(|_| LogError::Meta("commit writer stopped".into()))?;
         rx.await.map_err(meta_error)?
@@ -214,5 +284,24 @@ impl CommitQueue {
             timestamp,
         ))
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bound_wait_and_isolate_signal() {
+        let us = Duration::from_micros;
+        assert_eq!(linger(100, us(800), false, us(0)), us(0));
+        assert_eq!(linger(100, us(800), true, us(20)), us(30));
+        assert_eq!(linger(100, us(8000), true, us(101)), us(0));
+        let stats = Feedback::default();
+        stats.set_target(50);
+        stats.observe(us(51), false);
+        stats.observe(us(50), true);
+        stats.observe(us(51), true);
+        assert_eq!(stats.take_misses(), 1);
+        assert_eq!(stats.take_misses(), 0);
     }
 }

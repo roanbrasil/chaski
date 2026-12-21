@@ -156,8 +156,58 @@ pub async fn spawn_server_with_cluster<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    launch(config, cluster, shutdown, false).await
+}
+
+/// Experimental HTTP and gRPC data plane for a trusted isolated cluster.
+/// Provision identical stream definitions on all members before writing.
+/// Only the ordered record log is replicated. Use a separate directory.
+///
+/// # Errors
+/// Rejects split storage, invalid membership and unavailable local storage.
+pub async fn spawn_quorum_server<F>(
+    mut config: ServerConfig,
+    cluster: ClusterConfig,
+    shutdown: F,
+) -> anyhow::Result<RunningServer>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.data_dir = config.data_dir.join("quorum-server-v1");
+    launch(config, cluster, shutdown, true).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn launch<F>(
+    config: ServerConfig,
+    cluster: ClusterConfig,
+    shutdown: F,
+    replicate: bool,
+) -> anyhow::Result<RunningServer>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
-    let broker = Broker::open_profile(&config.data_dir, false, metadata.as_deref())?;
+    let (broker, replicated) = if replicate {
+        anyhow::ensure!(
+            metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
+            "quorum requires dedicated storage and remote peers only"
+        );
+        let transport = Arc::new(HttpRaftTransport::new(cluster.peers.clone()));
+        let (broker, node) = Broker::open_quorum(
+            &config.data_dir,
+            cluster.node_id,
+            cluster.peers.keys().copied().collect(),
+            transport.clone(),
+        )
+        .await?;
+        (broker, Some((node, Some(transport))))
+    } else {
+        (
+            Broker::open_profile(&config.data_dir, false, metadata.as_deref())?,
+            None,
+        )
+    };
     configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
@@ -215,31 +265,35 @@ where
         false,
         &config.data_dir.join("security.redb"),
     )?);
-    let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
-    let (raft_node, raft_transport) = if cluster.peers.is_empty() {
-        let node = Arc::new(
-            RaftNode::new(
-                cluster.node_id,
-                Vec::new(),
-                raft_store,
-                Arc::new(SingleNodeTransport),
-            )
-            .recover(&config.data_dir.join("raft"))
-            .await?,
-        );
-        if cluster.auto_elect_standalone {
-            let _ = node.start_election().await;
-        }
-        (node, None)
+    let (raft_node, raft_transport) = if let Some(pair) = replicated {
+        pair
     } else {
-        let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
-        let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
-        let node = Arc::new(
-            RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
+        let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
+        if cluster.peers.is_empty() {
+            let node = Arc::new(
+                RaftNode::new(
+                    cluster.node_id,
+                    Vec::new(),
+                    raft_store,
+                    Arc::new(SingleNodeTransport),
+                )
                 .recover(&config.data_dir.join("raft"))
                 .await?,
-        );
-        (node, Some(transport))
+            );
+            if cluster.auto_elect_standalone {
+                let _ = node.start_election().await;
+            }
+            (node, None)
+        } else {
+            let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
+            let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
+            let node = Arc::new(
+                RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
+                    .recover(&config.data_dir.join("raft"))
+                    .await?,
+            );
+            (node, Some(transport))
+        }
     };
 
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
@@ -665,6 +719,9 @@ pub async fn shutdown_signal() {
 }
 
 fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
+    if let Some(value) = std::env::var_os("CHASKI_SEGMENT_WRITERS") {
+        broker.segment_writers(value.to_string_lossy().parse()?)?;
+    }
     match std::env::var("CHASKI_AUDIT_ACKS").as_deref() {
         Ok("true") => broker.enable_ack_audit()?,
         Ok("false") | Err(std::env::VarError::NotPresent) => {}
@@ -682,6 +739,15 @@ fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("invalid CHASKI_MAX_INFLIGHT_PUBLISH"))?;
         broker.limit_ingress(limit)?;
     }
+    let micros = |key: &str| {
+        std::env::var_os(key)
+            .map(|s| s.to_string_lossy().parse::<u64>())
+            .transpose()
+    };
+    broker.tune_writer(
+        micros("CHASKI_QUEUE_TARGET_US")?,
+        micros("CHASKI_COMMIT_LINGER_US")?.unwrap_or_default(),
+    )?;
     if let Some(value) = std::env::var_os("CHASKI_PUBLISH_TARGET_MS") {
         broker.adapt_ingress(std::time::Duration::from_millis(
             value.to_string_lossy().parse()?,

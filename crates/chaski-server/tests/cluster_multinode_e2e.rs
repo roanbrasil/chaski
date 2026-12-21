@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use chaski_log::{FsyncPolicy, LogRecord, LogStore, RaftLogStore, StreamId};
-use chaski_server::{ClusterConfig, ServerConfig, spawn_server_with_cluster};
+use chaski_server::{ClusterConfig, ServerConfig, spawn_quorum_server};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -53,7 +53,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
     let (tx3, rx3) = tokio::sync::oneshot::channel::<()>();
 
-    let s1 = spawn_server_with_cluster(
+    let s1 = spawn_quorum_server(
         ServerConfig {
             data_dir: d1.path().to_path_buf(),
             grpc_addr: "127.0.0.1:0".parse().unwrap(),
@@ -66,7 +66,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     )
     .await
     .unwrap();
-    let s2 = spawn_server_with_cluster(
+    let s2 = spawn_quorum_server(
         ServerConfig {
             data_dir: d2.path().to_path_buf(),
             grpc_addr: "127.0.0.1:0".parse().unwrap(),
@@ -79,7 +79,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     )
     .await
     .unwrap();
-    let s3 = spawn_server_with_cluster(
+    let s3 = spawn_quorum_server(
         ServerConfig {
             data_dir: d3.path().to_path_buf(),
             grpc_addr: "127.0.0.1:0".parse().unwrap(),
@@ -307,6 +307,11 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
             .as_u16(),
         201
     );
+    for follower in [&s1, &s3] {
+        let mut config = chaski_log::StreamConfig::new("default", "forwarded.orders");
+        config.schemaless = true;
+        follower.broker.create_stream(config).unwrap();
+    }
     let fwd_resp = client
         .post(format!(
             "{url3}/admin/v1/cluster/forward/streams/default/forwarded.orders/events"
@@ -345,6 +350,18 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(leader_events["events"].as_array().unwrap().len(), 1);
     assert_eq!(leader_events["events"][0]["payload"]["order"], 99);
 
+    for follower in [&s1, &s3] {
+        let events = follower
+            .broker
+            .read_events("default", "forwarded.orders", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let data: Value =
+            serde_json::from_slice(&events[0].event.as_ref().unwrap().payload).unwrap();
+        assert_eq!(data["order"], 99);
+        assert!(follower.raft_node.checkpoint().await.unwrap() > 0);
+    }
     let _ = tx1.send(());
     let _ = tx2.send(());
     let _ = tx3.send(());

@@ -1,5 +1,6 @@
 //! Core domain models, `CloudEvents` agent envelope, consumer groups, and broker engine.
 
+mod append_queue;
 pub mod broker;
 mod durable_inbox;
 pub mod eip;

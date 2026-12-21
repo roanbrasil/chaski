@@ -386,3 +386,99 @@ async fn parallel_retries_and_identical_schedules_in_distinct_streams() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn quorum_publish_survives_leader_partition_without_local_fallback() {
+    use chaski_log::{InMemoryNodeTransport, InMemoryRaftNetwork};
+    use std::sync::Arc;
+    let root = tempdir().unwrap();
+    let network = Arc::new(InMemoryRaftNetwork::new());
+    let mut brokers = Vec::new();
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        let (broker, node) = Broker::open_quorum(
+            &root.path().join(id.to_string()),
+            id,
+            vec![1, 2, 3],
+            Arc::new(InMemoryNodeTransport::new(id, network.clone())),
+        )
+        .await
+        .unwrap();
+        network.register(node.clone()).await;
+        broker
+            .create_stream(StreamConfig::new("default", "orders"))
+            .unwrap();
+        brokers.push(broker);
+        nodes.push(node);
+    }
+    assert!(nodes[0].start_election().await);
+    let send =
+        |i: usize, id: &str| brokers[i].publish("default", "orders", make_event(id, "acct", id));
+    assert_eq!(send(0, "first").await.unwrap().sequence, 1);
+    network.isolate(1).await;
+    assert!(send(0, "partitioned").await.is_err());
+    assert_eq!(
+        brokers[0]
+            .read_events("default", "orders", 1, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(nodes[1].start_election().await);
+    assert_eq!(send(1, "second").await.unwrap().sequence, 2);
+    network.heal(1).await;
+    assert_eq!(nodes[1].heartbeat().await.unwrap(), 3);
+    for broker in brokers {
+        let events = broker
+            .read_events("default", "orders", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .into_iter()
+                .map(|e| e.event.unwrap().id)
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(broker.delete_stream("default", "orders").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn grouped_segment_receipts_match_data_after_reopen() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(root.path()).unwrap();
+    assert!(broker.segment_writers(0).is_err());
+    broker.segment_writers(2).unwrap();
+    let mut config = StreamConfig::new("default", "batch");
+    config.fsync_policy = chaski_log::FsyncPolicy::Always;
+    broker.create_stream(config).unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..128 {
+        let b = broker.clone();
+        tasks.spawn(async move {
+            let id = format!("event-{i}");
+            let receipt = b
+                .publish("default", "batch", make_event(&id, "shared", &id))
+                .await
+                .unwrap();
+            (receipt.sequence, id)
+        });
+    }
+    let mut receipts = std::collections::BTreeMap::new();
+    while let Some(task) = tasks.join_next().await {
+        let (seq, id) = task.unwrap();
+        assert!(receipts.insert(seq, id).is_none());
+    }
+    drop(broker);
+    let reopened = Broker::open(root.path()).unwrap();
+    for msg in reopened
+        .read_events("default", "batch", 1, 256)
+        .await
+        .unwrap()
+    {
+        assert_eq!(receipts.remove(&msg.sequence), Some(msg.event.unwrap().id));
+    }
+    assert!(receipts.is_empty());
+}
