@@ -492,3 +492,28 @@ async fn lightweight_toml_backpressure() {
         .unwrap();
     assert_eq!(next.sequence, first.sequence + 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn readiness_detects_detached_metadata_and_recovers_without_restart() {
+    for version in ["default", "lightweight"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, base, _client) = start_with(dir.path(), &[("CHASKI_VERSION", version)]).await;
+        let request = |route: &str| reqwest::get(format!("{base}/{route}"));
+        let live = dir.path().join("meta.redb");
+        let saved = dir.path().join("saved.redb");
+        assert_eq!(request("readyz").await.unwrap().status(), 200);
+        std::fs::rename(&live, &saved).unwrap();
+        assert_eq!(request("readyz").await.unwrap().status(), 503);
+        std::fs::write(&live, b"replacement").unwrap();
+        let response = request("readyz").await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"status":"unavailable"})
+        );
+        assert_eq!(request("healthz").await.unwrap().status(), 200);
+        std::fs::rename(saved, live).unwrap();
+        assert_eq!(request("readyz").await.unwrap().status(), 200);
+    }
+}

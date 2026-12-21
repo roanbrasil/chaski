@@ -101,7 +101,7 @@ pub(crate) fn lightweight(
 fn broker_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        .route("/readyz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/admin/v1/overview", get(overview))
         .route("/admin/v1/streams", post(create_stream).get(list_streams))
         .route(
@@ -133,6 +133,17 @@ fn broker_router(state: AppState) -> Router {
             get(subscribe_ws),
         )
         .with_state(state)
+}
+
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.broker.storage_ready().await {
+        (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"status": "unavailable"})),
+        )
+    }
 }
 
 async fn healthz() -> impl IntoResponse {
