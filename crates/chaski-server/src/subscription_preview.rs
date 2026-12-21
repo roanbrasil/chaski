@@ -6,6 +6,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::sync::Mutex;
 
+// Bump for tokenizer, normalization, scoring or threshold semantics changes.
+pub(crate) const MATCHER: &str = "hash-cosine-256-v1";
+const _: () = assert!(DEFAULT_VECTOR_DIM == 256);
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preview {
@@ -61,8 +65,10 @@ impl PreviewCache {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let digest: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&req).map_err(|_| StatusCode::BAD_REQUEST)?).into();
+        let digest: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(&(MATCHER, &req)).map_err(|_| StatusCode::BAD_REQUEST)?,
+        )
+        .into();
         let cached = self
             .entries
             .lock()
