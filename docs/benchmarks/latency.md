@@ -104,3 +104,34 @@ Repetimos com a mesma imagem local e os mesmos volumes, alternando a ordem. Cada
 | 4 | Leve | 6,54 | 12,06 | 16,19 | 104,57 |
 
 [Resultados brutos](results/profiles.txt). Execute `tools/bench_profiles.sh` com os dois serviços ativos. Defina `LATENCY` para o caminho do binário de benchmark, `FULL` e `LIGHT` para os endpoints gRPC, `COUNT` e `BYTES` para a carga. Cada execução cria quatro streams. O p99 menor desta repetição não garante um limite sob contenção.
+
+### Concurrent durable storage validation
+
+Build the release server and run from the repository root in a Python environment
+with grpcio-tools installed. Choose a writable TMPDIR on the drive under test.
+
+```sh
+cargo build --locked --release -p chaski-server
+bindings=$(mktemp -d)
+proto=crates/chaski-proto/proto/chaski/v1
+python -m grpc_tools.protoc -I "$proto" --python_out="$bindings" --grpc_python_out="$bindings" "$proto/broker.proto"
+PYTHONPATH="$bindings" python tools/bench_storage.py target/release/chaski-server --size 1024 --count 150
+CHASKI_SOAK_ROUNDS=10000 cargo test --locked -p chaski-server --test cluster_multinode_e2e -- --nocapture
+```
+
+Each worker creates an independent single-partition stream with FsyncAlways.
+Ten warmups per worker precede the barrier. Reported client timings include
+publish, receive, payload verification and ACK over loopback gRPC. The Python
+client also contributes scheduling overhead. Use a new output directory or
+rename snapshots between repetitions to retain all results.
+
+The .prom files include warmups. Inspect chaski_storage_duration_microseconds
+by stage. Append includes encoding and frame writes, fsync times data syncs,
+commit measures metadata transaction commit, writer includes queueing and
+ACK includes broker processing. Stages overlap. Do not sum their percentiles.
+Divide chaski_commit_changes_total by commit count for mean changes per commit.
+
+The recovery test uses three servers within one process. It elects a replacement
+leader and periodically interrupts a follower's HTTP replication path. It checks
+sequence and payload on every node after catch-up. It does not test host loss,
+persistent consensus state across restarts or storage device failure.

@@ -183,6 +183,7 @@ impl PartitionLog {
             ));
         }
 
+        let append_timer = crate::timing::APPEND.start();
         let mut encoded_frames = Vec::with_capacity(records.len());
         let mut batch_bytes = 0u64;
         for (idx, rec) in records.iter().enumerate() {
@@ -213,9 +214,10 @@ impl PartitionLog {
         let mut new_offset_entries = Vec::new();
         let mut new_time_entries = Vec::new();
 
+        write_frames(file, &encoded_frames)?;
         for (seq, ts_ns, frame) in &encoded_frames {
             let record_offset = seg.size_bytes;
-            file.write_all(frame)?;
+
             let frame_len = frame.len() as u64;
             seg.size_bytes = seg.size_bytes.saturating_add(frame_len);
             seg.record_count = seg.record_count.saturating_add(1);
@@ -253,9 +255,13 @@ impl PartitionLog {
             append_time_index(&seg.tix_path, &new_time_entries)?;
         }
 
+        drop(append_timer);
         match fsync {
             FsyncPolicy::Always => {
-                file.sync_data()?;
+                {
+                    let _sync = crate::timing::FSYNC.start();
+                    file.sync_data()?;
+                }
                 self.dirty_since_sync = false;
             }
             FsyncPolicy::Interval { .. } | FsyncPolicy::Os => {
@@ -279,7 +285,10 @@ impl PartitionLog {
         if self.dirty_since_sync
             && let Some(file) = self.active_file.as_ref()
         {
-            file.sync_data()?;
+            {
+                let _sync = crate::timing::FSYNC.start();
+                file.sync_data()?;
+            }
             self.dirty_since_sync = false;
         }
         Ok(())
@@ -531,7 +540,10 @@ impl PartitionLog {
         if let Some(file) = self.active_file.as_ref()
             && self.dirty_since_sync
         {
-            file.sync_data()?;
+            {
+                let _sync = crate::timing::FSYNC.start();
+                file.sync_data()?;
+            }
             self.dirty_since_sync = false;
         }
 
@@ -545,7 +557,10 @@ impl PartitionLog {
 
         let header = encode_segment_header(base_sequence, created_at_ns);
         file.write_all(&header)?;
-        file.sync_data()?;
+        {
+            let _sync = crate::timing::FSYNC.start();
+            file.sync_data()?;
+        }
 
         // Create empty index files.
         File::create(&idx_path)?;
@@ -838,7 +853,10 @@ fn recover_segment(
                     "crash recovery: truncating torn trailing record"
                 );
                 file.set_len(last_valid_offset)?;
-                file.sync_data()?;
+                {
+                    let _sync = crate::timing::FSYNC.start();
+                    file.sync_data()?;
+                }
                 break;
             }
             Err(other) => return Err(other),
@@ -958,4 +976,62 @@ fn read_i64_le(slice: &[u8]) -> LogResult<i64> {
         .try_into()
         .map_err(|_| LogError::Corruption("i64 slice".to_owned()))?;
     Ok(i64::from_le_bytes(arr))
+}
+
+fn write_frames(file: &mut impl Write, encoded_frames: &[(u64, i64, Vec<u8>)]) -> LogResult<()> {
+    // Keep the single-frame fast path. Batch writes use bounded scatter/gather
+    // without copying payloads or assuming that a write consumes every slice.
+    if encoded_frames.len() == 1 {
+        file.write_all(&encoded_frames[0].2)?;
+    } else {
+        for chunk in encoded_frames.chunks(64) {
+            let mut slices: Vec<_> = chunk
+                .iter()
+                .map(|(_, _, frame)| std::io::IoSlice::new(frame))
+                .collect();
+            let mut remaining = slices.as_mut_slice();
+            while !remaining.is_empty() {
+                match file.write_vectored(remaining) {
+                    Ok(0) => {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+                    }
+                    Ok(n) => std::io::IoSlice::advance_slices(&mut remaining, n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn short_writes_preserve_frames_across_chunks() -> LogResult<()> {
+        struct Short(Vec<u8>, bool);
+        impl Write for Short {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.1) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(2);
+                self.0.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let frames: Vec<_> = (0..131u8).map(|n| (u64::from(n), 0, vec![n; 5])).collect();
+        let mut out = Short(Vec::new(), true);
+        write_frames(&mut out, &frames)?;
+        assert_eq!(out.0, (0..131u8).flat_map(|n| [n; 5]).collect::<Vec<_>>());
+        let mut small = [0u8; 2];
+        let mut sink = small.as_mut_slice();
+        assert!(write_frames(&mut sink, &frames).is_err());
+        Ok(())
+    }
 }

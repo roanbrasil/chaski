@@ -22,55 +22,66 @@ enum Change {
     Ack(String),
 }
 
-impl Change {
-    fn apply(&self, tx: &redb::WriteTransaction) -> LogResult<bool> {
-        match self {
-            Self::Publish(key, value) => {
-                tx.open_table(IDEMPOTENCY_TABLE)
-                    .map_err(meta_error)?
-                    .insert(key.as_str(), value.as_str())
-                    .map_err(meta_error)?;
-            }
-            Self::Dispatch {
-                cursor,
-                expected,
-                next,
-                key,
-                lease,
-            } => {
-                let mut table = tx.open_table(CURSORS_TABLE).map_err(meta_error)?;
-                if table
-                    .get(cursor.as_str())
-                    .map_err(meta_error)?
-                    .map(|v| v.value())
-                    != Some(*expected)
-                {
-                    return Ok(false);
-                }
-                table.insert(cursor.as_str(), *next).map_err(meta_error)?;
-                tx.open_table(IN_FLIGHT_TABLE)
-                    .map_err(meta_error)?
-                    .insert(key.as_str(), lease.as_str())
-                    .map_err(meta_error)?;
-            }
-            Self::Ack(key) => {
-                let mut table = tx.open_table(IN_FLIGHT_TABLE).map_err(meta_error)?;
-                return Ok(table.remove(key.as_str()).map_err(meta_error)?.is_some());
-            }
-        }
-        Ok(true)
-    }
-}
-
 type Pending = (Change, oneshot::Sender<LogResult<bool>>);
 
 fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
     let tx = store.db.begin_write().map_err(meta_error)?;
-    let results = requests
-        .iter()
-        .map(|(op, _)| op.apply(&tx))
-        .collect::<LogResult<Vec<_>>>()?;
+    let mut results = Vec::with_capacity(requests.len());
+    {
+        // Open each affected table once. Preserve FIFO, including duplicate ACKs
+        // and dispatch cursor comparisons within one transaction.
+        let mut receipts = None;
+        let mut cursors = None;
+        let mut leases = None;
+        for (op, _) in requests {
+            macro_rules! table {
+                ($slot:ident, $definition:ident) => {
+                    match &mut $slot {
+                        Some(table) => table,
+                        None => $slot.insert(tx.open_table($definition).map_err(meta_error)?),
+                    }
+                };
+            }
+            let applied = match op {
+                Change::Publish(key, value) => {
+                    table!(receipts, IDEMPOTENCY_TABLE)
+                        .insert(key.as_str(), value.as_str())
+                        .map_err(meta_error)?;
+                    true
+                }
+                Change::Dispatch {
+                    cursor,
+                    expected,
+                    next,
+                    key,
+                    lease,
+                } => {
+                    let table = table!(cursors, CURSORS_TABLE);
+                    let current = table
+                        .get(cursor.as_str())
+                        .map_err(meta_error)?
+                        .map(|v| v.value());
+                    if current == Some(*expected) {
+                        table.insert(cursor.as_str(), *next).map_err(meta_error)?;
+                        table!(leases, IN_FLIGHT_TABLE)
+                            .insert(key.as_str(), lease.as_str())
+                            .map_err(meta_error)?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Change::Ack(key) => table!(leases, IN_FLIGHT_TABLE)
+                    .remove(key.as_str())
+                    .map_err(meta_error)?
+                    .is_some(),
+            };
+            results.push(applied);
+        }
+    }
+    let _commit = crate::timing::COMMIT.start();
     tx.commit().map_err(meta_error)?;
+    crate::timing::CHANGES.fetch_add(requests.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(results)
 }
 
@@ -114,6 +125,7 @@ impl CommitQueue {
     }
 
     async fn submit(&self, change: Change) -> LogResult<bool> {
+        let _elapsed = crate::timing::WRITER.start();
         let (tx, rx) = oneshot::channel();
         self.sender
             .send((change, tx))

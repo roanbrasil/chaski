@@ -1281,6 +1281,7 @@ impl Broker {
         group: &str,
         delivery_id: &str,
     ) -> BrokerResult<bool> {
+        let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = self.commits.ack(&id, group, delivery_id).await?;
         if removed && self.lightweight {
@@ -1300,6 +1301,7 @@ impl Broker {
         group: &str,
         delivery_id: &str,
     ) -> BrokerResult<bool> {
+        let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = self.meta.remove_in_flight(&id, group, delivery_id)?;
         if removed.is_some()

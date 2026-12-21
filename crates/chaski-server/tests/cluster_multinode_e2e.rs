@@ -222,6 +222,74 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2].payload, Bytes::from_static(br#"{"order":3}"#));
 
+    // Isolate one follower while the majority continues accepting durable batches.
+    // Reconnect it and compare the complete ordered log, not just the commit index.
+    let rounds = std::env::var("CHASKI_SOAK_ROUNDS")
+        .map_or(4, |n| n.parse::<u64>().unwrap().clamp(4, 100_000));
+    let endpoint = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let unavailable = format!("http://{endpoint}");
+    let soak = StreamId::new("default", "soak");
+    let started = std::time::Instant::now();
+    for batch in 0..rounds {
+        if batch % 32 == 0 {
+            t2.set_peer(3, &unavailable).await;
+        } else if batch % 32 == 3 {
+            t2.set_peer(3, &url3).await;
+        }
+        let records = (0..8)
+            .map(|idx| {
+                let mut event = make_record(b"id", b"", 1);
+                event.payload = Bytes::copy_from_slice(&(batch * 8 + idx).to_le_bytes());
+                event
+            })
+            .collect();
+        let receipt = log2
+            .append(&soak, 0, FsyncPolicy::Always, records)
+            .await
+            .unwrap();
+        assert_eq!(receipt.first_sequence, batch * 8 + 1);
+        if batch == 2 {
+            assert_eq!(
+                s3.raft_node
+                    .store()
+                    .read(&soak, 0, 1, 1, 1024)
+                    .await
+                    .unwrap(),
+                [] as [chaski_log::StoredRecord; 0]
+            );
+        }
+    }
+    t2.set_peer(3, &url3).await;
+    assert_eq!(s2.raft_node.heartbeat().await.unwrap(), 3);
+    for server in [&s1, &s2, &s3] {
+        let mut cursor = 0u64;
+        loop {
+            let page = server
+                .raft_node
+                .store()
+                .read(&soak, 0, cursor + 1, 256, 1024 * 1024)
+                .await
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            for event in page {
+                assert_eq!(event.sequence, cursor + 1);
+                assert_eq!(event.payload.as_ref(), &cursor.to_le_bytes());
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, rounds * 8);
+    }
+    eprintln!(
+        "Verified {} events across three nodes in {:?}",
+        rounds * 8,
+        started.elapsed()
+    );
+
     // 4. Follower -> Leader write forwarding: create stream on Leader (Node 2), publish via Follower (Node 3)
     assert_eq!(
         client

@@ -20,12 +20,12 @@ def port():
 
 
 @contextlib.contextmanager
-def broker(binary, mode):
+def broker(binary, mode, *, grpc_port=None):
     with tempfile.TemporaryDirectory() as data:
         address = port()
-        grpc = port()
+        grpc = grpc_port or port()
         while grpc == address:
-            grpc = port()
+            address = port()
         config = {
             "CHASKI_HTTP_ADDR": f"127.0.0.1:{address}",
             "CHASKI_GRPC_ADDR": f"127.0.0.1:{grpc}",

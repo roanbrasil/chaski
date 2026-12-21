@@ -6,6 +6,7 @@ pub mod meta;
 pub mod raft;
 pub mod segment;
 pub mod store;
+pub mod timing;
 pub mod types;
 
 pub use embedded::EmbeddedLogStore;
