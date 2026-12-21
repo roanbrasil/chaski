@@ -18,6 +18,7 @@ pub mod pipes;
 pub mod query;
 pub mod reflection;
 pub mod scheduler;
+pub mod volumes;
 pub mod windows;
 
 pub use broker::{

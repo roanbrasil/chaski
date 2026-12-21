@@ -161,3 +161,38 @@ To test overload locally, export CHASKI_BIN pointing to the server and use
 with the generated bindings above. Both probes create disposable streams and
 require actual contention. A run in which all requests serialize cannot
 exercise the rejection path.
+
+### Paired metadata volume for a new installation
+
+Use two existing empty, writable directories on independently mounted volumes.
+Check the mounts before provisioning. Chaski verifies identity, not physical
+device separation. Set both variables for the initializer and every server start.
+
+```sh
+export CHASKI_DATA_DIR=/srv/chaski/data
+export CHASKI_METADATA_DIR=/srv/metadata/chaski
+chaski-server --init-split-storage
+chaski-server
+```
+
+The first command provisions the pair offline and exits. It refuses existing
+data, overlapping paths or a second initialization. Never run it as a restart
+hook. Both default and lightweight profiles support this layout. Stream
+segments and auxiliary stores remain in the data directory. The separate redb
+file stores stream definitions, deduplication, cursors, leases and schedules.
+The default single-directory layout continues to use meta.redb. Startup now
+also refuses to recreate missing metadata beside nonempty stream storage.
+
+Preserve both .chaski-volume files. Startup checks the pair ID inside the
+database and refuses missing or swapped storage. Stop the broker and back up
+both directories together, including hidden files. Restore a consistent pair
+before restarting. Pair IDs cannot detect different backup dates of the same
+pair. Inspect incomplete initialization manually. No online migration or
+automatic conversion of existing brokers is provided.
+
+For a disposable comparison, run the storage benchmark above with
+`--metadata-root /srv/metadata/bench` and set TMPDIR to a directory on the
+segment volume. Use a separate output folder for each run.
+`PYTHONPATH=sdks/python CHASKI_BIN=target/debug/chaski-server python3 tools/check_split_storage.py`
+kills a disposable process after confirmed publication, checks rejection of
+incorrect volumes, then verifies deduplication after restart in both profiles.
