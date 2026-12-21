@@ -25,7 +25,7 @@ binary = Path(os.environ["CHASKI_BIN"]).resolve()
 
 
 @contextmanager
-def running(root):
+def running(root, expire=False):
     env = {
         "CHASKI_AUDIT_ACKS": "true",
         "CHASKI_STREAM_ADMIN_TOKEN": admin,
@@ -33,6 +33,9 @@ def running(root):
         "CHASKI_GRPC_ADDR": f"127.0.0.1:{address}",
         "CHASKI_DATA_DIR": str(Path(root) / "data"),
     }
+    env["CHASKI_NATIVE_ROUTING"] = "true"
+    if expire:
+        env["CHASKI_ACK_RETENTION_SECONDS"] = "1"
     proc = subprocess.Popen([binary], cwd=root, env=env, stdout=subprocess.DEVNULL)
     try:
         for _ in range(200):
@@ -138,12 +141,43 @@ def exercise(root, channel):
         ]
         is None
     )
-    return router, evidence
+    body = {
+        "request": request,
+        "event_id": "native",
+        "event_type": "Moved",
+        "payload": {"id": 43},
+        "routes": {"geo": "addresses"},
+        "tokens": {"geo": producer.api_key},
+    }
+    result = control._request("POST", "/admin/v1/agents/subscriptions/deliver", body)
+    assert result["decision"]["receipts"]["geo"]["sequence"] == 2
+    return router, evidence, dict(body, tokens={}), result
 
 
 with tempfile.TemporaryDirectory() as root:
     with running(root), grpc.insecure_channel(f"127.0.0.1:{address}") as channel:
-        router, evidence = exercise(root, channel)
+        router, evidence, body, result = exercise(root, channel)
     with running(root):
         assert router.audit_consumption("poi", "evt-42", {"geo": "geo"}) == evidence
+        control = ChaskiClient(url, api_key=admin)
+        assert (
+            control._request("POST", "/admin/v1/agents/subscriptions/deliver", body)
+            == result
+        )
+    with running(root, expire=True):
+        for _ in range(60):
+            if (
+                router.audit_consumption("poi", "evt-42", {"geo": "geo"})[
+                    "acknowledgements"
+                ]["geo"]
+                is None
+            ):
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("ACK did not expire")
+        assert (
+            control._request("POST", "/admin/v1/agents/subscriptions/deliver", body)
+            == result
+        )
         print(json.dumps(evidence))

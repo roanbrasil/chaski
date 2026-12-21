@@ -173,3 +173,61 @@ async fn three_node_raft_election_replication_failover_split_brain_and_catchup()
     assert_eq!(term, 2);
     assert_eq!(first_seq, 1);
 }
+
+#[tokio::test]
+async fn durable_reopen_keeps_vote_and_does_not_duplicate_committed_data() {
+    let dir = tempdir().unwrap();
+    let open = |id| {
+        RaftNode::new(
+            id,
+            vec![],
+            Arc::new(EmbeddedLogStore::open(dir.path()).unwrap()),
+            Arc::new(chaski_log::SingleNodeTransport),
+        )
+        .recover(dir.path())
+    };
+    let stream = StreamId::new("default", "durable");
+    let node = open(1).await.unwrap();
+    assert!(node.start_election().await);
+    node.propose_append(
+        stream.clone(),
+        0,
+        FsyncPolicy::Always,
+        vec![LogRecord {
+            key: Bytes::new(),
+            headers: Bytes::new(),
+            payload: Bytes::from_static(b"one"),
+            timestamp_ns: 1,
+            ttl_ms: 0,
+            deliver_at_ns: 0,
+        }],
+    )
+    .await
+    .unwrap();
+    drop(node);
+    assert!(open(2).await.is_err());
+    for _ in 0..2 {
+        let node = open(1).await.unwrap();
+        let status = node.status().await;
+        assert_eq!(
+            (
+                status.current_term,
+                status.commit_index,
+                status.last_applied
+            ),
+            (1, 1, 1)
+        );
+        let reply = node
+            .handle_request_vote(chaski_log::RequestVoteRequest {
+                term: 1,
+                candidate_id: 2,
+                last_log_index: 1,
+                last_log_term: 1,
+            })
+            .await;
+        assert!(!reply.vote_granted);
+        let records = node.store().read(&stream, 0, 1, 10, 1024).await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, Bytes::from_static(b"one"));
+    }
+}

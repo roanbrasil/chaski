@@ -89,7 +89,8 @@ impl BrokerService for GrpcBrokerService {
         check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
         let _slot = self
             .broker
-            .try_ingress()
+            .admit_publish()
+            .await
             .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
         let out = self
             .broker
@@ -131,7 +132,7 @@ impl BrokerService for GrpcBrokerService {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
-                        let Ok(slot) = broker.try_ingress() else {
+                        let Ok(slot) = broker.admit_publish().await else {
                             let _ = tx
                                 .send(Err(Status::resource_exhausted("publish capacity reached")))
                                 .await;

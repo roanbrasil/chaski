@@ -20,7 +20,7 @@ def port():
 
 
 @contextlib.contextmanager
-def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None, metadata_root=None, audit_acks=False):
+def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None, metadata_root=None, audit_acks=False, native=False, target_ms=None):
     with tempfile.TemporaryDirectory() as data, contextlib.ExitStack() as stack:
         address = port()
         grpc = grpc_port or port()
@@ -41,6 +41,10 @@ def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None
                            cwd=data, timeout=30, check=True, stdout=subprocess.DEVNULL)
         if publish_limit is not None:
             config["CHASKI_MAX_INFLIGHT_PUBLISH"] = str(publish_limit)
+        if target_ms is not None:
+            config["CHASKI_PUBLISH_TARGET_MS"] = str(target_ms)
+        if native:
+            config["CHASKI_NATIVE_ROUTING"] = "true"
         if admin_token:
             config["CHASKI_STREAM_ADMIN_TOKEN"] = admin_token
         proc = subprocess.Popen(

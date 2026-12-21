@@ -215,7 +215,7 @@ pub(crate) fn protect(router: Router, access: Arc<Access>) -> Router {
         .layer(axum::middleware::from_fn_with_state(access, authorize))
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     State(access): State<Arc<Access>>,
     mut request: Request,
     next: Next,

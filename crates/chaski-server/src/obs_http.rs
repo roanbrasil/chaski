@@ -92,6 +92,12 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let mut out = String::with_capacity(2048);
 
     chaski_log::timing::render(&mut out);
+    if let Some((limit, refused)) = state.broker.admission_metrics() {
+        let _ = writeln!(
+            out,
+            "chaski_publish_limit {limit}\nchaski_publish_refused_total {refused}"
+        );
+    }
     let uptime = state.started_at.elapsed().as_secs();
     let _ = writeln!(
         out,

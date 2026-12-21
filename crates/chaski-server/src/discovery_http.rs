@@ -862,6 +862,7 @@ async fn get_llms_full_txt(
 
 fn operational_controls() -> Value {
     json!({"pricing":"/admin/v1/ai/pricing","unit":"micro-USD per million input or output tokens",
+        "native_delivery_if_enabled":"/admin/v1/agents/subscriptions/deliver",
         "ack_audit_if_enabled":"/admin/v1/streams/{ns}/{name}/ack-receipt",
         "stream_access_if_enabled":"/admin/v1/streams/{ns}/{name}/access",
         "encrypted_by_default":false, "encrypted_event_type":"chaski.sealed.v1"})

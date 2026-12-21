@@ -32,6 +32,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
+mod semantic_delivery;
 pub mod snapshot_http;
 mod stream_access;
 mod subscription_preview;
@@ -164,6 +165,13 @@ where
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
+    let delivery_store = match std::env::var("CHASKI_NATIVE_ROUTING").as_deref() {
+        Ok("true") if access.is_some() => Some(Arc::new(KvStore::open(
+            &config.data_dir.join("routes.redb"),
+        )?)),
+        Ok("false") | Err(std::env::VarError::NotPresent) => None,
+        _ => anyhow::bail!("CHASKI_NATIVE_ROUTING must be false or true with protected streams"),
+    };
     let agent_registry = Arc::new(AgentRegistry::new());
     agent_registry
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
@@ -209,12 +217,16 @@ where
     )?);
     let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
     let (raft_node, raft_transport) = if cluster.peers.is_empty() {
-        let node = Arc::new(RaftNode::new(
-            cluster.node_id,
-            Vec::new(),
-            raft_store,
-            Arc::new(SingleNodeTransport),
-        ));
+        let node = Arc::new(
+            RaftNode::new(
+                cluster.node_id,
+                Vec::new(),
+                raft_store,
+                Arc::new(SingleNodeTransport),
+            )
+            .recover(&config.data_dir.join("raft"))
+            .await?,
+        );
         if cluster.auto_elect_standalone {
             let _ = node.start_election().await;
         }
@@ -222,12 +234,11 @@ where
     } else {
         let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
         let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
-        let node = Arc::new(RaftNode::new(
-            cluster.node_id,
-            peer_ids,
-            raft_store,
-            transport.clone(),
-        ));
+        let node = Arc::new(
+            RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
+                .recover(&config.data_dir.join("raft"))
+                .await?,
+        );
         (node, Some(transport))
     };
 
@@ -396,7 +407,7 @@ where
         .merge(obs_http::build_obs_router(
             Arc::clone(&broker_for_task),
             schema_for_task,
-            agents_for_task,
+            agents_for_task.clone(),
             tasks_for_task,
             ai_for_task,
             mcp_for_task,
@@ -411,7 +422,22 @@ where
             router
         };
         let router = if let Some(access) = access {
-            stream_access::protect(router, access)
+            let protected = stream_access::protect(router, access.clone());
+            if let Some(store) = delivery_store {
+                let delivery = semantic_delivery::router(
+                    protected.clone(),
+                    broker_for_task.clone(),
+                    agents_for_task,
+                    store,
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    access,
+                    stream_access::authorize,
+                ));
+                protected.merge(delivery)
+            } else {
+                protected
+            }
         } else {
             router
         };
@@ -579,6 +605,9 @@ where
     if version == Version::Default {
         return run_server(config, shutdown).await;
     }
+    if std::env::var_os("CHASKI_NATIVE_ROUTING").is_some_and(|v| v != "false") {
+        anyhow::bail!("native routing requires the default profile");
+    }
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker)?;
@@ -641,12 +670,22 @@ fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
         Ok("false") | Err(std::env::VarError::NotPresent) => {}
         _ => anyhow::bail!("CHASKI_AUDIT_ACKS must be true or false"),
     }
+    if let Some(value) = std::env::var_os("CHASKI_ACK_RETENTION_SECONDS") {
+        broker.start_ack_retention(std::time::Duration::from_secs(
+            value.to_string_lossy().parse()?,
+        ))?;
+    }
     if let Some(value) = std::env::var_os("CHASKI_MAX_INFLIGHT_PUBLISH") {
         let limit = value
             .to_string_lossy()
             .parse::<usize>()
             .map_err(|_| anyhow::anyhow!("invalid CHASKI_MAX_INFLIGHT_PUBLISH"))?;
         broker.limit_ingress(limit)?;
+    }
+    if let Some(value) = std::env::var_os("CHASKI_PUBLISH_TARGET_MS") {
+        broker.adapt_ingress(std::time::Duration::from_millis(
+            value.to_string_lossy().parse()?,
+        ))?;
     }
     Ok(())
 }

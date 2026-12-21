@@ -112,6 +112,35 @@ def check(client, journal):
         except ValueError:
             continue
         raise AssertionError("replayed changed input or destination")
+    endpoint = "/admin/v1/agents/subscriptions/deliver"
+    body = {
+        "request": request,
+        "event_id": "native",
+        "event_type": args[2],
+        "payload": args[3],
+        "routes": routes,
+        "tokens": {"geo": producers["geo"].api_key},
+    }
+    try:
+        client._request("POST", endpoint, body)
+    except ChaskiError as exc:
+        assert exc.status == 403
+    else:
+        raise AssertionError("missing credential accepted")
+    body["tokens"]["map"] = producers["map"].api_key
+    result = client._request("POST", endpoint, body)
+    assert set(result["decision"]["receipts"]) == {"geo", "map"}
+    again = client._request("POST", endpoint, dict(body, tokens={}))
+    assert again["decision"]["receipts"] == result["decision"]["receipts"]
+    for agent in ("geo", "map"):
+        assert len(readers[agent].read_events(routes[agent])) == 2
+    assert not readers["other"].read_events("ignored")
+    try:
+        client._request("POST", endpoint, dict(body, payload={}))
+    except ChaskiError as exc:
+        assert exc.status == 409
+    else:
+        raise AssertionError("changed payload accepted")
     print(
         "Verified partial delivery, deduplicated retry, replay and destination isolation"
     )
@@ -122,7 +151,10 @@ if __name__ == "__main__":
     with (
         TemporaryDirectory() as root,
         broker(
-            Path(os.environ["CHASKI_BIN"]).resolve(), "on", admin_token=admin
+            Path(os.environ["CHASKI_BIN"]).resolve(),
+            "on",
+            admin_token=admin,
+            native=True,
         ) as conn,
     ):
         check(

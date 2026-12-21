@@ -15,6 +15,7 @@ pub mod key_shared;
 pub mod observability;
 pub mod otlp;
 pub mod pipes;
+pub mod pressure;
 pub mod query;
 pub mod reflection;
 pub mod scheduler;

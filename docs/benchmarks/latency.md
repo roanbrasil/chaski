@@ -1,5 +1,6 @@
 # Armazenamento, latência e contexto de agentes
 
+See [durable delivery, pressure and four-broker trials](reliability.md).
 ## O que medir
 
 Uma publicação aceita, o recebimento pelo consumidor e o ACK do processamento são momentos diferentes. O ciclo completo inclui as três etapas. A taxa sequencial não representa a vazão máxima de um broker com produtores paralelos. Os testes abaixo usam dados sintéticos e uma partição por stream. Nenhum desses resultados inclui replicação ou inferência. Use os comandos do [guia de execução](../guides/runtime.md) para repetir o ensaio.

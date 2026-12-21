@@ -50,7 +50,7 @@ to false. Protect the admin API with `CHASKI_STREAM_ADMIN_TOKEN` and restrict
 controller access. The setting records all positive durable group ACKs,
 including ordinary non-semantic messages. It adds metadata writes and retains
 one record per stream incarnation, group, partition and sequence. Budget disk
-space before enabling it. There is no automatic expiry or historical backfill.
+space before enabling it. Receipts persist by default. Set CHASKI_ACK_RETENTION_SECONDS to a positive interval to expire them asynchronously. There is no historical backfill.
 Turning the feature off disables recording and lookup without deleting records.
 
 ```python

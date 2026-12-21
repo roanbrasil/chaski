@@ -50,7 +50,41 @@ impl MetaStore {
     pub fn create_paired(path: &Path, id: &str) -> LogResult<()> {
         std::fs::File::create_new(path)?;
         let db = Database::create(path).map_err(meta_error)?;
+        Self::bind_pair(db, id)
+    }
+
+    /// Lock a stopped legacy database for a consistent offline copy.
+    ///
+    /// # Errors
+    /// Rejects a live writer or a database that requires recovery.
+    pub fn lock_source(path: &Path) -> LogResult<redb::ReadOnlyDatabase> {
+        redb::ReadOnlyDatabase::open(path).map_err(meta_error)
+    }
+
+    /// Bind a verified offline copy of a legacy database to a new volume pair.
+    ///
+    /// # Errors
+    /// Refuses invalid databases or existing volume bindings.
+    pub fn bind_copy(path: &Path, id: &str) -> LogResult<()> {
+        let db = Database::open(path).map_err(meta_error)?;
+        db.begin_read()
+            .map_err(meta_error)?
+            .open_table(STREAMS_TABLE)
+            .map_err(meta_error)?;
+        Self::bind_pair(db, id)
+    }
+
+    fn bind_pair(db: Database, id: &str) -> LogResult<()> {
         let txn = db.begin_write().map_err(meta_error)?;
+        if txn
+            .open_table(PAIR)
+            .map_err(meta_error)?
+            .get("id")
+            .map_err(meta_error)?
+            .is_some()
+        {
+            return Err(meta_error("database already paired"));
+        }
         txn.open_table(PAIR)
             .map_err(meta_error)?
             .insert("id", id)

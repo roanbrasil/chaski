@@ -37,7 +37,17 @@ def check(profile, data, metadata, other):
         )
         assert (run.returncode == 0) == success, run.stderr[-500:]
 
-    def publish(retry):
+    def migrate(success):
+        result = subprocess.run(
+            [binary, "--migrate-split-storage", str(source)],
+            check=False,
+            env=target,
+            capture_output=True,
+            timeout=10,
+        )
+        assert (result.returncode == 0) == success, result.stderr[-500:]
+
+    def publish(retry, legacy=False):
         with subprocess.Popen(
             [binary], env=cfg, cwd=data.parent, stdout=subprocess.DEVNULL
         ) as proc:
@@ -67,8 +77,13 @@ def check(profile, data, metadata, other):
                 )
                 assert receipt["sequence"] == 1 and receipt["deduplicated"] == retry
                 assert len(client.read_events("orders")) == 1
+                if legacy:
+                    migrate(False)
             finally:
-                proc.kill()
+                if legacy:
+                    proc.terminate()
+                else:
+                    proc.kill()
 
     invoke(cfg)
     invoke(cfg, init=True, success=True)
@@ -92,6 +107,21 @@ def check(profile, data, metadata, other):
     db.rename(unrelated)
     hidden.rename(db)
     assert not (data / "meta.redb").exists()
+    publish(True)
+    source = data.parent / "legacy"
+    new = data.parent / "new"
+    meta = data.parent / "new-meta"
+    new.mkdir()
+    meta.mkdir()
+    target = dict(cfg, CHASKI_DATA_DIR=str(new), CHASKI_METADATA_DIR=str(meta))
+    cfg.pop("CHASKI_METADATA_DIR")
+    cfg["CHASKI_DATA_DIR"] = str(source)
+    publish(False, legacy=True)
+    original = (source / "meta.redb").read_bytes()
+    migrate(True)
+    migrate(False)
+    assert original == (source / "meta.redb").read_bytes()
+    cfg = target
     publish(True)
     print(profile, "restart, deduplication and missing volume checks passed")
 
