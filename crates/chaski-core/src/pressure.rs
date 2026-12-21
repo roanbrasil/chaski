@@ -11,6 +11,7 @@ pub(crate) struct Window {
     capacity: usize,
     slots: Arc<tokio::sync::Semaphore>,
     target: Duration,
+    pub(crate) queue: Option<Arc<chaski_log::meta::batch::Feedback>>,
     active: usize,
     samples: u32,
     slow: u32,
@@ -26,6 +27,7 @@ impl Window {
             capacity: max,
             slots: Arc::new(tokio::sync::Semaphore::new(max)),
             target,
+            queue: None,
             active: 0,
             samples: 0,
             slow: 0,
@@ -38,6 +40,9 @@ impl Window {
         self.samples += 1;
         self.slow += u32::from(elapsed > self.target);
         if self.samples == 32 {
+            if let Some(q) = &self.queue {
+                self.slow = u32::try_from(q.take_misses()).unwrap_or(u32::MAX);
+            }
             if self.slow >= 2 {
                 self.limit = (self.limit / 2).max(self.max.div_ceil(2));
             } else if self.slow == 0 && self.saturated {

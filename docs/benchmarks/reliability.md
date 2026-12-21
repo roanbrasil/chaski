@@ -1,5 +1,6 @@
 # Durable delivery and latency experiments
 
+See [segment batching, queue controls, replicated publication and vector migration](queue-and-replication.md).
 ## Operator decisions
 
 Keep fixed concurrency as the baseline. Measure elapsed time through the final ACK, including rejected attempts, backoff and timeouts. A low p99 for accepted attempts can hide starvation. Keep synchronous durability in all storage trials. Do not infer a production SLO from these single-host samples.

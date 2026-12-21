@@ -141,6 +141,46 @@ def check(client, journal):
         assert exc.status == 409
     else:
         raise AssertionError("changed payload accepted")
+    # Shadow a new model before switching new event IDs. Keep the old request for replay.
+    preview = "/admin/v1/agents/subscriptions/preview"
+    vectors = {
+        "model": "example/geo",
+        "revision": "r1",
+        "query": [1, 0],
+        "interests": {"geo": [1, 0], "map": [1, 0], "other": [1, 0]},
+    }
+    old = dict(request, embeddings=vectors)
+    new = dict(request, embeddings=dict(vectors, revision="r2"))
+    for revision, candidate in [("r1", old), ("r2", new)]:
+        match = client._request(
+            "POST",
+            preview,
+            candidate,
+            {"Chaski-Matcher": f"external-cosine-v1:example/geo:{revision}:2"},
+        )
+        assert match["candidates"] == ["geo", "map"] and not match["cache_hit"]
+        assert client._request("POST", preview, candidate)["cache_hit"]
+    for candidate, headers, expected in [
+        (old, {"Chaski-Matcher": "external-cosine-v1:example/geo:r2:2"}, 409),
+        (dict(request, embeddings=dict(vectors, query=[1, 0, 0])), {}, 400),
+        (dict(request, embeddings=dict(vectors, query=[0, 0])), {}, 400),
+    ]:
+        try:
+            client._request("POST", preview, candidate, headers)
+        except ChaskiError as exc:
+            assert exc.status == expected
+        else:
+            raise AssertionError("incompatible vector contract accepted")
+    v1 = dict(body, request=old, event_id="model1")
+    sent = client._request("POST", endpoint, v1)
+    switched = client._request(
+        "POST", endpoint, dict(body, request=new, event_id="model2")
+    )
+    assert switched["decision"]["matcher"].endswith(":r2:2")
+    assert client._request("POST", endpoint, v1) == sent
+    for agent in ("geo", "map"):
+        assert len(readers[agent].read_events(routes[agent])) == 4
+    assert not readers["other"].read_events("ignored")
     print(
         "Verified partial delivery, deduplicated retry, replay and destination isolation"
     )

@@ -47,9 +47,23 @@ with broker(Path(os.environ["CHASKI_BIN"]), "off", publish_limit=1) as conn:
 
 # Manual closed-loop comparison. Count attempts and backoff in user-visible latency.
 
-for target in (None, 5, 5, None):
+trials = [(None, None, None), (5, None, None)]
+if os.getenv("CHASKI_QUEUE_TRIAL"):
+    trials += [(None, 500, 0), (None, 500, 100), (None, None, 100)]
+cases = [
+    (os.getenv("CHASKI_BENCH_WRITERS", ""), *trial) for trial in trials + trials[::-1]
+]
+if os.getenv("CHASKI_WRITER_TRIAL"):
+    cases = [(n, None, None, None) for n in ("", "2", "2", "")]
+for writers, target, queue, linger in cases:
+    os.environ["CHASKI_BENCH_WRITERS"] = writers
     with broker(
-        Path(os.environ["CHASKI_BIN"]), "off", publish_limit=16, target_ms=target
+        Path(os.environ["CHASKI_BIN"]),
+        "off",
+        publish_limit=16,
+        target_ms=target,
+        queue_us=queue,
+        linger_us=linger,
     ) as conn:
         c = ChaskiClient(f"http://{conn.host}:{conn.port}")
         c._request(
@@ -87,10 +101,16 @@ for target in (None, 5, 5, None):
             counters = [
                 s
                 for s in res.read().decode().splitlines()
-                if s.startswith("chaski_publish_limit ")
+                if s.startswith(
+                    (
+                        "chaski_publish_limit ",
+                        'chaski_storage_duration_microseconds_count{stage="commit"}',
+                        'chaski_storage_duration_microseconds_count{stage="queue"}',
+                    )
+                )
             ]
         print(
-            target,
+            (int(writers or 0), target, queue, linger),
             round(1000 / elapsed),
             sum(v[1] for v in values),
             *(round(latencies[i], 2) for i in [949, 989, 999]),

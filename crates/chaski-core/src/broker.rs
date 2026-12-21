@@ -141,6 +141,8 @@ pub struct Broker {
     commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
     log: Arc<EmbeddedLogStore>,
+    writers: std::sync::OnceLock<crate::append_queue::Writers>,
+    quorum: Option<Arc<chaski_log::RaftNode>>,
     meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
@@ -220,10 +222,56 @@ impl Broker {
         lightweight: bool,
         metadata_dir: Option<&Path>,
     ) -> BrokerResult<Arc<Self>> {
-        let data_dir = data_dir.as_ref();
+        Self::open_backend(data_dir.as_ref(), lightweight, metadata_dir, None)
+    }
+
+    /// Open a dedicated embedded data plane with Raft-backed publication.
+    /// Provision identical streams on each node. Offsets and deduplication remain node-local.
+    ///
+    /// # Errors
+    /// Rejects missing peers or incompatible durable state.
+    pub async fn open_quorum(
+        root: &Path,
+        id: u64,
+        peers: Vec<u64>,
+        transport: Arc<dyn chaski_log::RaftTransport>,
+    ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
+        if peers
+            .iter()
+            .copied()
+            .filter(|p| *p != id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            < 2
+        {
+            return Err(BrokerError::InvalidArgument(
+                "quorum profile requires two other peers".into(),
+            ));
+        }
+        let dir = root.join("quorum-v1");
+        let store = Arc::new(EmbeddedLogStore::open(&dir)?);
+        let node = Arc::new(
+            chaski_log::RaftNode::new(id, peers, store, transport)
+                .recover(&dir)
+                .await?,
+        );
+        let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&node)))?;
+        Ok((broker, node))
+    }
+
+    fn open_backend(
+        data_dir: &Path,
+        lightweight: bool,
+        metadata_dir: Option<&Path>,
+        quorum: Option<Arc<chaski_log::RaftNode>>,
+    ) -> BrokerResult<Arc<Self>> {
         let (metadata_path, store) = crate::volumes::open(data_dir, metadata_dir)?;
         let meta = Arc::new(store);
-        let log = Arc::new(EmbeddedLogStore::open(data_dir)?);
+        let log = if let Some(node) = &quorum {
+            Arc::clone(node.store())
+        } else {
+            Arc::new(EmbeddedLogStore::open(data_dir)?)
+        };
         #[cfg(unix)]
         let metadata_identity = {
             use std::os::unix::fs::MetadataExt;
@@ -237,12 +285,14 @@ impl Broker {
             audit_acks: std::sync::atomic::AtomicBool::new(false),
             ingress: std::sync::OnceLock::new(),
             adaptive: std::sync::OnceLock::new(),
+            writers: std::sync::OnceLock::new(),
             metadata_path,
             #[cfg(unix)]
             metadata_identity,
             readiness: Arc::default(),
             commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
+            quorum,
             log,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -252,7 +302,9 @@ impl Broker {
             schema_validator: RwLock::new(None),
         });
 
-        broker.spawn_background_tasks();
+        if broker.quorum.is_none() {
+            broker.spawn_background_tasks();
+        }
         Ok(broker)
     }
 
@@ -321,6 +373,12 @@ impl Broker {
     /// # Errors
     /// Returns storage errors.
     pub async fn maintain_streams(&self) -> BrokerResult<()> {
+        if self.quorum.is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "quorum log topology is immutable".into(),
+            ));
+        }
+
         let mut failure = None;
         for stream in self.meta.list_streams("")? {
             let cfg = stream.config;
@@ -363,6 +421,19 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] or [`BrokerError::StreamAlreadyExists`].
     pub fn create_stream(&self, mut config: StreamConfig) -> BrokerResult<StreamSummary> {
+        if self.quorum.is_some() {
+            if config.compaction_enabled
+                || config.retention_max_age_ms != 0
+                || config.retention_max_bytes != 0
+                || config.encrypted
+            {
+                return Err(BrokerError::InvalidArgument(
+                    "quorum streams require an immutable log and shared plaintext envelope format"
+                        .into(),
+                ));
+            }
+            config.fsync_policy = chaski_log::FsyncPolicy::Always;
+        }
         config.namespace = normalize_namespace(&config.namespace);
         if [&config.name, &config.namespace].iter().any(|part| {
             part.trim().is_empty()
@@ -444,6 +515,12 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on storage failure.
     pub async fn delete_stream(&self, namespace: &str, name: &str) -> BrokerResult<bool> {
+        if self.quorum.is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "quorum log topology is immutable".into(),
+            ));
+        }
+
         let id = StreamId::new(normalize_namespace(namespace), name);
         let existed = self.meta.delete_stream(&id)?;
         if existed {
@@ -464,6 +541,12 @@ impl Broker {
         stream: &str,
         partitions: u32,
     ) -> BrokerResult<()> {
+        if self.quorum.is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "quorum log topology is immutable".into(),
+            ));
+        }
+
         let id = StreamId::new(normalize_namespace(namespace), stream);
         if partitions > 4096 || !self.meta.expand(&id, partitions)? {
             return Err(BrokerError::InvalidArgument(
@@ -561,6 +644,12 @@ impl Broker {
         namespace: &str,
         name: &str,
     ) -> BrokerResult<CompactionStats> {
+        if self.quorum.is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "quorum log topology is immutable".into(),
+            ));
+        }
+
         let id = StreamId::new(normalize_namespace(namespace), name);
         let meta = self
             .meta
@@ -679,6 +768,11 @@ impl Broker {
         let current_ns = now_ns();
         let record = envelope_to_log_record(&event);
 
+        if self.quorum.is_some() && event.deliver_at_ns > current_ns {
+            return Err(BrokerError::InvalidArgument(
+                "delayed quorum writes are unsupported".into(),
+            ));
+        }
         // Delayed / scheduled delivery path.
         if event.deliver_at_ns > current_ns {
             let delayed = DelayedRecord {
@@ -713,8 +807,7 @@ impl Broker {
 
         let partition = self.select_partition(&event.partition_key, meta.config.partitions);
         let receipt = self
-            .log
-            .append(&id, partition, meta.config.fsync_policy, vec![record])
+            .append_publish(&id, partition, meta.config.fsync_policy, record)
             .await?;
 
         self.commits
@@ -739,6 +832,47 @@ impl Broker {
             timestamp_ns: receipt.timestamp_ns,
             deduplicated: false,
         })
+    }
+
+    /// Enable bounded durable segment lanes at startup.
+    ///
+    /// # Errors
+    /// Rejects invalid counts, quorum mode and repeated configuration.
+    pub fn segment_writers(&self, count: usize) -> BrokerResult<()> {
+        if !(1..=16).contains(&count) || self.quorum.is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "expected 1..16 standalone segment lanes".into(),
+            ));
+        }
+        self.writers
+            .set(crate::append_queue::Writers::start(&self.log, count)?)
+            .map_err(|_| BrokerError::InvalidArgument("segment lanes already configured".into()))
+    }
+
+    async fn append_publish(
+        &self,
+        id: &StreamId,
+        partition: u32,
+        policy: chaski_log::FsyncPolicy,
+        record: chaski_log::LogRecord,
+    ) -> BrokerResult<chaski_log::AppendReceipt> {
+        if matches!(policy, chaski_log::FsyncPolicy::Always)
+            && let Some(writers) = self.writers.get()
+        {
+            return Ok(writers.append(id, partition, record).await?);
+        }
+        if let Some(node) = &self.quorum {
+            Ok(node
+                .propose_append(
+                    id.clone(),
+                    partition,
+                    chaski_log::FsyncPolicy::Always,
+                    vec![record],
+                )
+                .await?)
+        } else {
+            Ok(self.log.append(id, partition, policy, vec![record]).await?)
+        }
     }
 
     async fn promote_due_delayed(&self) -> BrokerResult<()> {
@@ -1798,6 +1932,30 @@ impl Broker {
             .map_err(|_| {
                 BrokerError::InvalidArgument("adaptive admission already configured".into())
             })
+    }
+
+    /// Choose writer queue time as the admission signal and optional commit delay.
+    ///
+    /// # Errors
+    /// Rejects out-of-range delays or a missing hard limit.
+    pub fn tune_writer(&self, queue_us: Option<u64>, linger_us: u64) -> BrokerResult<()> {
+        if linger_us > 1000 || queue_us == Some(0) || queue_us.is_some_and(|v| v <= linger_us) {
+            return Err(BrokerError::InvalidArgument(
+                "require 0..1000 us linger below queue budget".into(),
+            ));
+        }
+        let feedback = self.commits.feedback();
+        if let Some(us) = queue_us {
+            self.adapt_ingress(Duration::from_micros(us))?;
+            feedback.set_target(us);
+            if let Some(w) = self.adaptive.get() {
+                w.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queue = Some(Arc::clone(&feedback));
+            }
+        }
+        feedback.set_linger(linger_us);
+        Ok(())
     }
 
     /// Current adaptive concurrency and total refusals.

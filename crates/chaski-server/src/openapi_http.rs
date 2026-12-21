@@ -1250,6 +1250,9 @@ async fn openapi_spec() -> Json<Value> {
     }
     if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/preview") {
         let op = &mut route["post"];
+        op["description"] = json!(
+            "Optionally provide embeddings with model, revision, normalized query and one normalized interests vector per agent. Pin external-cosine-v1:{model}:{revision}:{dimension} using Chaski-Matcher."
+        );
         op["parameters"] = json!([{"name":"Chaski-Matcher","in":"header","required":false,
             "schema":{"type":"string"}, "example":crate::subscription_preview::MATCHER}]);
         op["responses"]["400"] =

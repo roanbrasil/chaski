@@ -4,8 +4,8 @@ use super::{
 use redb::{ReadableTable, TableDefinition};
 use std::{collections::HashMap, path::Path, sync::atomic::Ordering};
 
-const TABLE: TableDefinition<'_, u64, &str> = TableDefinition::new("consensus_v1");
-fn err(e: impl std::fmt::Display) -> LogError {
+pub(super) const TABLE: TableDefinition<'_, u64, &str> = TableDefinition::new("consensus_v1");
+pub(super) fn err(e: impl std::fmt::Display) -> LogError {
     LogError::Raft(e.to_string())
 }
 
@@ -25,6 +25,7 @@ impl RaftNode {
         let db = redb::Database::create(path).map_err(err)?;
         let tx = db.begin_write().map_err(err)?;
         {
+            let snapshot = super::snapshot::restore(&tx)?;
             let t = tx.open_table(TABLE).map_err(err)?;
             let st = self.state.get_mut();
             if let Some(header) = t.get(0).map_err(err)? {
@@ -37,6 +38,10 @@ impl RaftNode {
                 self.current_term_atomic.store(term, Ordering::Relaxed);
                 st.voted_for = vote;
                 st.commit_index = commit;
+                if snapshot.len() as u64 > commit || snapshot.iter().any(|e| e.term > term) {
+                    return Err(err("snapshot exceeds durable progress"));
+                }
+                st.log = snapshot;
                 for row in t.range(1..).map_err(err)? {
                     let (key, value) = row.map_err(err)?;
                     let entry: RaftEntry = serde_json::from_str(value.value()).map_err(err)?;
@@ -51,7 +56,7 @@ impl RaftNode {
                 if commit > st.last_log_index() {
                     return Err(err("invalid commit index"));
                 }
-            } else if populated {
+            } else if populated || !snapshot.is_empty() {
                 return Err(err("missing consensus journal"));
             }
         }

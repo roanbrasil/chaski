@@ -29,7 +29,7 @@ impl Histogram {
         Timer(self, Instant::now())
     }
 
-    fn observe(&self, micros: u64) {
+    pub(crate) fn observe(&self, micros: u64) {
         self.bins[LIMITS.partition_point(|limit| *limit < micros)].fetch_add(1, Relaxed);
         self.total.fetch_add(micros, Relaxed);
     }
@@ -53,6 +53,8 @@ pub static FSYNC: Histogram = Histogram::new();
 pub static COMMIT: Histogram = Histogram::new();
 /// Broker ACK including writer queue time.
 pub static ACK: Histogram = Histogram::new();
+/// Metadata enqueue to start of processing.
+pub static QUEUE: Histogram = Histogram::new();
 /// Metadata enqueue through completion.
 pub static WRITER: Histogram = Histogram::new();
 pub(crate) static CHANGES: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +69,7 @@ pub fn render(out: &mut String) {
         ("commit", &COMMIT),
         ("ack", &ACK),
         ("writer", &WRITER),
+        ("queue", &QUEUE),
     ] {
         let mut count = 0;
         for (index, bin) in metric.bins.iter().enumerate() {
