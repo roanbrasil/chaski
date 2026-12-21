@@ -101,3 +101,13 @@ cargo build --locked -p chaski-server
 PYTHONPATH=sdks/python python3 tools/check_sealed.py
 cargo test --locked -p chaski-server --test delivery_restart
 ```
+
+### Teste de integração contínua
+
+A CI executa `tools/check_sealed.py` no Linux x86_64 e ARM64 com um Vault de
+desenvolvimento temporário em loopback. A imagem de teste tem digest fixado.
+O teste rejeita publicação em texto claro no stream protegido, verifica rotação
+e permissões separadas de produtor e consumidor, altera o identificador para
+validar a rejeição e exige segmentos persistidos antes de procurar os dados de
+teste em claro. O teste não usa credenciais ou arquivos de produção. Vault em
+modo de desenvolvimento serve exclusivamente para o teste isolado.
