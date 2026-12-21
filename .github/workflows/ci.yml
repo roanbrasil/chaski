@@ -38,6 +38,25 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-targets
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test sealed events with disposable Vault Transit
+        timeout-minutes: 8
+        env:
+          VAULT_BIN: ${{ runner.temp }}/vault
+          # Official multi-architecture hashicorp/vault:1.21 image, test use only.
+          VAULT_IMAGE: hashicorp/vault@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569
+        run: |
+          set -eu
+          python3 -m pip install './sdks/python[sealed]' requests
+          container=$(docker create "$VAULT_IMAGE")
+          trap 'docker rm -v "$container" >/dev/null' EXIT
+          docker cp "$container:/bin/vault" "$VAULT_BIN"
+          cargo build --locked -p chaski-server --bin chaski-server
+          python3 tools/check_sealed.py
+
   msrv:
     name: MSRV Check (1.90)
     runs-on: ubuntu-latest

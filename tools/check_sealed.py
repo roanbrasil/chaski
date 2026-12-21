@@ -177,7 +177,9 @@ def test(path):
                 pass
             else:
                 raise AssertionError("accepted changed ID")
-            for file in Path(path).rglob("*.seg"):
+            segments = list(Path(path).rglob("*.seg"))
+            assert any(file.stat().st_size for file in segments), "missing persisted segments"
+            for file in segments:
                 data = file.read_bytes()
                 assert (
                     b"private-task-123" not in data
