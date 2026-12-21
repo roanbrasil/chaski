@@ -135,3 +135,29 @@ The recovery test uses three servers within one process. It elects a replacement
 leader and periodically interrupts a follower's HTTP replication path. It checks
 sequence and payload on every node after catch-up. It does not test host loss,
 persistent consensus state across restarts or storage device failure.
+
+### Protecting the broker during storage stalls
+
+On a multi-thread Tokio runtime a foreground FsyncAlways sync now allows
+other tasks to move to another worker. The publisher still waits for the disk
+and retains the partition lock. A current-thread runtime still syncs inline.
+
+Set `CHASKI_MAX_INFLIGHT_PUBLISH=16` to allow up to 16 simultaneous external
+writes across the HTTP event POST, gRPC Publish and PublishStream methods
+of one broker. The default is unlimited. Both profiles reject zero or invalid
+values on startup. Tune the value against the actual volume and concurrency.
+This controls active publishes, not request body buffering, internal work,
+consumer ACKs, or maximum device latency.
+
+HTTP 429 and gRPC RESOURCE_EXHAUSTED from this limit occur before append.
+Back off with jitter and reuse the same message ID and payload. A streaming
+rejection terminates the RPC. Reconnect and retry unconfirmed IDs. Keep
+separate counts for rejected writes and completed writes when reporting latency.
+Never treat a client timeout as proof that no record was persisted.
+
+To test overload locally, export CHASKI_BIN pointing to the server and use
+`PYTHONPATH=sdks/python python tools/check_publish_pressure.py` for HTTP or
+`PYTHONPATH="sdks/python:$bindings" python tools/check_grpc_pressure.py` for gRPC
+with the generated bindings above. Both probes create disposable streams and
+require actual contention. A run in which all requests serialize cannot
+exercise the rejection path.

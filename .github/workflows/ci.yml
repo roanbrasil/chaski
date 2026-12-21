@@ -56,6 +56,8 @@ jobs:
           docker cp "$container:/bin/vault" "$VAULT_BIN"
           cargo build --locked -p chaski-server --bin chaski-server
           python3 tools/check_sealed.py
+      - name: Verify semantic fan-out and replay
+        run: CHASKI_BIN=target/debug/chaski-server python3 tools/check_semantic_delivery.py
 
   msrv:
     name: MSRV Check (1.90)

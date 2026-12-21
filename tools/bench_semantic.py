@@ -20,7 +20,7 @@ def port():
 
 
 @contextlib.contextmanager
-def broker(binary, mode, *, grpc_port=None):
+def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None):
     with tempfile.TemporaryDirectory() as data:
         address = port()
         grpc = grpc_port or port()
@@ -32,6 +32,10 @@ def broker(binary, mode, *, grpc_port=None):
             "CHASKI_DATA_DIR": data,
             "CHASKI_SEMANTIC_CACHE": mode,
         }
+        if publish_limit is not None:
+            config["CHASKI_MAX_INFLIGHT_PUBLISH"] = str(publish_limit)
+        if admin_token:
+            config["CHASKI_STREAM_ADMIN_TOKEN"] = admin_token
         proc = subprocess.Popen(
             [str(binary)], cwd=data, env=config, stdout=subprocess.DEVNULL
         )

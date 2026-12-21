@@ -260,7 +260,15 @@ impl PartitionLog {
             FsyncPolicy::Always => {
                 {
                     let _sync = crate::timing::FSYNC.start();
-                    file.sync_data()?;
+                    // Keep the partition lock and synchronous completion semantics,
+                    // but let Tokio move unrelated tasks off this worker during fdatasync.
+                    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    }) {
+                        tokio::task::block_in_place(|| file.sync_data())?;
+                    } else {
+                        file.sync_data()?;
+                    }
                 }
                 self.dirty_since_sync = false;
             }
