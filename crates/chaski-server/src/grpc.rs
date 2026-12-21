@@ -87,6 +87,10 @@ impl BrokerService for GrpcBrokerService {
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
         check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
+        let _slot = self
+            .broker
+            .try_ingress()
+            .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
         let out = self
             .broker
             .publish(&req.namespace, &req.stream, event)
@@ -127,7 +131,15 @@ impl BrokerService for GrpcBrokerService {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
-                        match broker.publish(&req.namespace, &req.stream, event).await {
+                        let Ok(slot) = broker.try_ingress() else {
+                            let _ = tx
+                                .send(Err(Status::resource_exhausted("publish capacity reached")))
+                                .await;
+                            break;
+                        };
+                        let result = broker.publish(&req.namespace, &req.stream, event).await;
+                        drop(slot);
+                        match result {
                             Ok(out) => {
                                 let resp = PublishResponse {
                                     message_id: out.message_id,

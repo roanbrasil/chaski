@@ -131,6 +131,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    ingress: std::sync::OnceLock<tokio::sync::Semaphore>,
     metadata_path: std::path::PathBuf,
     #[cfg(unix)]
     metadata_identity: (u64, u64),
@@ -222,6 +223,7 @@ impl Broker {
         };
 
         let broker = Arc::new(Self {
+            ingress: std::sync::OnceLock::new(),
             metadata_path,
             #[cfg(unix)]
             metadata_identity,
@@ -1281,6 +1283,7 @@ impl Broker {
         group: &str,
         delivery_id: &str,
     ) -> BrokerResult<bool> {
+        let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = self.commits.ack(&id, group, delivery_id).await?;
         if removed && self.lightweight {
@@ -1300,6 +1303,7 @@ impl Broker {
         group: &str,
         delivery_id: &str,
     ) -> BrokerResult<bool> {
+        let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = self.meta.remove_in_flight(&id, group, delivery_id)?;
         if removed.is_some()
@@ -1684,4 +1688,35 @@ fn sha256_hex(data: &[u8]) -> String {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+impl Broker {
+    /// Configure the shared HTTP and gRPC publish capacity before accepting traffic.
+    ///
+    /// # Errors
+    /// Fails for invalid limits or repeated configuration.
+    pub fn limit_ingress(&self, limit: usize) -> BrokerResult<()> {
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err(BrokerError::InvalidArgument(
+                "invalid publish capacity".into(),
+            ));
+        }
+        self.ingress
+            .set(tokio::sync::Semaphore::new(limit))
+            .map_err(|_| BrokerError::InvalidArgument("publish capacity already configured".into()))
+    }
+
+    /// Reserve external write capacity without queuing behind stalled disk I/O.
+    /// No limit is applied to internal work or acknowledgements.
+    ///
+    /// # Errors
+    /// Returns immediately if all configured slots are occupied.
+    pub fn try_ingress(
+        &self,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::TryAcquireError> {
+        self.ingress
+            .get()
+            .map(tokio::sync::Semaphore::try_acquire)
+            .transpose()
+    }
 }

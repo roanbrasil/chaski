@@ -628,7 +628,17 @@ async fn publish_event(
         chaski_core::validate_sealed(&mut env, &meta.stream_id)
             .map_err(|err| HttpError(err).into_response())?;
     }
-    let out = match state.broker.publish(&ns, &stream, env.clone()).await {
+    let result = {
+        let _slot = state.broker.try_ingress().map_err(|_| {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({"error":"publish capacity reached"})),
+            )
+                .into_response()
+        })?;
+        state.broker.publish(&ns, &stream, env.clone()).await
+    };
+    let out = match result {
         Ok(out) => out,
         Err(BrokerError::SchemaValidation(msg)) => {
             let expected_schema = resolve_expected_schema(&state.schema_registry, &ns, &stream);

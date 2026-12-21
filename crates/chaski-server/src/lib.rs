@@ -156,6 +156,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let broker = Broker::open(&config.data_dir)?;
+    configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(&config.data_dir, &broker, &schema_registry)?;
@@ -578,6 +579,7 @@ where
         return run_server(config, shutdown).await;
     }
     let broker = Broker::open_lightweight(&config.data_dir)?;
+    configure_ingress(&broker)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(&config.data_dir, &broker, &schemas)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
@@ -629,4 +631,15 @@ pub async fn shutdown_signal() {
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
+    if let Some(value) = std::env::var_os("CHASKI_MAX_INFLIGHT_PUBLISH") {
+        let limit = value
+            .to_string_lossy()
+            .parse::<usize>()
+            .map_err(|_| anyhow::anyhow!("invalid CHASKI_MAX_INFLIGHT_PUBLISH"))?;
+        broker.limit_ingress(limit)?;
+    }
+    Ok(())
 }

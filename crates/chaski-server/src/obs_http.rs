@@ -91,6 +91,7 @@ pub fn build_obs_router(
 async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let mut out = String::with_capacity(2048);
 
+    chaski_log::timing::render(&mut out);
     let uptime = state.started_at.elapsed().as_secs();
     let _ = writeln!(
         out,

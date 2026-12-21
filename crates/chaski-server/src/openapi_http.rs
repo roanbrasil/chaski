@@ -1220,6 +1220,9 @@ async fn openapi_spec() -> Json<Value> {
         "summary": "Metadata storage readiness",
         "responses": {"200":{"description":"Available"}, "503":{"description":"Storage unavailable or probe timed out"}}
     }}));
+    if let Some(route) = paths.get_mut("/v1/namespaces/{ns}/streams/{stream}/events") {
+        route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Retry with backoff and the same event ID."});
+    }
     if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/preview") {
         let op = &mut route["post"];
         op["parameters"] = json!([{"name":"Chaski-Matcher","in":"header","required":false,

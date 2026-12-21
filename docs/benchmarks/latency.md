@@ -104,3 +104,60 @@ Repetimos com a mesma imagem local e os mesmos volumes, alternando a ordem. Cada
 | 4 | Leve | 6,54 | 12,06 | 16,19 | 104,57 |
 
 [Resultados brutos](results/profiles.txt). Execute `tools/bench_profiles.sh` com os dois serviços ativos. Defina `LATENCY` para o caminho do binário de benchmark, `FULL` e `LIGHT` para os endpoints gRPC, `COUNT` e `BYTES` para a carga. Cada execução cria quatro streams. O p99 menor desta repetição não garante um limite sob contenção.
+
+### Concurrent durable storage validation
+
+Build the release server and run from the repository root in a Python environment
+with grpcio-tools installed. Choose a writable TMPDIR on the drive under test.
+
+```sh
+cargo build --locked --release -p chaski-server
+bindings=$(mktemp -d)
+proto=crates/chaski-proto/proto/chaski/v1
+python -m grpc_tools.protoc -I "$proto" --python_out="$bindings" --grpc_python_out="$bindings" "$proto/broker.proto"
+PYTHONPATH="$bindings" python tools/bench_storage.py target/release/chaski-server --size 1024 --count 150
+CHASKI_SOAK_ROUNDS=10000 cargo test --locked -p chaski-server --test cluster_multinode_e2e -- --nocapture
+```
+
+Each worker creates an independent single-partition stream with FsyncAlways.
+Ten warmups per worker precede the barrier. Reported client timings include
+publish, receive, payload verification and ACK over loopback gRPC. The Python
+client also contributes scheduling overhead. Use a new output directory or
+rename snapshots between repetitions to retain all results.
+
+The .prom files include warmups. Inspect chaski_storage_duration_microseconds
+by stage. Append includes encoding and frame writes, fsync times data syncs,
+commit measures metadata transaction commit, writer includes queueing and
+ACK includes broker processing. Stages overlap. Do not sum their percentiles.
+Divide chaski_commit_changes_total by commit count for mean changes per commit.
+
+The recovery test uses three servers within one process. It elects a replacement
+leader and periodically interrupts a follower's HTTP replication path. It checks
+sequence and payload on every node after catch-up. It does not test host loss,
+persistent consensus state across restarts or storage device failure.
+
+### Protecting the broker during storage stalls
+
+On a multi-thread Tokio runtime a foreground FsyncAlways sync now allows
+other tasks to move to another worker. The publisher still waits for the disk
+and retains the partition lock. A current-thread runtime still syncs inline.
+
+Set `CHASKI_MAX_INFLIGHT_PUBLISH=16` to allow up to 16 simultaneous external
+writes across the HTTP event POST, gRPC Publish and PublishStream methods
+of one broker. The default is unlimited. Both profiles reject zero or invalid
+values on startup. Tune the value against the actual volume and concurrency.
+This controls active publishes, not request body buffering, internal work,
+consumer ACKs, or maximum device latency.
+
+HTTP 429 and gRPC RESOURCE_EXHAUSTED from this limit occur before append.
+Back off with jitter and reuse the same message ID and payload. A streaming
+rejection terminates the RPC. Reconnect and retry unconfirmed IDs. Keep
+separate counts for rejected writes and completed writes when reporting latency.
+Never treat a client timeout as proof that no record was persisted.
+
+To test overload locally, export CHASKI_BIN pointing to the server and use
+`PYTHONPATH=sdks/python python tools/check_publish_pressure.py` for HTTP or
+`PYTHONPATH="sdks/python:$bindings" python tools/check_grpc_pressure.py` for gRPC
+with the generated bindings above. Both probes create disposable streams and
+require actual contention. A run in which all requests serialize cannot
+exercise the rejection path.

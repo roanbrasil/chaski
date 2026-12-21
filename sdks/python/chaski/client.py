@@ -72,6 +72,9 @@ class ChaskiClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                pin = headers.get("Chaski-Matcher")
+                if pin and resp.headers.get_all("Chaski-Matcher") != [pin]:
+                    raise ChaskiError(502, "Missing or incompatible matcher revision")
                 raw = resp.read().decode("utf-8")
                 if not raw:
                     return None
