@@ -6,7 +6,7 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from .client import ChaskiClient
 
@@ -183,3 +183,35 @@ class SemanticDelivery:
                         (key, agent, _encode(evidence)),
                     )
         return self.audit(stream, event_id)
+
+    def audit_consumption(
+        self, stream: str, event_id: str, groups: dict[str, str]
+    ) -> dict:
+        """Join saved publish receipts to the first durable ACK per expected group."""
+        result = self.audit(stream, event_id)
+        if set(groups) != set(result["targets"]) or not all(groups.values()):
+            raise ValueError("Specify one consumer group per selected agent")
+        acknowledgements = {}
+        for agent, dest in result["targets"].items():
+            receipt = result["receipts"].get(agent)
+            if receipt is None:
+                acknowledgements[agent] = None
+                continue
+            position = {
+                "stream_id": result["stream_ids"][agent],
+                "partition": receipt["partition"],
+                "sequence": receipt["sequence"],
+                "group": groups[agent],
+            }
+            ns = quote(result["namespace"], safe="")
+            path = f"/admin/v1/streams/{ns}/{quote(dest, safe='')}/ack-receipt"
+            evidence = self.client._request("GET", path + "?" + urlencode(position))[
+                "receipt"
+            ]
+            if evidence is not None and any(
+                evidence.get(k) != v for k, v in position.items()
+            ):
+                raise ValueError("Wrong consumer ACK returned")
+            acknowledgements[agent] = evidence
+        result["acknowledgements"] = acknowledgements
+        return result

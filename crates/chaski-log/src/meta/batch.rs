@@ -20,6 +20,7 @@ enum Change {
         lease: String,
     },
     Ack(String),
+    AuditedAck(String, StreamId, String, i64),
 }
 
 type Pending = (Change, oneshot::Sender<LogResult<bool>>);
@@ -66,6 +67,17 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
                         table!(leases, IN_FLIGHT_TABLE)
                             .insert(key.as_str(), lease.as_str())
                             .map_err(meta_error)?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Change::AuditedAck(key, stream, group, timestamp) => {
+                    if let Some(raw) = table!(leases, IN_FLIGHT_TABLE)
+                        .remove(key.as_str())
+                        .map_err(meta_error)?
+                    {
+                        super::audit::record(&tx, stream, group, *timestamp, raw.value())?;
                         true
                     } else {
                         false
@@ -180,5 +192,27 @@ impl CommitQueue {
     pub async fn ack(&self, stream: &StreamId, group: &str, id: &str) -> LogResult<bool> {
         self.submit(Change::Ack(in_flight_key(stream, group, id)))
             .await
+    }
+}
+
+impl CommitQueue {
+    /// Record a positive ACK in the same transaction as lease removal.
+    ///
+    /// # Errors
+    /// Returns queue or transaction errors.
+    pub async fn ack_with_receipt(
+        &self,
+        stream: &StreamId,
+        group: &str,
+        id: &str,
+        timestamp: i64,
+    ) -> LogResult<bool> {
+        self.submit(Change::AuditedAck(
+            in_flight_key(stream, group, id),
+            stream.clone(),
+            group.into(),
+            timestamp,
+        ))
+        .await
     }
 }

@@ -42,3 +42,62 @@ async fn concurrent_dispatch_and_ack_preserve_one_cursor_on_restart() {
     assert_eq!(db.get_cursor(&stream, "workers", 0).unwrap(), Some(1));
     assert_eq!(db.list_in_flight(&stream, "workers").unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn ack_receipt_is_atomic_scoped_and_survives_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("meta.redb");
+    let db = Arc::new(MetaStore::open(&path).unwrap());
+    db.prepare_ack_index().unwrap();
+    let stream = StreamId::new("default", "orders");
+    let lease = InFlightRecord {
+        delivery_id: "original".into(),
+        partition: 0,
+        sequence: 42,
+        consumer_id: "reader".into(),
+        attempt: 2,
+        visible_at_ns: 1000,
+    };
+    db.put_in_flight(&stream, "g", &lease).unwrap();
+    let queue = CommitQueue::start(&db).unwrap();
+    // A missing stream forces receipt creation to fail after lease removal.
+    assert!(
+        queue
+            .ack_with_receipt(&stream, "g", "original", 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.list_in_flight(&stream, "g").unwrap(),
+        vec![lease.clone()]
+    );
+    let id = db
+        .create_stream(chaski_log::StreamConfig::new("default", "orders"), 1)
+        .unwrap()
+        .stream_id;
+    let (a, b) = tokio::join!(
+        queue.ack_with_receipt(&stream, "g", "original", 2),
+        queue.ack_with_receipt(&stream, "g", "original", 3)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+    let first = db.ack_receipt(&id, "g", 0, 42).unwrap().unwrap();
+    assert_eq!(first["delivery_id"], "original");
+    assert_eq!(first["attempt"], 2);
+    assert!(db.ack_receipt(&id, "other", 0, 42).unwrap().is_none());
+    assert!(
+        db.ack_receipt("new-incarnation", "g", 0, 42)
+            .unwrap()
+            .is_none()
+    );
+    let replay = InFlightRecord {
+        delivery_id: "replay".into(),
+        ..lease
+    };
+    db.put_in_flight(&stream, "g", &replay).unwrap();
+    assert!(db.ack_with_receipt(&stream, "g", "replay", 4).unwrap());
+    drop(queue);
+    drop(db);
+    let db = MetaStore::open(&path).unwrap();
+    assert_eq!(db.ack_receipt(&id, "g", 0, 42).unwrap(), Some(first));
+    assert_eq!(db.list_in_flight(&stream, "g").unwrap(), vec![]);
+}

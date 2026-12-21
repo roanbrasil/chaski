@@ -42,3 +42,35 @@ Use idempotent consumers and acknowledge the source after all publishes succeed.
 From the repository root run
 `PYTHONPATH=sdks/python CHASKI_BIN=target/debug/chaski-server python3 tools/check_semantic_delivery.py`
 for a disposable protected broker test.
+
+### Consumer confirmation across restarts
+
+Enable `CHASKI_AUDIT_ACKS=true` on the broker before consuming. It defaults
+to false. Protect the admin API with `CHASKI_STREAM_ADMIN_TOKEN` and restrict
+controller access. The setting records all positive durable group ACKs,
+including ordinary non-semantic messages. It adds metadata writes and retains
+one record per stream incarnation, group, partition and sequence. Budget disk
+space before enabling it. There is no automatic expiry or historical backfill.
+Turning the feature off disables recording and lookup without deleting records.
+
+```python
+report = router.audit_consumption("poi", "event-731", {"geo": "geo-workers"})
+ack = report["acknowledgements"]["geo"]
+```
+
+The SDK joins the original local decision and broker publication receipts
+with the broker's ACK index. Provide an expected consumer group per selected
+agent. A null entry means there is no recorded confirmation. Check receipts
+to distinguish an outstanding publication. A disabled index or changed stream
+identity returns an error. The evidence is in the broker database, so a live
+broker and the original controller journal are both needed for this view.
+
+The first positive ACK and lease removal commit together. Duplicates do not
+replace evidence. A replay of the same position preserves the original receipt.
+Negative ACKs and lease expiration do not create evidence. The consumer ID is
+a client identifier. This record establishes a broker ACK, not independent
+proof of business outcomes. The index is not a signed audit trail.
+
+The admin GET endpoint is `/admin/v1/streams/{ns}/{name}/ack-receipt` with
+query fields `stream_id`, `group`, `partition`, and `sequence`. Receipts
+include delivery and consumer IDs, attempt and server receive time in nanoseconds.

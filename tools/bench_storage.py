@@ -13,7 +13,7 @@ import broker_pb2_grpc as rpc
 from bench_semantic import broker, port
 
 
-def measure(binary, workers, count, size, metadata_root):
+def measure(binary, workers, count, size, metadata_root, audit_acks):
     start = threading.Barrier(workers, timeout=60)
     address = port()
 
@@ -48,7 +48,7 @@ def measure(binary, workers, count, size, metadata_root):
                     samples.append((time.perf_counter_ns() - begin) / 1e6)
             return samples
 
-    with broker(binary, "off", grpc_port=address, metadata_root=metadata_root) as http, ThreadPoolExecutor(workers) as pool:
+    with broker(binary, "off", grpc_port=address, metadata_root=metadata_root, audit_acks=audit_acks) as http, ThreadPoolExecutor(workers) as pool:
         values = sorted(v for group in pool.map(worker, range(workers)) for v in group)
         http.request("GET", "/metrics")
         metrics = http.getresponse().read().decode()
@@ -64,9 +64,10 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=150)
     parser.add_argument("--size", type=int, default=1024)
     parser.add_argument("--metadata-root", type=Path, help="Parent for disposable paired metadata directories")
+    parser.add_argument("--audit-acks", action="store_true", help="Persist first consumer ACK receipts")
     args = parser.parse_args()
     if args.size < 8 or args.count < 1:
         parser.error("size must be >= 8 and count >= 1")
     print("binary,workers,bytes,n,p50_ms,p95_ms,p99_ms,max_ms")
     for concurrency in (1, 8, 32):
-        measure(args.binary.resolve(), concurrency, args.count, args.size, args.metadata_root)
+        measure(args.binary.resolve(), concurrency, args.count, args.size, args.metadata_root, args.audit_acks)
