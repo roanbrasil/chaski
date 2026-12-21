@@ -8,6 +8,7 @@ pub mod segment;
 pub mod store;
 pub mod timing;
 pub mod types;
+pub mod wal;
 
 pub use embedded::EmbeddedLogStore;
 pub use error::{LogError, LogResult};

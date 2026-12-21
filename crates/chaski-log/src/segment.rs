@@ -66,6 +66,7 @@ struct Segment {
     max_timestamp_ns: i64,
     record_count: u64,
     size_bytes: u64,
+    allocated_bytes: u64,
     bytes_since_index: u64,
     seg_path: PathBuf,
     idx_path: PathBuf,
@@ -81,8 +82,11 @@ pub struct PartitionLog {
     options: SegmentOptions,
     segments: Vec<Segment>,
     active_file: Option<File>,
+    active_idx_file: Option<File>,
+    active_tix_file: Option<File>,
     next_sequence: u64,
     dirty_since_sync: bool,
+    wal_dirty: bool,
 }
 
 impl PartitionLog {
@@ -123,15 +127,23 @@ impl PartitionLog {
             segments.push(seg);
         }
 
-        let active_file = if let Some(last) = segments.last() {
+        let (active_file, active_idx_file, active_tix_file) = if let Some(last) = segments.last() {
             let mut f = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&last.seg_path)?;
-            f.seek(SeekFrom::End(0))?;
-            Some(f)
+            f.seek(SeekFrom::Start(last.size_bytes))?;
+            let idx_f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&last.idx_path)?;
+            let tix_f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&last.tix_path)?;
+            (Some(f), Some(idx_f), Some(tix_f))
         } else {
-            None
+            (None, None, None)
         };
 
         Ok(Self {
@@ -139,8 +151,11 @@ impl PartitionLog {
             options,
             segments,
             active_file,
+            active_idx_file,
+            active_tix_file,
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
+            wal_dirty: false,
         })
     }
 
@@ -211,6 +226,11 @@ impl PartitionLog {
             .last_mut()
             .ok_or_else(|| LogError::Corruption("missing active segment metadata".to_owned()))?;
 
+        let required_end = seg.size_bytes.saturating_add(batch_bytes);
+        if required_end > seg.allocated_bytes {
+            seg.allocated_bytes = required_end;
+        }
+
         let mut new_offset_entries = Vec::new();
         let mut new_time_entries = Vec::new();
 
@@ -251,25 +271,20 @@ impl PartitionLog {
         }
 
         if !new_offset_entries.is_empty() {
-            append_offset_index(&seg.idx_path, &new_offset_entries)?;
-            append_time_index(&seg.tix_path, &new_time_entries)?;
+            flush_index_entries(
+                self.active_idx_file.as_mut(),
+                self.active_tix_file.as_mut(),
+                &seg.idx_path,
+                &seg.tix_path,
+                &new_offset_entries,
+                &new_time_entries,
+            )?;
         }
 
         drop(append_timer);
         match fsync {
             FsyncPolicy::Always => {
-                {
-                    let _sync = crate::timing::FSYNC.start();
-                    // Keep the partition lock and synchronous completion semantics,
-                    // but let Tokio move unrelated tasks off this worker during fdatasync.
-                    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
-                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                    }) {
-                        tokio::task::block_in_place(|| file.sync_data())?;
-                    } else {
-                        file.sync_data()?;
-                    }
-                }
+                sync_data_blocking(file)?;
                 self.dirty_since_sync = false;
             }
             FsyncPolicy::Interval { .. } | FsyncPolicy::Os => {
@@ -282,6 +297,26 @@ impl PartitionLog {
             self.next_sequence = last_seq.saturating_add(1);
         }
 
+        Ok(last_seq)
+    }
+
+    /// Appends a batch of records that is durably protected by the cross-stream
+    /// Group Commit WAL. Writes to the active segment in page cache without marking
+    /// `dirty_since_sync` (avoiding redundant 10ms interval flushes), while marking
+    /// `wal_dirty` so WAL checkpoints and graceful shutdown sync the segment.
+    ///
+    /// # Errors
+    /// Returns [`LogError`] on I/O failure or oversized records.
+    pub fn append_batch_wal_backed(
+        &mut self,
+        raft_term: u64,
+        first_sequence: u64,
+        records: &[LogRecord],
+    ) -> LogResult<u64> {
+        let prev_dirty = self.dirty_since_sync;
+        let last_seq = self.append_batch(raft_term, first_sequence, FsyncPolicy::Os, records)?;
+        self.dirty_since_sync = prev_dirty;
+        self.wal_dirty = true;
         Ok(last_seq)
     }
 
@@ -298,6 +333,26 @@ impl PartitionLog {
                 file.sync_data()?;
             }
             self.dirty_since_sync = false;
+            self.wal_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Flushes any segment with either interval-dirty or WAL-backed writes (used
+    /// during WAL checkpointing and graceful shutdown).
+    ///
+    /// # Errors
+    /// Returns [`LogError::Io`] if `sync_data` fails.
+    pub fn sync_for_checkpoint(&mut self) -> LogResult<()> {
+        if (self.dirty_since_sync || self.wal_dirty)
+            && let Some(file) = self.active_file.as_ref()
+        {
+            {
+                let _sync = crate::timing::FSYNC.start();
+                file.sync_data()?;
+            }
+            self.dirty_since_sync = false;
+            self.wal_dirty = false;
         }
         Ok(())
     }
@@ -545,14 +600,20 @@ impl PartitionLog {
     }
 
     fn roll_segment(&mut self, base_sequence: u64, created_at_ns: i64) -> LogResult<()> {
-        if let Some(file) = self.active_file.as_ref()
-            && self.dirty_since_sync
+        if let (Some(file), Some(prev_seg)) = (self.active_file.as_ref(), self.segments.last_mut())
         {
-            {
-                let _sync = crate::timing::FSYNC.start();
-                file.sync_data()?;
+            if prev_seg.allocated_bytes > prev_seg.size_bytes {
+                file.set_len(prev_seg.size_bytes)?;
+                prev_seg.allocated_bytes = prev_seg.size_bytes;
+                self.dirty_since_sync = true;
             }
-            self.dirty_since_sync = false;
+            if self.dirty_since_sync {
+                {
+                    let _sync = crate::timing::FSYNC.start();
+                    file.sync_data()?;
+                }
+                self.dirty_since_sync = false;
+            }
         }
 
         let (seg_path, idx_path, tix_path) = segment_paths(&self.dir, base_sequence);
@@ -565,21 +626,28 @@ impl PartitionLog {
 
         let header = encode_segment_header(base_sequence, created_at_ns);
         file.write_all(&header)?;
-        {
-            let _sync = crate::timing::FSYNC.start();
-            file.sync_data()?;
-        }
+        let header_len = SEGMENT_HEADER_LEN as u64;
+        let allocated_bytes = header_len;
 
-        // Create empty index files.
-        File::create(&idx_path)?;
-        File::create(&tix_path)?;
+        // Create empty index files and keep append handles open.
+        let idx_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&idx_path)?;
+        let tix_file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&tix_path)?;
 
         let seg = Segment {
             last_sequence: base_sequence.saturating_sub(1),
             min_timestamp_ns: created_at_ns,
             max_timestamp_ns: created_at_ns,
             record_count: 0,
-            size_bytes: SEGMENT_HEADER_LEN as u64,
+            size_bytes: header_len,
+            allocated_bytes,
             bytes_since_index: 0,
             seg_path,
             idx_path,
@@ -590,6 +658,8 @@ impl PartitionLog {
 
         self.segments.push(seg);
         self.active_file = Some(file);
+        self.active_idx_file = Some(idx_file);
+        self.active_tix_file = Some(tix_file);
         Ok(())
     }
 }
@@ -731,6 +801,10 @@ fn read_next_record(file: &mut File) -> LogResult<Option<(StoredRecord, u64)>> {
         read_total += n;
     }
 
+    if prefix == [0u8; 8] {
+        return Ok(None);
+    }
+
     let body_len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
     let stored_crc = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
 
@@ -818,6 +892,7 @@ fn recover_segment(
     let mut time_index = Vec::new();
     let mut bytes_since_index = 0u64;
 
+    let mut allocated_bytes = file_len;
     while offset < file_len {
         match read_next_record(&mut file) {
             Ok(Some((rec, consumed))) => {
@@ -861,6 +936,7 @@ fn recover_segment(
                     "crash recovery: truncating torn trailing record"
                 );
                 file.set_len(last_valid_offset)?;
+                allocated_bytes = last_valid_offset;
                 {
                     let _sync = crate::timing::FSYNC.start();
                     file.sync_data()?;
@@ -888,6 +964,7 @@ fn recover_segment(
         max_timestamp_ns,
         record_count,
         size_bytes: last_valid_offset,
+        allocated_bytes,
         bytes_since_index,
         seg_path,
         idx_path,
@@ -921,8 +998,42 @@ fn lookup_sequence_by_time(index: &[TimeIndexEntry], target_ts_ns: i64) -> u64 {
     }
 }
 
-fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn sync_data_blocking(file: &File) -> LogResult<()> {
+    let _sync = crate::timing::FSYNC.start();
+    // Keep the partition lock and synchronous completion semantics,
+    // but let Tokio move unrelated tasks off this worker during fdatasync.
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| file.sync_data())?;
+    } else {
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+fn flush_index_entries(
+    idx_file: Option<&mut File>,
+    tix_file: Option<&mut File>,
+    idx_path: &Path,
+    tix_path: &Path,
+    offsets: &[OffsetIndexEntry],
+    times: &[TimeIndexEntry],
+) -> LogResult<()> {
+    if let Some(file) = idx_file {
+        write_offset_index(file, offsets)?;
+    } else {
+        append_offset_index(idx_path, offsets)?;
+    }
+    if let Some(file) = tix_file {
+        write_time_index(file, times)?;
+    } else {
+        append_time_index(tix_path, times)?;
+    }
+    Ok(())
+}
+
+fn write_offset_index(file: &mut File, entries: &[OffsetIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.sequence.to_le_bytes());
@@ -932,8 +1043,7 @@ fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<(
     Ok(())
 }
 
-fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn write_time_index(file: &mut File, entries: &[TimeIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.timestamp_ns.to_le_bytes());
@@ -941,6 +1051,16 @@ fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
     }
     file.write_all(&buf)?;
     Ok(())
+}
+
+fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    write_offset_index(&mut file, entries)
+}
+
+fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    write_time_index(&mut file, entries)
 }
 
 fn rewrite_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {

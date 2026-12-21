@@ -254,7 +254,7 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on I/O failure.
     pub async fn flush(&self) -> BrokerResult<()> {
-        self.log.sync_all_dirty().await?;
+        self.log.checkpoint_wal().await?;
         Ok(())
     }
 
@@ -635,6 +635,7 @@ impl Broker {
         if meta.config.encrypted {
             crate::sealed::validate(&mut event, &meta.stream_id)?;
         }
+        let explicit_id = !event.id.is_empty();
         normalize_envelope(&mut event);
         let message_id = event.id.clone();
 
@@ -643,59 +644,53 @@ impl Broker {
             self.validate_contract(&ns, stream, &mut event).await?;
         }
 
-        // Idempotent publish check with payload SHA-256 conflict guard.
-        let _guard = self.lock_message(&message_id).await;
-        let payload_sha256 = sha256_hex(&event.payload);
-        if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
-            if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
-                return Err(BrokerError::IdempotencyConflict {
+        // Idempotent publish check with payload SHA-256 conflict guard when the caller
+        // supplied an explicit message_id (auto-generated UUIDs cannot be retried by callers).
+        let _guard = if explicit_id {
+            Some(self.lock_message(&message_id).await)
+        } else {
+            None
+        };
+        let payload_sha256 = if explicit_id {
+            let hash = sha256_hex(&event.payload);
+            if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
+                if !existing.payload_sha256.is_empty() && existing.payload_sha256 != hash {
+                    return Err(BrokerError::IdempotencyConflict {
+                        message_id,
+                        expected_sha256: existing.payload_sha256,
+                        actual_sha256: hash,
+                    });
+                }
+                return Ok(PublishOutcome {
                     message_id,
-                    expected_sha256: existing.payload_sha256,
-                    actual_sha256: payload_sha256,
+                    partition: existing.partition,
+                    sequence: existing.sequence,
+                    timestamp_ns: existing.timestamp_ns,
+                    deduplicated: true,
                 });
             }
-            return Ok(PublishOutcome {
-                message_id,
-                partition: existing.partition,
-                sequence: existing.sequence,
-                timestamp_ns: existing.timestamp_ns,
-                deduplicated: true,
-            });
-        }
+            Some(hash)
+        } else {
+            None
+        };
 
         let current_ns = now_ns();
         let record = envelope_to_log_record(&event);
 
         // Delayed / scheduled delivery path.
         if event.deliver_at_ns > current_ns {
-            let delayed = DelayedRecord {
-                id: message_id.clone(),
-                namespace: ns,
-                stream: stream.to_owned(),
-                deliver_at_ns: event.deliver_at_ns,
-                key: record.key.to_vec(),
-                headers: record.headers.to_vec(),
-                payload: record.payload.to_vec(),
-                timestamp_ns: record.timestamp_ns,
-                ttl_ms: record.ttl_ms,
-            };
             let partition = self.select_partition(&event.partition_key, meta.config.partitions);
-            self.meta.schedule(
-                &delayed,
-                Some(&chaski_log::IdempotencyRecord {
-                    partition,
-                    sequence: 0,
-                    timestamp_ns: event.time_ns,
-                    payload_sha256,
-                }),
-            )?;
-            return Ok(PublishOutcome {
+            let delayed_hash = payload_sha256.unwrap_or_else(|| sha256_hex(&record.payload));
+            return self.schedule_delayed(
+                ns,
+                stream,
                 message_id,
                 partition,
-                sequence: 0,
-                timestamp_ns: event.time_ns,
-                deduplicated: false,
-            });
+                event.time_ns,
+                event.deliver_at_ns,
+                &record,
+                delayed_hash,
+            );
         }
 
         let partition = self.select_partition(&event.partition_key, meta.config.partitions);
@@ -704,18 +699,20 @@ impl Broker {
             .append(&id, partition, meta.config.fsync_policy, vec![record])
             .await?;
 
-        self.commits
-            .publish(
-                &id,
-                &message_id,
-                &chaski_log::IdempotencyRecord {
-                    partition,
-                    sequence: receipt.first_sequence,
-                    timestamp_ns: receipt.timestamp_ns,
-                    payload_sha256,
-                },
-            )
-            .await?;
+        if let Some(hash) = payload_sha256 {
+            self.commits
+                .publish(
+                    &id,
+                    &message_id,
+                    &chaski_log::IdempotencyRecord {
+                        partition,
+                        sequence: receipt.first_sequence,
+                        timestamp_ns: receipt.timestamp_ns,
+                        payload_sha256: hash,
+                    },
+                )
+                .await?;
+        }
 
         self.notify_stream(&id).await;
 
@@ -724,6 +721,47 @@ impl Broker {
             partition,
             sequence: receipt.first_sequence,
             timestamp_ns: receipt.timestamp_ns,
+            deduplicated: false,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_delayed(
+        &self,
+        namespace: String,
+        stream: &str,
+        message_id: String,
+        partition: u32,
+        time_ns: i64,
+        deliver_at_ns: i64,
+        record: &LogRecord,
+        payload_sha256: String,
+    ) -> BrokerResult<PublishOutcome> {
+        let delayed = DelayedRecord {
+            id: message_id.clone(),
+            namespace,
+            stream: stream.to_owned(),
+            deliver_at_ns,
+            key: record.key.to_vec(),
+            headers: record.headers.to_vec(),
+            payload: record.payload.to_vec(),
+            timestamp_ns: record.timestamp_ns,
+            ttl_ms: record.ttl_ms,
+        };
+        self.meta.schedule(
+            &delayed,
+            Some(&chaski_log::IdempotencyRecord {
+                partition,
+                sequence: 0,
+                timestamp_ns: time_ns,
+                payload_sha256,
+            }),
+        )?;
+        Ok(PublishOutcome {
+            message_id,
+            partition,
+            sequence: 0,
+            timestamp_ns: time_ns,
             deduplicated: false,
         })
     }

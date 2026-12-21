@@ -161,3 +161,34 @@ To test overload locally, export CHASKI_BIN pointing to the server and use
 with the generated bindings above. Both probes create disposable streams and
 require actual contention. A run in which all requests serialize cannot
 exercise the rejection path.
+
+### Cross-stream Group Commit WAL (`FsyncAlways`)
+
+Under concurrent `FsyncAlways` streams, independent per-segment `fdatasync()` calls
+previously serialized on NVMe flush barriers and ext4 metadata journal commits
+(5,152 `fdatasync()` calls for 4,800 measured cycles across 32 streams).
+
+`EmbeddedLogStore` now routes `FsyncAlways` appends through a dedicated `chaski-wal`
+writer thread backed by a single preallocated 8 MiB CRC32-protected `.group.wal`
+(auto-checkpointed at 7 MiB and on graceful shutdown, replayed idempotently on
+restart). Additionally, `Broker::publish` skips persisting to `IDEMPOTENCY_TABLE`
+when the caller did not supply an explicit `event.id`, and active `.idx`/`.tix`
+handles stay open instead of reopening every 4 KiB.
+
+Measured with `tools/bench_storage.py --size 1024 --count 150` (`FsyncAlways`,
+publish → subscribe → verify → ACK):
+
+| Drive & Build | Workers | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | `fsync` calls |
+|---|---:|---:|---:|---:|---:|---:|
+| NVMe 1 (Samsung 970 EVO Plus), before | 1 | 8.844 | 11.688 | 16.109 | 509.441 | 161 |
+| NVMe 1 (Samsung 970 EVO Plus), before | 8 | 20.526 | 26.135 | 28.706 | 31.246 | 1,288 |
+| NVMe 1 (Samsung 970 EVO Plus), before | 32 | 31.425 | 44.956 | 55.339 | 1,066.923 | 5,152 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 1 | **6.074** | **7.879** | **13.041** | 507.894* | 162 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 8 | **11.147** | **15.872** | **19.343** | **24.582** | 564 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 32 | **16.229** | **22.447** | **34.579** | **106.540** | 715 |
+| NVMe 2 (Viper VP4300L), **GroupWal** | 1 | **7.740** | **11.113** | **13.282** | **15.280** | 162 |
+| NVMe 2 (Viper VP4300L), **GroupWal** | 8 | **11.900** | **17.319** | **20.471** | 513.130* | 387 |
+| NVMe 2 (Viper VP4300L), **GroupWal** | 32 | **20.012** | **27.477** | **31.894** | **48.779** | 794 |
+
+\* Zero `fsync` calls exceeded 10 ms in the `GroupWal` runs; the rare ~500 ms single-sample
+max on cold databases came from a single `redb` `commit` transaction resize in `meta.redb`.
