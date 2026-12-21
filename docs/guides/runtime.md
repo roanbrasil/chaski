@@ -124,3 +124,17 @@ storage latency. Do not create a new metadata file or replace a live database.
 Confirm the original volume, readiness and a publish/consume/ACK canary before
 resuming. This read-only check cannot establish free space, successful fsync,
 replication quorum or end-to-end delivery. Monitor those independently.
+
+### Verify a candidate image before rollout
+
+With Docker and Python 3 installed, pull the candidate for the host architecture
+and run `python3 tools/check_container_restart.py IMAGE`. Use a trusted digest.
+The preview workflow runs this check on both native architectures before push.
+
+The test creates one temporary container per profile on a random loopback port.
+It waits for readiness, checks the active profile, publishes a uniquely identified
+event with synchronous persistence, kills its own container, restarts it with the
+same temporary volume and checks history for exactly one matching ID and payload.
+It removes each test container and anonymous volume. It never targets an existing
+broker. This is a crash recovery test, not a guarantee of exactly-once consumer
+side effects or compatibility with an existing production volume.

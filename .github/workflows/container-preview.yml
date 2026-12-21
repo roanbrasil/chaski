@@ -38,6 +38,7 @@ jobs:
             curl -fsS http://127.0.0.1:8090/admin/v1/overview | jq -e --arg p "$profile" '.profile == $p'
             docker rm -fv check
           done
+          python3 tools/check_container_restart.py "$tag"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
