@@ -131,6 +131,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    adaptive: std::sync::OnceLock<std::sync::Mutex<crate::pressure::Window>>,
     audit_acks: std::sync::atomic::AtomicBool,
     ingress: std::sync::OnceLock<tokio::sync::Semaphore>,
     metadata_path: std::path::PathBuf,
@@ -235,6 +236,7 @@ impl Broker {
         let broker = Arc::new(Self {
             audit_acks: std::sync::atomic::AtomicBool::new(false),
             ingress: std::sync::OnceLock::new(),
+            adaptive: std::sync::OnceLock::new(),
             metadata_path,
             #[cfg(unix)]
             metadata_identity,
@@ -1771,5 +1773,107 @@ impl Broker {
             return Err(BrokerError::InvalidArgument("ACK audit disabled".into()));
         }
         Ok(self.meta.ack_receipt(id, group, partition, sequence)?)
+    }
+}
+
+impl Broker {
+    /// Enable adaptive admission on top of an already configured hard limit before startup.
+    ///
+    /// # Errors
+    /// Rejects missing capacity, zero targets or duplicate configuration.
+    pub fn adapt_ingress(&self, target: Duration) -> BrokerResult<()> {
+        let max = self
+            .ingress
+            .get()
+            .map_or(0, tokio::sync::Semaphore::available_permits);
+        if max == 0 || target.is_zero() {
+            return Err(BrokerError::InvalidArgument(
+                "adaptive admission requires capacity and positive target".into(),
+            ));
+        }
+        self.adaptive
+            .set(std::sync::Mutex::new(crate::pressure::Window::new(
+                max, target,
+            )))
+            .map_err(|_| {
+                BrokerError::InvalidArgument("adaptive admission already configured".into())
+            })
+    }
+
+    /// Current adaptive concurrency and total refusals.
+    #[must_use]
+    pub fn admission_metrics(&self) -> Option<(usize, u64)> {
+        self.adaptive.get().map(|m| {
+            let w = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (w.limit, w.refused)
+        })
+    }
+
+    /// Acquire external publish capacity with optional feedback control.
+    ///
+    /// # Errors
+    /// Refuses excess publishers before append.
+    pub async fn admit_publish(
+        &self,
+    ) -> Result<crate::pressure::Admission<'_>, tokio::sync::TryAcquireError> {
+        let fixed = self.try_ingress().inspect_err(|_| {
+            if let Some(state) = self.adaptive.get() {
+                let mut w = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                w.refused = w.refused.saturating_add(1);
+            }
+        })?;
+        let mut guard = if let Some(state) = self.adaptive.get() {
+            crate::pressure::reserve(state).await?
+        } else {
+            crate::pressure::Admission {
+                fixed: None,
+                adaptive: None,
+            }
+        };
+        guard.fixed = fixed;
+        Ok(guard)
+    }
+}
+
+impl Broker {
+    /// Start a single background scanner for explicitly time-limited ACK evidence.
+    ///
+    /// # Errors
+    /// Requires enabled ACK logging and a positive duration representable in nanoseconds.
+    pub fn start_ack_retention(&self, retention: Duration) -> BrokerResult<()> {
+        let age = i64::try_from(retention.as_nanos())
+            .map_err(|_| BrokerError::InvalidArgument("ACK retention too large".into()))?;
+        if age == 0 || !self.audit_acks.load(Ordering::Acquire) {
+            return Err(BrokerError::InvalidArgument(
+                "positive retention requires CHASKI_AUDIT_ACKS=true".into(),
+            ));
+        }
+        let weak = Arc::downgrade(&self.meta);
+        tokio::spawn(async move {
+            let mut cursor = None;
+            loop {
+                let pause = if cursor.is_some() {
+                    Duration::from_millis(50)
+                } else {
+                    retention.min(Duration::from_secs(60))
+                };
+                tokio::time::sleep(pause).await;
+                let Some(store) = weak.upgrade() else { break };
+                let result = tokio::task::spawn_blocking(move || {
+                    store.expire_ack_page(now_ns().saturating_sub(age), cursor.as_deref())
+                })
+                .await;
+                match result {
+                    Ok(Ok(next)) => cursor = next,
+                    err => {
+                        warn!(?err, "ACK retention scan failed");
+                        cursor = None;
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 }

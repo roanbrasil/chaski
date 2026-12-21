@@ -99,5 +99,9 @@ async fn ack_receipt_is_atomic_scoped_and_survives_reopen() {
     drop(db);
     let db = MetaStore::open(&path).unwrap();
     assert_eq!(db.ack_receipt(&id, "g", 0, 42).unwrap(), Some(first));
+    db.expire_ack_page(2, None).unwrap();
+    assert!(db.ack_receipt(&id, "g", 0, 42).unwrap().is_some());
+    db.expire_ack_page(5, None).unwrap();
+    assert!(db.ack_receipt(&id, "g", 0, 42).unwrap().is_none());
     assert_eq!(db.list_in_flight(&stream, "g").unwrap(), vec![]);
 }

@@ -93,3 +93,47 @@ impl MetaStore {
         Ok(true)
     }
 }
+
+impl MetaStore {
+    /// Scan at most 512 receipts, removing only those older than the cutoff.
+    /// Return the last scanned key for pagination, or None at the end of the index.
+    ///
+    /// # Errors
+    /// Reading, decoding or removing records may fail. Invalid timestamps abort the page.
+    pub fn expire_ack_page(&self, cutoff: i64, after: Option<&str>) -> LogResult<Option<String>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        let mut next = None;
+        {
+            let mut table = tx.open_table(ACKS).map_err(meta_error)?;
+            let mut expired = Vec::new();
+            let mut count = 0;
+            for row in table
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .map_err(meta_error)?
+                .take(512)
+            {
+                let (key, value) = row.map_err(meta_error)?;
+                let raw: serde_json::Value = serde_json::from_str(value.value())?;
+                let timestamp = raw["received_at_ns"]
+                    .as_i64()
+                    .ok_or_else(|| meta_error("invalid ACK timestamp"))?;
+                if timestamp < cutoff {
+                    expired.push(key.value().to_owned());
+                }
+                count += 1;
+                if count == 512 {
+                    next = Some(key.value().to_owned());
+                }
+            }
+            if expired.is_empty() {
+                return Ok(next);
+            }
+            for key in expired {
+                table.remove(key.as_str()).map_err(meta_error)?;
+            }
+        }
+        tx.commit().map_err(meta_error)?;
+        Ok(next)
+    }
+}

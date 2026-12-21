@@ -10,18 +10,18 @@ use tokio::sync::Mutex;
 pub(crate) const MATCHER: &str = "hash-cosine-256-v1";
 const _: () = assert!(DEFAULT_VECTOR_DIM == 256);
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preview {
-    namespace: String,
-    stream_id: String,
-    contract_version: String,
+    pub(crate) namespace: String,
+    pub(crate) stream_id: String,
+    pub(crate) contract_version: String,
     intent: String,
     attributes: BTreeMap<String, String>,
     subscriptions: Vec<Subscription>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Subscription {
     agent_id: String,
@@ -40,8 +40,8 @@ pub(crate) struct PreviewCache {
 #[derive(Serialize)]
 pub(crate) struct Decision {
     dry_run: bool,
-    cache_hit: bool,
-    candidates: Vec<String>,
+    pub(crate) cache_hit: bool,
+    pub(crate) candidates: Vec<String>,
 }
 
 impl PreviewCache {

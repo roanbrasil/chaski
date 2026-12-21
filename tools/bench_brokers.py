@@ -100,6 +100,70 @@ async def streams(name):
     return send, receive, conn.aclose
 
 
+async def kafka(name):
+    from confluent_kafka import Consumer, Producer, TopicPartition
+    from confluent_kafka.admin import AdminClient, NewTopic
+
+    cfg = {"bootstrap.servers": "127.0.0.1:9092"}
+    topic = NewTopic(name, 1, 1, config={"flush.messages": "1"})
+    admin = AdminClient(cfg)
+    admin.create_topics([topic])[name].result(timeout=30)
+    producer = Producer({**cfg, "acks": "all", "linger.ms": 0})
+    consumer = Consumer(
+        {**cfg, "group.id": name, "enable.auto.commit": False, "fetch.wait.max.ms": 5}
+    )
+    consumer.assign([TopicPartition(name, 0, 0)])
+
+    async def send(data):
+        errors = []
+        producer.produce(name, data, on_delivery=lambda err, _: errors.append(err))
+        if producer.flush(10) or errors != [None]:
+            raise RuntimeError(errors)
+
+    async def receive():
+        msg = consumer.poll(10)
+        if msg is None or msg.error():
+            raise RuntimeError("Kafka poll failed")
+
+        async def ack():
+            for partition in consumer.commit(message=msg, asynchronous=False):
+                if partition.error:
+                    raise RuntimeError(partition.error)
+
+        return msg.value(), ack
+
+    async def close():
+        consumer.close()
+
+    return send, receive, close
+
+
+async def pulsar_standalone(name):
+    import pulsar
+
+    client = pulsar.Client("pulsar://127.0.0.1:6650")
+    producer = client.create_producer(name, batching_enabled=False)
+    consumer = client.subscribe(
+        name, name, initial_position=pulsar.InitialPosition.Earliest
+    )
+
+    async def send(data):
+        producer.send(data)
+
+    async def receive():
+        msg = consumer.receive(timeout_millis=10000)
+
+        async def ack():
+            consumer.acknowledge(msg)
+
+        return msg.data(), ack
+
+    async def close():
+        client.close()
+
+    return send, receive, close
+
+
 async def bench(adapter, n, size):
     send, receive, close = await adapter("b" + uuid4().hex)
     times = []
@@ -142,8 +206,11 @@ async def bench(adapter, n, size):
 
 
 async def main():
+    adapters = (chaski, jetstream, streams)
+    if os.getenv("CHASKI_BENCH_EXTENDED") == "1":
+        adapters = (chaski, jetstream, kafka, pulsar_standalone)
     for size in (1024, 262144):
-        for adapter in (chaski, jetstream, streams):
+        for adapter in adapters:
             await asyncio.wait_for(
                 bench(adapter, int(os.getenv("CHASKI_BENCH_N", "300")), size),
                 timeout=180,

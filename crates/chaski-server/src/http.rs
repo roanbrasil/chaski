@@ -633,7 +633,7 @@ async fn publish_event(
             .map_err(|err| HttpError(err).into_response())?;
     }
     let result = {
-        let _slot = state.broker.try_ingress().map_err(|_| {
+        let _slot = state.broker.admit_publish().await.map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error":"publish capacity reached"})),

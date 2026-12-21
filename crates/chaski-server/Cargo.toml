@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+tower = {version = "0.5", features=["util"]}
 base64.workspace = true
 ed25519-compact.workspace = true
 sha2.workspace = true

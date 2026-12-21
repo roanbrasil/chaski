@@ -441,6 +441,13 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/admin/v1/agents/subscriptions/deliver",
+            "post",
+            "Agents, Tasks & HITL",
+            "Deliver an authorized, journaled semantic decision when native routing is enabled",
+            "200",
+        ),
+        (
             "/admin/v1/agents/subscriptions/preview",
             "post",
             "Agents, Tasks & HITL",
@@ -1234,6 +1241,12 @@ async fn openapi_spec() -> Json<Value> {
     }}));
     if let Some(route) = paths.get_mut("/v1/namespaces/{ns}/streams/{stream}/events") {
         route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Retry with backoff and the same event ID."});
+    }
+    if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/deliver") {
+        let op = &mut route["post"];
+        op["requestBody"] = json!({"required":true,"content":{"application/json":{"schema":{"type":"object","required":["request","event_id","event_type","payload","routes","tokens"],"properties":{"request":{"type":"object"},"event_id":{"type":"string"},"event_type":{"type":"string"},"payload":{},"routes":{"type":"object","additionalProperties":{"type":"string"}},"tokens":{"type":"object","writeOnly":true,"additionalProperties":{"type":"string"}}}}}}});
+        op["responses"]["409"] =
+            json!({"description":"Conflicting decision or changed destination"});
     }
     if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/preview") {
         let op = &mut route["post"];

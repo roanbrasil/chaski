@@ -3,6 +3,7 @@
 //! Plugs directly into Chaski's [`LogStore`] and [`Sequencer`] traits so multi-node Raft
 //! replication is additive without rewriting upper broker layers.
 
+mod durable;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -360,6 +361,8 @@ pub struct RaftNode {
     store: Arc<EmbeddedLogStore>,
     transport: Arc<dyn RaftTransport>,
     state: Mutex<RaftState>,
+    journal: Option<redb::Database>,
+    faulted: std::sync::atomic::AtomicBool,
     current_term_atomic: AtomicU64,
 }
 
@@ -393,6 +396,8 @@ impl RaftNode {
                 match_index: HashMap::new(),
                 applied_receipts: HashMap::new(),
             }),
+            journal: None,
+            faulted: false.into(),
             current_term_atomic: AtomicU64::new(0),
         }
     }
@@ -446,6 +451,9 @@ impl RaftNode {
             st.leader_id = None;
             self.current_term_atomic
                 .store(st.current_term, Ordering::Relaxed);
+            if self.persist(&st, None).is_err() {
+                return false;
+            }
             (st.current_term, st.last_log_index(), st.last_log_term())
         };
 
@@ -469,6 +477,7 @@ impl RaftNode {
                         st.leader_id = None;
                         self.current_term_atomic
                             .store(st.current_term, Ordering::Relaxed);
+                        self.persist(&st, None).ok();
                     }
                     return false;
                 }
@@ -521,17 +530,13 @@ impl RaftNode {
             || (req.last_log_term == my_last_term && req.last_log_index >= my_last_idx);
 
         let can_vote = st.voted_for.is_none() || st.voted_for == Some(req.candidate_id);
-        if can_vote && log_up_to_date {
+        let grant = can_vote && log_up_to_date;
+        if grant {
             st.voted_for = Some(req.candidate_id);
-            RequestVoteResponse {
-                term: st.current_term,
-                vote_granted: true,
-            }
-        } else {
-            RequestVoteResponse {
-                term: st.current_term,
-                vote_granted: false,
-            }
+        }
+        RequestVoteResponse {
+            term: st.current_term,
+            vote_granted: self.persist(&st, None).is_ok() && grant,
         }
     }
 
@@ -547,52 +552,60 @@ impl RaftNode {
             };
         }
 
-        if req.term > st.current_term || st.role != RaftRole::Follower {
+        let reject = AppendEntriesResponse {
+            term: req.term,
+            success: false,
+            match_index: st.last_log_index(),
+        };
+        if req.term > st.current_term {
             st.current_term = req.term;
-            st.role = RaftRole::Follower;
             st.voted_for = None;
-            self.current_term_atomic
-                .store(st.current_term, Ordering::Relaxed);
-        }
-        st.leader_id = Some(req.leader_id);
-
-        // Log consistency check at `prev_log_index`.
-        if st.term_at(req.prev_log_index) != Some(req.prev_log_term) {
-            return AppendEntriesResponse {
-                term: st.current_term,
-                success: false,
-                match_index: st.last_log_index(),
-            };
-        }
-
-        // Append new entries (truncating any conflicting suffix).
-        for entry in req.entries {
-            let pos = usize::try_from(entry.index.saturating_sub(1)).unwrap_or(usize::MAX);
-            if let Some(existing) = st.log.get(pos) {
-                if existing.term != entry.term {
-                    st.log.truncate(pos);
-                    st.log.push(entry);
-                }
-            } else {
-                st.log.push(entry);
+            self.current_term_atomic.store(req.term, Ordering::Relaxed);
+            if self.persist(&st, None).is_err() {
+                return reject;
             }
         }
-
-        if req.leader_commit > st.commit_index {
-            st.commit_index = req.leader_commit.min(st.last_log_index());
+        st.role = RaftRole::Follower;
+        st.leader_id = Some(req.leader_id);
+        if self.faulted.load(Ordering::Acquire)
+            || st.term_at(req.prev_log_index) != Some(req.prev_log_term)
+        {
+            return reject;
         }
-
-        let to_apply = Self::collect_unapplied(&st);
-        let match_index = st.last_log_index();
-        let term = st.current_term;
-        drop(st);
-
-        self.apply_entries(to_apply).await;
-
+        let mut matched = req.prev_log_index;
+        let mut dirty = None;
+        for entry in &req.entries {
+            matched += 1;
+            if entry.index != matched || entry.term > req.term {
+                return reject;
+            }
+            if st.term_at(matched) != Some(entry.term) {
+                if matched <= st.commit_index {
+                    return reject;
+                }
+                dirty.get_or_insert(matched);
+            }
+        }
+        if let Some(first) = dirty {
+            st.log
+                .truncate(usize::try_from(first - 1).unwrap_or(usize::MAX));
+            st.log
+                .extend(req.entries.into_iter().filter(|e| e.index >= first));
+        }
+        let commit = req.leader_commit.min(matched);
+        if dirty.is_some() || commit > st.commit_index {
+            st.commit_index = st.commit_index.max(commit);
+            if self.persist(&st, dirty).is_err() {
+                return reject;
+            }
+        }
+        if self.apply_entries(&mut st).await.is_err() {
+            return reject;
+        }
         AppendEntriesResponse {
-            term,
+            term: req.term,
             success: true,
-            match_index,
+            match_index: matched,
         }
     }
 
@@ -628,6 +641,7 @@ impl RaftNode {
                     records,
                 },
             });
+            self.persist(&st, Some(idx))?;
             (idx, term)
         };
 
@@ -638,15 +652,19 @@ impl RaftNode {
         }
 
         // Advance commit index and apply locally.
-        let to_apply = {
+        {
             let mut st = self.state.lock().await;
+            if st.current_term != term || st.role != RaftRole::Leader {
+                return Err(LogError::NotLeader {
+                    leader_id: st.leader_id,
+                });
+            }
             if entry_index > st.commit_index {
                 st.commit_index = entry_index;
+                self.persist(&st, None)?;
             }
-            Self::collect_unapplied(&st)
-        };
-        self.apply_entries(to_apply).await;
-
+            self.apply_entries(&mut st).await?;
+        }
         // Propagate updated `leader_commit` so followers apply immediately too.
         let _ = self.replicate_to_peers(term).await;
 
@@ -726,6 +744,7 @@ impl RaftNode {
                         st.leader_id = None;
                         self.current_term_atomic
                             .store(st.current_term, Ordering::Relaxed);
+                        self.persist(&st, None).ok();
                     }
                     return Err(LogError::NotLeader { leader_id: None });
                 }
@@ -759,23 +778,22 @@ impl RaftNode {
         out
     }
 
-    async fn apply_entries(&self, entries: Vec<RaftEntry>) {
-        for entry in entries {
+    async fn apply_entries(&self, st: &mut RaftState) -> LogResult<()> {
+        for entry in Self::collect_unapplied(st) {
             let RaftCommand::AppendBatch {
                 stream,
                 partition,
                 fsync,
                 records,
             } = entry.command;
-            let batch: Vec<LogRecord> = records.iter().map(LogRecord::from).collect();
-            if let Ok(receipt) = self.store.append(&stream, partition, fsync, batch).await {
-                let mut st = self.state.lock().await;
-                if entry.index > st.last_applied {
-                    st.last_applied = entry.index;
-                }
-                st.applied_receipts.insert(entry.index, receipt);
-            }
+            let batch = records.iter().map(LogRecord::from).collect();
+            self.faulted.store(true, Ordering::Release);
+            let receipt = self.store.append(&stream, partition, fsync, batch).await?;
+            self.faulted.store(false, Ordering::Release);
+            st.last_applied = entry.index;
+            st.applied_receipts.insert(entry.index, receipt);
         }
+        Ok(())
     }
 }
 
