@@ -20,6 +20,8 @@ const IDEMPOTENCY_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new(
 const CURSORS_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("cursors");
 const IN_FLIGHT_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("in_flight");
 const DELAYED_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("delayed");
+const PREALLOC_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("_prealloc");
+const META_PREALLOC_BYTES: usize = 2 * 1024 * 1024;
 
 /// ACID embedded metadata store (`meta.redb`).
 #[derive(Debug)]
@@ -36,7 +38,36 @@ impl MetaStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::create(path).map_err(|e| LogError::Meta(e.to_string()))?;
+        let was_small =
+            std::fs::metadata(path).map_or(true, |m| m.len() < META_PREALLOC_BYTES as u64);
+        let db = {
+            let mut last_err = None;
+            let mut opened = None;
+            for attempt in 0..30 {
+                match Database::builder()
+                    .set_cache_size(32 * 1024 * 1024)
+                    .create(path)
+                {
+                    Ok(db) => {
+                        opened = Some(db);
+                        break;
+                    }
+                    Err(redb::DatabaseError::DatabaseAlreadyOpen) if attempt < 29 => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            opened.ok_or_else(|| {
+                LogError::Meta(last_err.map_or_else(
+                    || "Database already open. Cannot acquire lock.".to_owned(),
+                    |e| e.to_string(),
+                ))
+            })?
+        };
 
         // Ensure all tables exist.
         let write_txn = db
@@ -70,15 +101,49 @@ impl MetaStore {
             let _ = write_txn
                 .open_table(DELAYED_TABLE)
                 .map_err(|e| LogError::Meta(e.to_string()))?;
+            if was_small {
+                // Materialize an initial ~4 MiB file region on fresh databases so early
+                // Dispatch/Ack commits reuse allocated pages without ext4 file-growth stalls.
+                let slab = vec![0u8; META_PREALLOC_BYTES];
+                write_txn
+                    .open_table(PREALLOC_TABLE)
+                    .map_err(meta_error)?
+                    .insert("slab", slab.as_slice())
+                    .map_err(meta_error)?;
+            }
         }
         write_txn
             .commit()
             .map_err(|e| LogError::Meta(e.to_string()))?;
 
+        if was_small {
+            let free_txn = db.begin_write().map_err(meta_error)?;
+            {
+                let _ = free_txn
+                    .open_table(PREALLOC_TABLE)
+                    .map_err(meta_error)?
+                    .remove("slab")
+                    .map_err(meta_error)?;
+            }
+            free_txn.commit().map_err(meta_error)?;
+        }
+
         Ok(Self { db })
     }
 
     // --- Streams ---
+
+    /// Persists a stream configuration if it does not already exist (idempotent,
+    /// used when applying replicated `CreateStream` commands on Raft followers).
+    ///
+    /// # Errors
+    /// Returns [`LogError::Meta`] on storage failure.
+    pub fn ensure_stream(&self, config: StreamConfig, created_at_ns: i64) -> LogResult<()> {
+        match self.create_stream(config, created_at_ns) {
+            Ok(_) | Err(LogError::StreamAlreadyExists { .. }) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
 
     /// Persists a new stream configuration. Fails if the stream already exists.
     ///

@@ -244,7 +244,7 @@ async fn create_stream(
         cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
     }
 
-    let summary = state.broker.create_stream(cfg)?;
+    let summary = state.broker.create_stream_replicated(cfg).await?;
     Ok((
         StatusCode::CREATED,
         Json(StreamInfoJson {

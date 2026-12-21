@@ -183,12 +183,13 @@ publish → subscribe → verify → ACK):
 | NVMe 1 (Samsung 970 EVO Plus), before | 1 | 8.844 | 11.688 | 16.109 | 509.441 | 161 |
 | NVMe 1 (Samsung 970 EVO Plus), before | 8 | 20.526 | 26.135 | 28.706 | 31.246 | 1,288 |
 | NVMe 1 (Samsung 970 EVO Plus), before | 32 | 31.425 | 44.956 | 55.339 | 1,066.923 | 5,152 |
-| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 1 | **6.074** | **7.879** | **13.041** | 507.894* | 162 |
-| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 8 | **11.147** | **15.872** | **19.343** | **24.582** | 564 |
-| NVMe 1 (Samsung 970 EVO Plus), **GroupWal** | 32 | **16.229** | **22.447** | **34.579** | **106.540** | 715 |
-| NVMe 2 (Viper VP4300L), **GroupWal** | 1 | **7.740** | **11.113** | **13.282** | **15.280** | 162 |
-| NVMe 2 (Viper VP4300L), **GroupWal** | 8 | **11.900** | **17.319** | **20.471** | 513.130* | 387 |
-| NVMe 2 (Viper VP4300L), **GroupWal** | 32 | **20.012** | **27.477** | **31.894** | **48.779** | 794 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal + pre-sized meta.redb** | 1 | **6.161** | **8.365** | **9.983** | **10.469** | 162 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal + pre-sized meta.redb** | 8 | **11.671** | **16.934** | **18.219** | **19.605** | 564 |
+| NVMe 1 (Samsung 970 EVO Plus), **GroupWal + pre-sized meta.redb** | 32 | **19.556** | **25.853** | **30.751** | **43.239** | 715 |
+| NVMe 2 (Viper VP4300L), **GroupWal + pre-sized meta.redb** | 8 | **16.564** | **23.472** | **27.361** | **35.641** | 387 |
+| NVMe 2 (Viper VP4300L), **GroupWal + pre-sized meta.redb** | 32 | **21.626** | **31.438** | **37.623** | **48.848** | 794 |
 
-\* Zero `fsync` calls exceeded 10 ms in the `GroupWal` runs; the rare ~500 ms single-sample
-max on cold databases came from a single `redb` `commit` transaction resize in `meta.redb`.
+Pre-allocating an initial ~4 MiB slab on fresh `meta.redb` creation (plus a 32 MiB
+`redb` page cache) eliminated cold file-growth stalls during live `Dispatch`/`Ack`
+commits on NVMe 1 (`max = 10.47 ms / 19.61 ms / 43.24 ms` across 1/8/32 workers) and
+kept 32-worker `max` at `48.85 ms` on NVMe 2 (down from 1.5 s spikes).

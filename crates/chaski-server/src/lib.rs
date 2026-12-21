@@ -155,7 +155,36 @@ pub async fn spawn_server_with_cluster<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let broker = Broker::open(&config.data_dir)?;
+    let (broker, raft_node, raft_transport) = if cluster.peers.is_empty() {
+        let broker = Broker::open(&config.data_dir)?;
+        let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
+        let node = Arc::new(RaftNode::new(
+            cluster.node_id,
+            Vec::new(),
+            raft_store,
+            Arc::new(SingleNodeTransport),
+        ));
+        if cluster.auto_elect_standalone {
+            let _ = node.start_election().await;
+        }
+        (broker, node, None)
+    } else {
+        // Multi-node cluster mode: share one EmbeddedLogStore between RaftNode and Broker
+        // so every HTTP/gRPC publish and stream creation replicates through Raft quorum
+        // directly into every node's `<data_dir>/streams/` and `meta.redb`.
+        let local_log = Arc::new(EmbeddedLogStore::open(&config.data_dir)?);
+        let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
+        let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
+        let node = Arc::new(RaftNode::new_persistent(
+            cluster.node_id,
+            peer_ids,
+            Arc::clone(&local_log),
+            transport.clone(),
+            config.data_dir.join("raft_state.json"),
+        ));
+        let broker = Broker::open_with_raft(&config.data_dir, local_log, &node, false)?;
+        (broker, node, Some(transport))
+    };
     configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
@@ -206,29 +235,6 @@ where
         false,
         &config.data_dir.join("security.redb"),
     )?);
-    let raft_store = Arc::new(EmbeddedLogStore::open(config.data_dir.join("raft"))?);
-    let (raft_node, raft_transport) = if cluster.peers.is_empty() {
-        let node = Arc::new(RaftNode::new(
-            cluster.node_id,
-            Vec::new(),
-            raft_store,
-            Arc::new(SingleNodeTransport),
-        ));
-        if cluster.auto_elect_standalone {
-            let _ = node.start_election().await;
-        }
-        (node, None)
-    } else {
-        let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
-        let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
-        let node = Arc::new(RaftNode::new(
-            cluster.node_id,
-            peer_ids,
-            raft_store,
-            transport.clone(),
-        ));
-        (node, Some(transport))
-    };
 
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
     let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));

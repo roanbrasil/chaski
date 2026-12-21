@@ -4,6 +4,7 @@
 //! replication is additive without rewriting upper broker layers.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -11,12 +12,14 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
+use tokio::task::JoinSet;
 
 use crate::embedded::EmbeddedLogStore;
 use crate::error::{LogError, LogResult};
 use crate::store::{LogStore, Sequencer};
 use crate::types::{
-    AppendReceipt, CompactionStats, FsyncPolicy, LogRecord, PartitionStats, StoredRecord, StreamId,
+    AppendReceipt, CompactionStats, FsyncPolicy, LogRecord, PartitionStats, StoredRecord,
+    StreamConfig, StreamId,
 };
 
 /// Unique Raft cluster node identifier.
@@ -79,7 +82,8 @@ impl From<&ReplicatedRecord> for LogRecord {
     }
 }
 
-/// Replicated command applied deterministically to every node's [`EmbeddedLogStore`].
+/// Replicated command applied deterministically to every node's [`EmbeddedLogStore`]
+/// and upper broker metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RaftCommand {
     /// Append a batch of records to `(stream, partition)`.
@@ -92,6 +96,13 @@ pub enum RaftCommand {
         fsync: FsyncPolicy,
         /// Records to append.
         records: Vec<ReplicatedRecord>,
+    },
+    /// Replicate stream creation metadata so followers can serve reads & consumers immediately.
+    CreateStream {
+        /// Stream configuration.
+        config: StreamConfig,
+        /// Creation timestamp in nanoseconds.
+        created_at_ns: i64,
     },
 }
 
@@ -352,8 +363,18 @@ impl RaftState {
     }
 }
 
+type ApplyHook = Arc<dyn Fn(&RaftCommand) + Send + Sync>;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedRaftState {
+    current_term: u64,
+    voted_for: Option<NodeId>,
+    log: Vec<RaftEntry>,
+    commit_index: u64,
+    last_applied: u64,
+}
+
 /// Single Raft consensus node managing replication onto its local [`EmbeddedLogStore`].
-#[derive(Debug)]
 pub struct RaftNode {
     node_id: NodeId,
     peers: Vec<NodeId>,
@@ -361,6 +382,18 @@ pub struct RaftNode {
     transport: Arc<dyn RaftTransport>,
     state: Mutex<RaftState>,
     current_term_atomic: AtomicU64,
+    state_path: Option<PathBuf>,
+    on_apply: StdMutex<Option<ApplyHook>>,
+}
+
+impl std::fmt::Debug for RaftNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RaftNode")
+            .field("node_id", &self.node_id)
+            .field("peers", &self.peers)
+            .field("state_path", &self.state_path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RaftNode {
@@ -372,9 +405,50 @@ impl RaftNode {
         store: Arc<EmbeddedLogStore>,
         transport: Arc<dyn RaftTransport>,
     ) -> Self {
+        Self::build(node_id, peers, store, transport, None)
+    }
+
+    /// Creates a Raft node that persists `(current_term, voted_for, log, commit_index, last_applied)`
+    /// atomically to `state_path` and restores it on restart.
+    #[must_use]
+    pub fn new_persistent(
+        node_id: NodeId,
+        peers: Vec<NodeId>,
+        store: Arc<EmbeddedLogStore>,
+        transport: Arc<dyn RaftTransport>,
+        state_path: PathBuf,
+    ) -> Self {
+        Self::build(node_id, peers, store, transport, Some(state_path))
+    }
+
+    fn build(
+        node_id: NodeId,
+        peers: Vec<NodeId>,
+        store: Arc<EmbeddedLogStore>,
+        transport: Arc<dyn RaftTransport>,
+        state_path: Option<PathBuf>,
+    ) -> Self {
         let mut sorted_peers: Vec<NodeId> = peers.into_iter().filter(|&p| p != node_id).collect();
         sorted_peers.sort_unstable();
         sorted_peers.dedup();
+
+        let restored = state_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<PersistedRaftState>(&bytes).ok());
+
+        let (current_term, voted_for, log, commit_index, last_applied) = restored.map_or_else(
+            || (0, None, Vec::new(), 0, 0),
+            |p| {
+                (
+                    p.current_term,
+                    p.voted_for,
+                    p.log,
+                    p.commit_index,
+                    p.last_applied,
+                )
+            },
+        );
 
         Self {
             node_id,
@@ -382,18 +456,52 @@ impl RaftNode {
             store,
             transport,
             state: Mutex::new(RaftState {
-                current_term: 0,
-                voted_for: None,
+                current_term,
+                voted_for,
                 role: RaftRole::Follower,
                 leader_id: None,
-                log: Vec::new(),
-                commit_index: 0,
-                last_applied: 0,
+                log,
+                commit_index,
+                last_applied,
                 next_index: HashMap::new(),
                 match_index: HashMap::new(),
                 applied_receipts: HashMap::new(),
             }),
-            current_term_atomic: AtomicU64::new(0),
+            current_term_atomic: AtomicU64::new(current_term),
+            state_path,
+            on_apply: StdMutex::new(None),
+        }
+    }
+
+    /// Registers a post-apply hook invoked on both leader and followers whenever a
+    /// committed [`RaftCommand`] is applied locally.
+    pub fn set_on_apply(&self, hook: ApplyHook) {
+        let mut guard = self
+            .on_apply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(hook);
+    }
+
+    fn persist_state(&self, st: &RaftState) {
+        let Some(path) = self.state_path.as_ref() else {
+            return;
+        };
+        let snapshot = PersistedRaftState {
+            current_term: st.current_term,
+            voted_for: st.voted_for,
+            log: st.log.clone(),
+            commit_index: st.commit_index,
+            last_applied: st.last_applied,
+        };
+        if let Ok(encoded) = serde_json::to_vec(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&tmp, &encoded).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
         }
     }
 
@@ -585,6 +693,7 @@ impl RaftNode {
         let to_apply = Self::collect_unapplied(&st);
         let match_index = st.last_log_index();
         let term = st.current_term;
+        self.persist_state(&st);
         drop(st);
 
         self.apply_entries(to_apply).await;
@@ -594,6 +703,58 @@ impl RaftNode {
             success: true,
             match_index,
         }
+    }
+
+    /// Proposes a replicated stream creation through Raft quorum consensus.
+    ///
+    /// # Errors
+    /// Returns [`LogError::NotLeader`] if this node is not leader, or [`LogError::NoQuorum`]
+    /// if a majority of peers cannot be reached.
+    pub async fn propose_create_stream(
+        &self,
+        config: StreamConfig,
+        created_at_ns: i64,
+    ) -> LogResult<()> {
+        let (entry_index, term) = {
+            let mut st = self.state.lock().await;
+            if st.role != RaftRole::Leader {
+                return Err(LogError::NotLeader {
+                    leader_id: st.leader_id,
+                });
+            }
+            let idx = st.last_log_index() + 1;
+            let term = st.current_term;
+            st.log.push(RaftEntry {
+                index: idx,
+                term,
+                command: RaftCommand::CreateStream {
+                    config,
+                    created_at_ns,
+                },
+            });
+            self.persist_state(&st);
+            (idx, term)
+        };
+
+        let acks = self.replicate_to_peers(term).await?;
+        let needed = self.quorum_size();
+        if acks < needed {
+            return Err(LogError::NoQuorum { acks, needed });
+        }
+
+        let to_apply = {
+            let mut st = self.state.lock().await;
+            if entry_index > st.commit_index {
+                st.commit_index = entry_index;
+            }
+            self.persist_state(&st);
+            Self::collect_unapplied(&st)
+        };
+        self.apply_entries(to_apply).await;
+
+        // Propagate updated `leader_commit` so followers apply immediately too.
+        let _ = self.replicate_to_peers(term).await;
+        Ok(())
     }
 
     /// Proposes a durable append batch through Raft quorum consensus.
@@ -643,6 +804,7 @@ impl RaftNode {
             if entry_index > st.commit_index {
                 st.commit_index = entry_index;
             }
+            self.persist_state(&st);
             Self::collect_unapplied(&st)
         };
         self.apply_entries(to_apply).await;
@@ -681,55 +843,103 @@ impl RaftNode {
         self.replicate_to_peers(term).await
     }
 
+    fn build_append_request(
+        &self,
+        st: &RaftState,
+        peer: NodeId,
+        expected_term: u64,
+    ) -> LogResult<AppendEntriesRequest> {
+        if st.role != RaftRole::Leader || st.current_term != expected_term {
+            return Err(LogError::NotLeader {
+                leader_id: st.leader_id,
+            });
+        }
+        let next_idx = *st.next_index.get(&peer).unwrap_or(&1);
+        let prev_idx = next_idx.saturating_sub(1);
+        let prev_term = st.term_at(prev_idx).unwrap_or(0);
+        let start_pos = usize::try_from(prev_idx).unwrap_or(0);
+        let entries = if start_pos < st.log.len() {
+            st.log[start_pos..].to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(AppendEntriesRequest {
+            term: st.current_term,
+            leader_id: self.node_id,
+            prev_log_index: prev_idx,
+            prev_log_term: prev_term,
+            entries,
+            leader_commit: st.commit_index,
+        })
+    }
+
+    async fn step_down_for_term(&self, new_term: u64) {
+        let mut st = self.state.lock().await;
+        if new_term > st.current_term {
+            st.current_term = new_term;
+            st.role = RaftRole::Follower;
+            st.voted_for = None;
+            st.leader_id = None;
+            self.current_term_atomic
+                .store(st.current_term, Ordering::Relaxed);
+            self.persist_state(&st);
+        }
+    }
+
     async fn replicate_to_peers(&self, expected_term: u64) -> LogResult<usize> {
         let mut acks = 1usize; // leader itself
+        if self.peers.is_empty() {
+            return Ok(acks);
+        }
 
+        // Dispatch AppendEntries to all peers in parallel so quorum latency tracks
+        // the fastest majority rather than the slowest/unreachable peer.
+        let mut join_set = JoinSet::new();
         for &peer in &self.peers {
-            // Retry with backtracking `next_index` if a lagging follower rejects `prev_log_index`.
-            for _attempt in 0..8 {
+            let req = {
+                let st = self.state.lock().await;
+                self.build_append_request(&st, peer, expected_term)?
+            };
+            let transport = Arc::clone(&self.transport);
+            join_set.spawn(async move { (peer, transport.append_entries(peer, req).await) });
+        }
+
+        let mut retry_peers = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            let Ok((peer, Ok(resp))) = joined else {
+                continue;
+            };
+            if resp.term > expected_term {
+                self.step_down_for_term(resp.term).await;
+                return Err(LogError::NotLeader { leader_id: None });
+            }
+            if resp.success {
+                let mut st = self.state.lock().await;
+                st.match_index.insert(peer, resp.match_index);
+                st.next_index.insert(peer, resp.match_index + 1);
+                acks += 1;
+            } else {
+                let mut st = self.state.lock().await;
+                let cur = *st.next_index.get(&peer).unwrap_or(&1);
+                st.next_index.insert(peer, cur.saturating_sub(1).max(1));
+                retry_peers.push(peer);
+            }
+        }
+
+        // Backtrack lagging followers that rejected `prev_log_index`.
+        for peer in retry_peers {
+            for _attempt in 0..7 {
                 let req = {
                     let st = self.state.lock().await;
-                    if st.role != RaftRole::Leader || st.current_term != expected_term {
-                        return Err(LogError::NotLeader {
-                            leader_id: st.leader_id,
-                        });
-                    }
-                    let next_idx = *st.next_index.get(&peer).unwrap_or(&1);
-                    let prev_idx = next_idx.saturating_sub(1);
-                    let prev_term = st.term_at(prev_idx).unwrap_or(0);
-                    let start_pos = usize::try_from(prev_idx).unwrap_or(0);
-                    let entries = if start_pos < st.log.len() {
-                        st.log[start_pos..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    AppendEntriesRequest {
-                        term: st.current_term,
-                        leader_id: self.node_id,
-                        prev_log_index: prev_idx,
-                        prev_log_term: prev_term,
-                        entries,
-                        leader_commit: st.commit_index,
-                    }
+                    self.build_append_request(&st, peer, expected_term)?
                 };
-
                 let Ok(resp) = self.transport.append_entries(peer, req).await else {
                     break;
                 };
-
                 if resp.term > expected_term {
-                    let mut st = self.state.lock().await;
-                    if resp.term > st.current_term {
-                        st.current_term = resp.term;
-                        st.role = RaftRole::Follower;
-                        st.voted_for = None;
-                        st.leader_id = None;
-                        self.current_term_atomic
-                            .store(st.current_term, Ordering::Relaxed);
-                    }
+                    self.step_down_for_term(resp.term).await;
                     return Err(LogError::NotLeader { leader_id: None });
                 }
-
                 if resp.success {
                     let mut st = self.state.lock().await;
                     st.match_index.insert(peer, resp.match_index);
@@ -737,8 +947,6 @@ impl RaftNode {
                     acks += 1;
                     break;
                 }
-
-                // Backtrack `next_index` to bring lagging follower into sync.
                 let mut st = self.state.lock().await;
                 let cur = *st.next_index.get(&peer).unwrap_or(&1);
                 st.next_index.insert(peer, cur.saturating_sub(1).max(1));
@@ -760,20 +968,45 @@ impl RaftNode {
     }
 
     async fn apply_entries(&self, entries: Vec<RaftEntry>) {
+        let hook = self
+            .on_apply
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
         for entry in entries {
-            let RaftCommand::AppendBatch {
-                stream,
-                partition,
-                fsync,
-                records,
-            } = entry.command;
-            let batch: Vec<LogRecord> = records.iter().map(LogRecord::from).collect();
-            if let Ok(receipt) = self.store.append(&stream, partition, fsync, batch).await {
-                let mut st = self.state.lock().await;
-                if entry.index > st.last_applied {
-                    st.last_applied = entry.index;
+            match &entry.command {
+                RaftCommand::AppendBatch {
+                    stream,
+                    partition,
+                    fsync,
+                    records,
+                } => {
+                    let batch: Vec<LogRecord> = records.iter().map(LogRecord::from).collect();
+                    if let Ok(receipt) = self.store.append(stream, *partition, *fsync, batch).await
+                    {
+                        let mut st = self.state.lock().await;
+                        if entry.index > st.last_applied {
+                            st.last_applied = entry.index;
+                        }
+                        st.applied_receipts.insert(entry.index, receipt);
+                        self.persist_state(&st);
+                        drop(st);
+                        if let Some(cb) = hook.as_ref() {
+                            cb(&entry.command);
+                        }
+                    }
                 }
-                st.applied_receipts.insert(entry.index, receipt);
+                RaftCommand::CreateStream { .. } => {
+                    if let Some(cb) = hook.as_ref() {
+                        cb(&entry.command);
+                    }
+                    let mut st = self.state.lock().await;
+                    if entry.index > st.last_applied {
+                        st.last_applied = entry.index;
+                    }
+                    self.persist_state(&st);
+                }
             }
         }
     }

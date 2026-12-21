@@ -138,7 +138,9 @@ pub struct Broker {
     readiness: Arc<tokio::sync::Mutex<()>>,
     commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
-    log: Arc<EmbeddedLogStore>,
+    local_log: Arc<EmbeddedLogStore>,
+    log: Arc<dyn LogStore>,
+    raft: Option<Arc<chaski_log::RaftNode>>,
     meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
@@ -150,7 +152,8 @@ pub struct Broker {
 impl std::fmt::Debug for Broker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Broker")
-            .field("log", &self.log)
+            .field("local_log", &self.local_log)
+            .field("replicated", &self.raft.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -209,8 +212,66 @@ impl Broker {
         Self::open_profile(data_dir, true)
     }
 
+    /// Open a broker backed by a multi-node [`chaski_log::RaftNode`] so every
+    /// `publish` and replicated `create_stream` is committed through Raft quorum
+    /// into every cluster node's local [`EmbeddedLogStore`] and [`MetaStore`].
+    ///
+    /// # Errors
+    /// Returns a storage error if opening the metadata store fails.
+    pub fn open_with_raft(
+        data_dir: impl AsRef<Path>,
+        local_log: Arc<EmbeddedLogStore>,
+        raft_node: &Arc<chaski_log::RaftNode>,
+        lightweight: bool,
+    ) -> BrokerResult<Arc<Self>> {
+        let replicated_log: Arc<dyn LogStore> =
+            Arc::new(chaski_log::RaftLogStore::new(Arc::clone(raft_node)));
+        let broker = Self::open_inner(
+            data_dir,
+            local_log,
+            replicated_log,
+            Some(Arc::clone(raft_node)),
+            lightweight,
+        )?;
+
+        let weak_broker = Arc::downgrade(&broker);
+        raft_node.set_on_apply(Arc::new(move |cmd| {
+            let Some(b) = weak_broker.upgrade() else {
+                return;
+            };
+            match cmd {
+                chaski_log::RaftCommand::CreateStream {
+                    config,
+                    created_at_ns,
+                } => {
+                    let _ = b.meta.ensure_stream(config.clone(), *created_at_ns);
+                }
+                chaski_log::RaftCommand::AppendBatch { stream, .. } => {
+                    if let Ok(map) = b.notifiers.try_read()
+                        && let Some(tx) = map.get(stream)
+                    {
+                        let _ = tx.send(LiveEvent);
+                    }
+                }
+            }
+        }));
+
+        Ok(broker)
+    }
+
     fn open_profile(data_dir: impl AsRef<Path>, lightweight: bool) -> BrokerResult<Arc<Self>> {
-        let log = Arc::new(EmbeddedLogStore::open(&data_dir)?);
+        let local_log = Arc::new(EmbeddedLogStore::open(&data_dir)?);
+        let log: Arc<dyn LogStore> = local_log.clone();
+        Self::open_inner(data_dir, local_log, log, None, lightweight)
+    }
+
+    fn open_inner(
+        data_dir: impl AsRef<Path>,
+        local_log: Arc<EmbeddedLogStore>,
+        log: Arc<dyn LogStore>,
+        raft: Option<Arc<chaski_log::RaftNode>>,
+        lightweight: bool,
+    ) -> BrokerResult<Arc<Self>> {
         let metadata_path = data_dir.as_ref().join("meta.redb");
         let meta = Arc::new(MetaStore::open(&metadata_path)?);
         #[cfg(unix)]
@@ -230,7 +291,9 @@ impl Broker {
             readiness: Arc::default(),
             commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
+            local_log,
             log,
+            raft,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             members: RwLock::default(),
@@ -254,7 +317,7 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on I/O failure.
     pub async fn flush(&self) -> BrokerResult<()> {
-        self.log.checkpoint_wal().await?;
+        self.local_log.checkpoint_wal().await?;
         Ok(())
     }
 
@@ -268,7 +331,7 @@ impl Broker {
                 let Some(broker) = weak_sync.upgrade() else {
                     break;
                 };
-                if let Err(err) = broker.log.sync_all_dirty().await {
+                if let Err(err) = broker.local_log.sync_all_dirty().await {
                     warn!(error = %err, "interval fsync failed");
                 }
             }
@@ -345,40 +408,50 @@ impl Broker {
 
     // --- Stream Admin ---
 
+    /// Creates a new named stream, replicating its metadata through Raft quorum when
+    /// running in multi-node cluster mode so followers can immediately serve reads.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::InvalidArgument`], [`BrokerError::StreamAlreadyExists`],
+    /// or [`BrokerError::Log`] if Raft quorum fails.
+    pub async fn create_stream_replicated(
+        &self,
+        mut config: StreamConfig,
+    ) -> BrokerResult<StreamSummary> {
+        normalize_and_validate_stream_config(&mut config)?;
+        if let Some(raft) = self.raft.as_ref() {
+            let id = config.id();
+            if self.meta.get_stream(&id)?.is_some() {
+                return Err(BrokerError::StreamAlreadyExists {
+                    namespace: config.namespace,
+                    name: config.name,
+                });
+            }
+            let created_at_ns = now_ns();
+            raft.propose_create_stream(config.clone(), created_at_ns)
+                .await?;
+            let meta = self
+                .meta
+                .get_stream(&id)?
+                .ok_or(BrokerError::StreamNotFound {
+                    namespace: config.namespace,
+                    name: config.name,
+                })?;
+            return Ok(StreamSummary {
+                meta,
+                total_messages: 0,
+                total_bytes: 0,
+            });
+        }
+        self.create_stream(config)
+    }
+
     /// Creates a new named stream.
     ///
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] or [`BrokerError::StreamAlreadyExists`].
     pub fn create_stream(&self, mut config: StreamConfig) -> BrokerResult<StreamSummary> {
-        config.namespace = normalize_namespace(&config.namespace);
-        if [&config.name, &config.namespace].iter().any(|part| {
-            part.trim().is_empty()
-                || matches!(part.as_str(), "." | "..")
-                || part.contains(['/', char::from(92), char::from(0)])
-        }) {
-            return Err(BrokerError::InvalidArgument(
-                "namespace and stream must each be a single path component".to_owned(),
-            ));
-        }
-        if config.encrypted && (!config.schemaless || config.compaction_enabled) {
-            return Err(BrokerError::InvalidArgument(
-                "encrypted streams require schemaless=true and compaction_enabled=false".into(),
-            ));
-        }
-        if config.partitions > 4096 {
-            return Err(BrokerError::InvalidArgument(
-                "at most 4096 partitions per stream".into(),
-            ));
-        }
-        if config.partitions == 0 {
-            config.partitions = 1;
-        }
-        if config.max_deliveries == 0 {
-            config.max_deliveries = 5;
-        }
-        if config.visibility_timeout_ms == 0 {
-            config.visibility_timeout_ms = 30_000;
-        }
+        normalize_and_validate_stream_config(&mut config)?;
 
         let meta = self
             .meta
@@ -1757,4 +1830,37 @@ impl Broker {
             .map(tokio::sync::Semaphore::try_acquire)
             .transpose()
     }
+}
+
+fn normalize_and_validate_stream_config(config: &mut StreamConfig) -> BrokerResult<()> {
+    config.namespace = normalize_namespace(&config.namespace);
+    if [&config.name, &config.namespace].iter().any(|part| {
+        part.trim().is_empty()
+            || matches!(part.as_str(), "." | "..")
+            || part.contains(['/', char::from(92), char::from(0)])
+    }) {
+        return Err(BrokerError::InvalidArgument(
+            "namespace and stream must each be a single path component".to_owned(),
+        ));
+    }
+    if config.encrypted && (!config.schemaless || config.compaction_enabled) {
+        return Err(BrokerError::InvalidArgument(
+            "encrypted streams require schemaless=true and compaction_enabled=false".into(),
+        ));
+    }
+    if config.partitions > 4096 {
+        return Err(BrokerError::InvalidArgument(
+            "at most 4096 partitions per stream".into(),
+        ));
+    }
+    if config.partitions == 0 {
+        config.partitions = 1;
+    }
+    if config.max_deliveries == 0 {
+        config.max_deliveries = 5;
+    }
+    if config.visibility_timeout_ms == 0 {
+        config.visibility_timeout_ms = 30_000;
+    }
+    Ok(())
 }

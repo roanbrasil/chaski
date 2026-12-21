@@ -331,19 +331,36 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(fwd_body["forwarded"], true);
     assert_eq!(fwd_body["leader_id"], 2);
 
-    // Verify event landed on Leader (Node 2)
-    let leader_events: Value = client
-        .get(format!(
-            "{url2}/v1/namespaces/default/streams/forwarded.orders/events"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(leader_events["events"].as_array().unwrap().len(), 1);
-    assert_eq!(leader_events["events"][0]["payload"]["order"], 99);
+    // Verify event landed on Leader (Node 2) AND replicated via Raft quorum to Follower (Node 3) and Node 1!
+    for (node_label, node_url) in [
+        ("leader-2", &url2),
+        ("follower-3", &url3),
+        ("follower-1", &url1),
+    ] {
+        let node_events: Value = client
+            .get(format!(
+                "{node_url}/v1/namespaces/default/streams/forwarded.orders/events"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = node_events["events"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{node_label} missing replicated events: {node_events}"));
+        assert_eq!(arr.len(), 1, "{node_label} expected 1 replicated event");
+        assert_eq!(
+            arr[0]["payload"]["order"], 99,
+            "{node_label} payload mismatch"
+        );
+    }
+
+    // Verify Raft state persisted to disk on all 3 nodes.
+    assert!(d1.path().join("raft_state.json").is_file());
+    assert!(d2.path().join("raft_state.json").is_file());
+    assert!(d3.path().join("raft_state.json").is_file());
 
     let _ = tx1.send(());
     let _ = tx2.send(());

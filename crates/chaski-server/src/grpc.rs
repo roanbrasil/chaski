@@ -448,7 +448,11 @@ impl AdminService for GrpcAdminService {
             .config
             .ok_or_else(|| Status::invalid_argument("missing stream config"))?;
         let cfg = proto_to_stream_config(proto_cfg);
-        let summary = self.broker.create_stream(cfg).map_err(map_broker_err)?;
+        let summary = self
+            .broker
+            .create_stream_replicated(cfg)
+            .await
+            .map_err(map_broker_err)?;
         Ok(Response::new(summary_to_proto(summary)))
     }
 
