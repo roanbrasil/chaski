@@ -109,3 +109,18 @@ docker compose -p chaski -f deploy/docker-compose.pi.yml up -d
 ```
 
 A prévia preserva a tag estável. Para voltar, restaure o valor anterior de `CHASKI_IMAGE` e recrie o serviço com o mesmo volume após verificar compatibilidade dos dados.
+
+## Storage readiness in both profiles
+
+Use `GET /healthz` for process liveness and `GET /readyz` for routing traffic.
+A running process may return 200 for liveness and 503 for readiness. The latter
+checks the metadata file (including device and inode on Unix), its read-only
+permission flag and one indexed metadata lookup. Probes serialize per broker
+and time out after 750 ms including queue time. A blocked filesystem call can
+outlive that deadline and retains the probe slot until it finishes.
+
+On 503, drain traffic and check volume attachment, permissions, disk space and
+storage latency. Do not create a new metadata file or replace a live database.
+Confirm the original volume, readiness and a publish/consume/ACK canary before
+resuming. This read-only check cannot establish free space, successful fsync,
+replication quorum or end-to-end delivery. Monitor those independently.

@@ -1215,6 +1215,24 @@ async fn openapi_spec() -> Json<Value> {
         add_op(&mut paths, p, m, tag, summary, status);
     }
 
+    paths.insert("/readyz".into(), json!({"get": {
+        "tags": ["Observability & OTLP"],
+        "summary": "Metadata storage readiness",
+        "responses": {"200":{"description":"Available"}, "503":{"description":"Storage unavailable or probe timed out"}}
+    }}));
+    if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/preview") {
+        let op = &mut route["post"];
+        op["parameters"] = json!([{"name":"Chaski-Matcher","in":"header","required":false,
+            "schema":{"type":"string"}, "example":crate::subscription_preview::MATCHER}]);
+        op["responses"]["400"] =
+            json!({"description":"Invalid preview or duplicate matcher header"});
+        op["responses"]["409"] = json!({"description":"Incompatible matcher"});
+        for status in ["200", "409"] {
+            op["responses"][status]["headers"] =
+                json!({"Chaski-Matcher":{"schema":{"type":"string"}}});
+        }
+    }
+
     Json(json!({
         "openapi": "3.1.0",
         "info": {

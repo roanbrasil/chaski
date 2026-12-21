@@ -131,6 +131,10 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    metadata_path: std::path::PathBuf,
+    #[cfg(unix)]
+    metadata_identity: (u64, u64),
+    readiness: Arc<tokio::sync::Mutex<()>>,
     commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
     log: Arc<EmbeddedLogStore>,
@@ -151,6 +155,42 @@ impl std::fmt::Debug for Broker {
 }
 
 impl Broker {
+    /// Check the metadata path and one indexed read without scanning streams or writing.
+    /// Keep the lock in the blocking task so a stuck disk cannot pile up worker jobs.
+    pub async fn storage_ready(&self) -> bool {
+        let check = async {
+            let guard = self.readiness.clone().lock_owned().await;
+            let path = self.metadata_path.clone();
+            let meta = self.meta.clone();
+            #[cfg(unix)]
+            let expected = self.metadata_identity;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                let Ok(stat) = path.metadata() else {
+                    return false;
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if (stat.dev(), stat.ino()) != expected {
+                        return false;
+                    }
+                }
+                stat.is_file()
+                    && stat.len() > 0
+                    && !stat.permissions().readonly()
+                    && meta
+                        .get_stream(&StreamId::new("default", "__readiness"))
+                        .is_ok()
+            })
+            .await
+            .unwrap_or(false)
+        };
+        tokio::time::timeout(Duration::from_millis(750), check)
+            .await
+            .unwrap_or(false)
+    }
+
     /// Opens a [`Broker`] rooted at `data_dir` and spawns background maintenance tasks
     /// (group-commit interval fsync and delayed message promotion).
     ///
@@ -170,9 +210,22 @@ impl Broker {
 
     fn open_profile(data_dir: impl AsRef<Path>, lightweight: bool) -> BrokerResult<Arc<Self>> {
         let log = Arc::new(EmbeddedLogStore::open(&data_dir)?);
-        let meta = Arc::new(MetaStore::open(&data_dir.as_ref().join("meta.redb"))?);
+        let metadata_path = data_dir.as_ref().join("meta.redb");
+        let meta = Arc::new(MetaStore::open(&metadata_path)?);
+        #[cfg(unix)]
+        let metadata_identity = {
+            use std::os::unix::fs::MetadataExt;
+            let stat = metadata_path
+                .metadata()
+                .map_err(chaski_log::LogError::from)?;
+            (stat.dev(), stat.ino())
+        };
 
         let broker = Arc::new(Self {
+            metadata_path,
+            #[cfg(unix)]
+            metadata_identity,
+            readiness: Arc::default(),
             commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
             log,

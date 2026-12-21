@@ -133,14 +133,18 @@ async fn preview_rechecks_registry_and_contract_on_hits() {
         http.post(format!("{agents}/subscriptions/preview"))
             .json(data)
     };
+    let matcher = check_matcher(|| preview(&body)).await;
     for (hit, expected) in [
         (false, json!(["geo", "quality"])),
         (true, json!(["quality"])),
     ] {
-        let out = preview(&body)
-            .send()
-            .await
-            .unwrap()
+        let mut request = preview(&body);
+        if hit {
+            request = request.header("Chaski-Matcher", matcher.clone());
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.headers()["chaski-matcher"], matcher);
+        let out = response
             .error_for_status()
             .unwrap()
             .json::<Value>()
@@ -200,4 +204,28 @@ async fn preview_rechecks_registry_and_contract_on_hits() {
         .unwrap();
     assert_eq!(impact, json!({"reason":"enters_ranking","invalidate":true}));
     tx.send(()).unwrap();
+}
+
+async fn check_matcher(
+    preview: impl Fn() -> reqwest::RequestBuilder,
+) -> reqwest::header::HeaderValue {
+    let mismatch = preview()
+        .header("Chaski-Matcher", "other")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), 409);
+    let matcher = mismatch.headers()["chaski-matcher"].clone();
+    assert_eq!(matcher, "hash-cosine-256-v1");
+    assert_eq!(
+        preview()
+            .header("chaski-matcher", matcher.clone())
+            .header("chaski-matcher", "other")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    matcher
 }

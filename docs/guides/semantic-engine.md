@@ -196,3 +196,21 @@ rejected items explicitly. A past sequence alone does not prove durable success.
 A filtered feed, shared partition or permanent gap can stall indefinitely.
 Use ordinary delivery for those cases. See the executable restart example in
 `crates/chaski-agents/tests/snapshot_restart.rs`.
+
+## Pinning the preview matcher
+
+Clients of `POST /admin/v1/agents/subscriptions/preview` can send
+`Chaski-Matcher: hash-cosine-256-v1`. A mismatch returns 409 before cache lookup.
+Duplicate headers received as separate values return 400. Unpinned requests
+use the running matcher. Both successful and incompatible responses report
+the current matcher in that header. Require the exact expected response header
+before trusting results, especially through proxies and during mixed-version
+rollouts. Do not silently retry without a pin.
+
+The cache digest includes the server matcher revision and the request, including
+the caller's contract version. A matcher revision covers tokenization, feature
+hashing, dimensionality, normalization and scoring. Bump it when those semantics
+change. Run identical recorded cases against isolated old and new servers,
+compare candidate additions and omissions and review differences before
+changing the client pin. This checks compatibility for a dry run only. It does
+not migrate vectors, grant access, freeze registry membership or deliver messages.

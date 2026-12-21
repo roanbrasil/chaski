@@ -286,9 +286,26 @@ const fn default_min_similarity() -> f32 {
 
 async fn subscription_preview(
     State(state): State<AgentsState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<crate::subscription_preview::Preview>,
-) -> Result<Json<crate::subscription_preview::Decision>, StatusCode> {
-    state.preview.evaluate(req, &state.registry).await.map(Json)
+) -> Response {
+    use crate::subscription_preview::MATCHER;
+    const HEADER: &str = "chaski-matcher";
+    let mut pins = headers.get_all(HEADER).iter();
+    let revision = [(HEADER, MATCHER)];
+    if let Some(pin) = pins.next() {
+        if pins.next().is_some() {
+            return (StatusCode::BAD_REQUEST, revision).into_response();
+        }
+        if pin.as_bytes() != MATCHER.as_bytes() {
+            return (StatusCode::CONFLICT, revision).into_response();
+        }
+    }
+    (
+        revision,
+        state.preview.evaluate(req, &state.registry).await.map(Json),
+    )
+        .into_response()
 }
 
 async fn route_semantic_intent(
