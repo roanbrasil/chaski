@@ -5,26 +5,50 @@
 <h1 align="center">CHASKI</h1>
 
 <p align="center">
-  <strong>An open-source event broker built for AI agents, written in Rust.</strong><br/>
-  <em>One self-hosted binary for Event-Driven Agentic Architecture (EDAA).</em>
+  <strong>The world's first open-source Agentic Event Broker, written in Rust.</strong><br/>
+  <em>One self-hosted, zero-dependency binary for Event-Driven Agentic Architecture (EDAA) — durable streams, embedded Hybrid Vector/GraphRAG (<code>ChaskiDB</code>), MCP &amp; A2A gateways, and Zero-Trust governance out of the box.</em>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
   <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/release-v1.3.0-green.svg" alt="Release: v1.3.0" /></a>
-  <a href="https://chaski.daath.ai/"><img src="https://img.shields.io/badge/docs-MkDocs%20Material-00bcd4.svg" alt="Documentation" /></a>
+  <a href="https://chaski.daath.ai/"><img src="https://img.shields.io/badge/docs-chaski.daath.ai-00bcd4.svg" alt="Documentation" /></a>
 </p>
 
 ---
 
-[Architecture diagrams and integration boundaries](AGENT_ARCHITECTURE.md)
+[Architecture diagrams and integration boundaries](AGENT_ARCHITECTURE.md) · [Live Docs & Diagrams Gallery](https://chaski.daath.ai/)
 
 ## Why Chaski?
 
-Agents are easy to write. The hard part of a multi-agent system is the **substrate between them**: durable logs, contract enforcement, deduplication, cost protection, human-in-the-loop approvals, saga compensation, and replayable evaluations.
+Traditional message brokers (Kafka, NATS, RabbitMQ) were built for deterministic microservices — not for autonomous, probabilistic AI agents. Building production multi-agent systems usually forces teams to stitch together **7+ separate services**: a broker, a schema registry, a vector database, a knowledge graph, a semantic cache, an MCP proxy, and custom guardrails.
 
-**Chaski** ships all of that in **one self-hosted, air-gap-ready Rust binary** with zero telemetry:
+**CHASKI is the world's first Agentic Event Broker** — unifying the entire multi-agent runtime substrate into **one self-hosted, air-gap-ready Rust binary** with zero JVM, zero external dependencies, and zero telemetry.
+
+### Key Advantages
+
+- **1 Binary Instead of 7+ Services:** Durable partitioned log, Schema Registry (JSON/Avro/Protobuf), `ChaskiDB` (Hybrid Vector + BM25 + Temporal Knowledge Graph), `Chaski Connect` (Streaming RAG & Iceberg/Lance), AI/MCP/A2A Gateways, Zero-Trust security, and an embedded Web Console — all in a single executable.
+- **Native Agentic Primitives (Not Bolted-On Glue):** First-class DAGs, Event-Sourced Sagas with LIFO compensation, Versioned Prompt Registry, Action-Bound HITL approvals, Two-Phase Budget Guard (`402`), Reflection Self-Correction Loops, Eval Drift Gates, Goal Watchdogs, and Feedback Loops.
+- **Embedded `ChaskiDB` with Sub-Millisecond Retrieval:** Pure-Rust HNSW v2 (`SQ8` quantization + `f32` rescore + `MMR`) + `BM25` (`RRF`) + HippoRAG Personalized PageRank — measured at **`208.9 µs` p50**, **`3,011 QPS`** (single-threaded), and **`96.2% Recall@10`**, with persisted HNSW checkpoints for instant warm boot.
+- **Zero-Trust & Compliance Built Into the Data Plane:** SSRF Egress Firewall, Data-Plane Secret Redaction & Prompt-Injection Guardrails, **Ed25519 Event Provenance & Attenuated Delegation Chains** (Confused Deputy prevention), **LGPD/GDPR PII `AES-256-GCM` Envelope Encryption & Crypto-Shredding**, and **Policy-as-Code MCP Tool Sandboxing with Auto-HITL Escalation**.
+- **Framework-Agnostic & Standards-First:** Works seamlessly with **LangGraph, CrewAI, OpenAI Agents SDK, Claude Agent SDK**, or custom agents over **MCP `2026-07-28`**, **A2A `v1.0`**, **OpenAPI 3.1**, **AsyncAPI 3.0**, **LLMAPI 1.0 / `llms.txt`**, **AAIF `AGENTS.md`**, and **CSA/OWASP `AgBOM`**.
+- **Edge-to-Cluster Ready:** Runs comfortably on a laptop or Raspberry Pi 5 (`lightweight` profile) and scales to a multi-node **Raft cluster** with follower-to-leader write forwarding.
+
+### Chaski vs. Traditional Multi-Agent Stack
+
+| Requirement | Traditional Stack (DIY) | **CHASKI (Single Binary)** |
+| :--- | :--- | :--- |
+| **Event Streaming & Contracts** | Kafka + Schema Registry + ZooKeeper/KRaft | **Built-in** (segmented log + JSON/Avro/Protobuf) |
+| **Vector & GraphRAG Memory** | Qdrant/Pinecone + Neo4j + sync workers | **Built-in** (`ChaskiDB` + `Chaski Connect` Streaming RAG) |
+| **Agent Orchestration & HITL** | Custom Redis/Temporal workflows | **Built-in** (DAGs, Sagas, Task FSM, Action-Bound HITL) |
+| **Cost, Drift & Loop Safety** | Ad-hoc middleware per agent | **Built-in** (Budget Guard `402`, Eval Drift Gate, Reflection) |
+| **Agent Security & Privacy** | External WAF + custom KMS + custom RBAC | **Built-in** (Ed25519, PII Crypto-Shredding, Tool Sandbox) |
+| **Operational Footprint** | 7+ containers, JVM heap tuning, complex ops | **1 Rust binary** (embedded `/ui` & `/docs`, zero telemetry) |
+
+---
+
+## Full Capability Matrix
 
 | Layer | Capabilities |
 |---|---|
@@ -41,17 +65,17 @@ Agents are easy to write. The hard part of a multi-agent system is the **substra
 
 See the [delivery and recovery guide (PT-BR)](docs/guides/delivery.md) for retention, compaction, group offsets, local durability and crash tests. Review existing cleanup policies before upgrading.
 
-## Visual Tour (Embedded Web Console v7 & OpenAPI 3.1)
+## Visual Tour (Embedded Web Console v8 & OpenAPI 3.1)
 
-| Streams & Live Tail (`/ui`) | Eval Drift Gate & Budget Guard (`/ui`) |
+| Streams & Live Tail (`/ui`) | ChaskiDB & GraphRAG Studio (`/ui`) |
 |---|---|
-| ![Streams & Live Tail](assets/screenshots/01-streams-live-tail.png) | ![Eval Drift Gate & Budgets](assets/screenshots/04-evals-budgets.png) |
+| ![Streams & Live Tail](assets/screenshots/01-streams-live-tail.png) | ![ChaskiDB & GraphRAG Studio](assets/screenshots/07-chaskidb-graphrag.png) |
 
-| Outbound Webhooks, Canary Splits & Snapshots (`/ui`) | Air-Gap OpenAPI 3.1 Explorer (`/docs`) |
+| Enterprise Security & AAIF Discovery Hub (`/ui`) | Air-Gap OpenAPI 3.1 Explorer (`/docs`) |
 |---|---|
-| ![Webhooks & Canary](assets/screenshots/05-webhooks-canary.png) | ![OpenAPI 3.1 Explorer](assets/screenshots/06-openapi-docs.png) |
+| ![Enterprise Security & Discovery Hub](assets/screenshots/09-security-discovery.png) | ![OpenAPI 3.1 Explorer](assets/screenshots/06-openapi-docs.png) |
 
-See the complete visual walkthrough in [Web Console v7 Guide](docs/guides/web-console.md).
+See the complete visual walkthrough in [Web Console Guide](docs/guides/web-console.md) and the interactive [Diagrams Gallery](https://chaski.daath.ai/diagrams/).
 
 ---
 
