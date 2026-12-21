@@ -20,7 +20,7 @@ def port():
 
 
 @contextlib.contextmanager
-def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None, metadata_root=None):
+def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None, metadata_root=None, audit_acks=False):
     with tempfile.TemporaryDirectory() as data, contextlib.ExitStack() as stack:
         address = port()
         grpc = grpc_port or port()
@@ -32,6 +32,8 @@ def broker(binary, mode, *, grpc_port=None, admin_token=None, publish_limit=None
             "CHASKI_DATA_DIR": data,
             "CHASKI_SEMANTIC_CACHE": mode,
         }
+        if audit_acks:
+            config["CHASKI_AUDIT_ACKS"] = "true"
         if metadata_root is not None:
             root = Path(metadata_root).resolve(strict=True)
             config["CHASKI_METADATA_DIR"] = stack.enter_context(tempfile.TemporaryDirectory(dir=root))

@@ -102,6 +102,10 @@ fn broker_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route(
+            "/admin/v1/streams/{ns}/{name}/ack-receipt",
+            get(ack_receipt),
+        )
         .route("/admin/v1/overview", get(overview))
         .route("/admin/v1/streams", post(create_stream).get(list_streams))
         .route(
@@ -947,4 +951,34 @@ impl IntoResponse for HttpError {
         )
             .into_response()
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptLookup {
+    stream_id: String,
+    group: String,
+    partition: u32,
+    sequence: u64,
+}
+
+async fn ack_receipt(
+    State(state): State<AppState>,
+    Path((ns, name)): Path<(String, String)>,
+    Query(q): Query<ReceiptLookup>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let stream = state.broker.stream_metadata(&ns, &name)?;
+    if q.stream_id != stream.stream_id
+        || q.group.is_empty()
+        || q.sequence == 0
+        || q.partition >= stream.config.partitions
+    {
+        return Err(HttpError(BrokerError::InvalidArgument(
+            "invalid ACK position or stream incarnation".into(),
+        )));
+    }
+    let receipt = state
+        .broker
+        .ack_receipt(&stream.stream_id, &q.group, q.partition, q.sequence)?;
+    Ok(Json(serde_json::json!({"receipt":receipt})))
 }

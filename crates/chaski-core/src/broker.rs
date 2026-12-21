@@ -131,6 +131,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    audit_acks: std::sync::atomic::AtomicBool,
     ingress: std::sync::OnceLock<tokio::sync::Semaphore>,
     metadata_path: std::path::PathBuf,
     #[cfg(unix)]
@@ -232,6 +233,7 @@ impl Broker {
         };
 
         let broker = Arc::new(Self {
+            audit_acks: std::sync::atomic::AtomicBool::new(false),
             ingress: std::sync::OnceLock::new(),
             metadata_path,
             #[cfg(unix)]
@@ -1294,7 +1296,13 @@ impl Broker {
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
-        let removed = self.commits.ack(&id, group, delivery_id).await?;
+        let removed = if self.audit_acks.load(Ordering::Acquire) {
+            self.commits
+                .ack_with_receipt(&id, group, delivery_id, now_ns())
+                .await?
+        } else {
+            self.commits.ack(&id, group, delivery_id).await?
+        };
         if removed && self.lightweight {
             self.notify_stream(&id).await;
         }
@@ -1314,15 +1322,22 @@ impl Broker {
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
-        let removed = self.meta.remove_in_flight(&id, group, delivery_id)?;
-        if removed.is_some()
+        let removed = if self.audit_acks.load(Ordering::Acquire) {
+            self.meta
+                .ack_with_receipt(&id, group, delivery_id, now_ns())?
+        } else {
+            self.meta
+                .remove_in_flight(&id, group, delivery_id)?
+                .is_some()
+        };
+        if removed
             && self.lightweight
             && let Ok(map) = self.notifiers.try_read()
             && let Some(tx) = map.get(&id)
         {
             let _ = tx.send(LiveEvent);
         }
-        Ok(removed.is_some())
+        Ok(removed)
     }
 
     /// Negatively acknowledges an in-flight delivery, scheduling exponential-backoff
@@ -1727,5 +1742,34 @@ impl Broker {
             .get()
             .map(tokio::sync::Semaphore::try_acquire)
             .transpose()
+    }
+}
+
+impl Broker {
+    /// Enable durable consumer ACK receipts before starting listeners.
+    ///
+    /// # Errors
+    /// Returns a storage error if the receipt index cannot be initialized.
+    pub fn enable_ack_audit(&self) -> BrokerResult<()> {
+        self.meta.prepare_ack_index()?;
+        self.audit_acks.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Read the first confirmed ACK for this stream incarnation and group.
+    ///
+    /// # Errors
+    /// Rejects queries when auditing is disabled or storage fails.
+    pub fn ack_receipt(
+        &self,
+        id: &str,
+        group: &str,
+        partition: u32,
+        sequence: u64,
+    ) -> BrokerResult<Option<serde_json::Value>> {
+        if !self.audit_acks.load(Ordering::Acquire) {
+            return Err(BrokerError::InvalidArgument("ACK audit disabled".into()));
+        }
+        Ok(self.meta.ack_receipt(id, group, partition, sequence)?)
     }
 }

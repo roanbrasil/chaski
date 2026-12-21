@@ -636,6 +636,11 @@ pub async fn shutdown_signal() {
 }
 
 fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
+    match std::env::var("CHASKI_AUDIT_ACKS").as_deref() {
+        Ok("true") => broker.enable_ack_audit()?,
+        Ok("false") | Err(std::env::VarError::NotPresent) => {}
+        _ => anyhow::bail!("CHASKI_AUDIT_ACKS must be true or false"),
+    }
     if let Some(value) = std::env::var_os("CHASKI_MAX_INFLIGHT_PUBLISH") {
         let limit = value
             .to_string_lossy()

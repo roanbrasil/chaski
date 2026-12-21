@@ -1215,6 +1215,18 @@ async fn openapi_spec() -> Json<Value> {
         add_op(&mut paths, p, m, tag, summary, status);
     }
 
+    paths.insert("/admin/v1/streams/{ns}/{name}/ack-receipt".into(), json!({"get":{
+        "summary":"First durable consumer ACK for a group and stream position (CHASKI_AUDIT_ACKS)",
+        "parameters":[
+            {"name":"ns","in":"path","required":true,"schema":{"type":"string"}},
+            {"name":"name","in":"path","required":true,"schema":{"type":"string"}},
+            {"name":"stream_id","in":"query","required":true,"schema":{"type":"string"}},
+            {"name":"group","in":"query","required":true,"schema":{"type":"string"}},
+            {"name":"partition","in":"query","required":true,"schema":{"type":"integer","minimum":0}},
+            {"name":"sequence","in":"query","required":true,"schema":{"type":"integer","minimum":1}}
+        ],
+        "responses":{"200":{"description":"receipt is null if no ACK was recorded"},"400":{"description":"Invalid position, mismatched stream ID or audit disabled"},"404":{"description":"Stream missing"}}
+    }}));
     paths.insert("/readyz".into(), json!({"get": {
         "tags": ["Observability & OTLP"],
         "summary": "Metadata storage readiness",
