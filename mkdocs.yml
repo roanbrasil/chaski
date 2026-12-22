@@ -87,6 +87,7 @@ nav:
       - Reliable storage and broker comparison: benchmarks/reliability.md
       - Write queue, replication and vector migration: benchmarks/queue-and-replication.md
       - Kafka and Chaski on SSD storage: benchmarks/kafka-flush.md
+      - Durable audit batches: benchmarks/audit-batches.md
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Semantic Event Architecture: design/02-semantic-architecture-roadmap.md
