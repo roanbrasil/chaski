@@ -81,6 +81,8 @@ pub struct PartitionLog {
     options: SegmentOptions,
     segments: Vec<Segment>,
     active_file: Option<File>,
+    active_idx_file: Option<File>,
+    active_tix_file: Option<File>,
     next_sequence: u64,
     dirty_since_sync: bool,
 }
@@ -123,15 +125,23 @@ impl PartitionLog {
             segments.push(seg);
         }
 
-        let active_file = if let Some(last) = segments.last() {
+        let (active_file, active_idx_file, active_tix_file) = if let Some(last) = segments.last() {
             let mut f = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&last.seg_path)?;
             f.seek(SeekFrom::End(0))?;
-            Some(f)
+            let idx_f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&last.idx_path)?;
+            let tix_f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&last.tix_path)?;
+            (Some(f), Some(idx_f), Some(tix_f))
         } else {
-            None
+            (None, None, None)
         };
 
         Ok(Self {
@@ -139,6 +149,8 @@ impl PartitionLog {
             options,
             segments,
             active_file,
+            active_idx_file,
+            active_tix_file,
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
         })
@@ -251,8 +263,16 @@ impl PartitionLog {
         }
 
         if !new_offset_entries.is_empty() {
-            append_offset_index(&seg.idx_path, &new_offset_entries)?;
-            append_time_index(&seg.tix_path, &new_time_entries)?;
+            if let Some(idx_file) = self.active_idx_file.as_mut() {
+                write_offset_index_entries(idx_file, &new_offset_entries)?;
+            } else {
+                append_offset_index(&seg.idx_path, &new_offset_entries)?;
+            }
+            if let Some(tix_file) = self.active_tix_file.as_mut() {
+                write_time_index_entries(tix_file, &new_time_entries)?;
+            } else {
+                append_time_index(&seg.tix_path, &new_time_entries)?;
+            }
         }
 
         drop(append_timer);
@@ -570,9 +590,11 @@ impl PartitionLog {
             file.sync_data()?;
         }
 
-        // Create empty index files.
+        // Create empty index files and keep append handles open to avoid per-4KB open/close syscalls.
         File::create(&idx_path)?;
         File::create(&tix_path)?;
+        let idx_file = OpenOptions::new().append(true).open(&idx_path)?;
+        let tix_file = OpenOptions::new().append(true).open(&tix_path)?;
 
         let seg = Segment {
             last_sequence: base_sequence.saturating_sub(1),
@@ -590,6 +612,8 @@ impl PartitionLog {
 
         self.segments.push(seg);
         self.active_file = Some(file);
+        self.active_idx_file = Some(idx_file);
+        self.active_tix_file = Some(tix_file);
         Ok(())
     }
 }
@@ -921,8 +945,7 @@ fn lookup_sequence_by_time(index: &[TimeIndexEntry], target_ts_ns: i64) -> u64 {
     }
 }
 
-fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn write_offset_index_entries(file: &mut File, entries: &[OffsetIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.sequence.to_le_bytes());
@@ -932,8 +955,7 @@ fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<(
     Ok(())
 }
 
-fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn write_time_index_entries(file: &mut File, entries: &[TimeIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.timestamp_ns.to_le_bytes());
@@ -941,6 +963,16 @@ fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
     }
     file.write_all(&buf)?;
     Ok(())
+}
+
+fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    write_offset_index_entries(&mut file, entries)
+}
+
+fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    write_time_index_entries(&mut file, entries)
 }
 
 fn rewrite_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {

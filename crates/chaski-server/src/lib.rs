@@ -222,7 +222,7 @@ where
             None,
         )
     };
-    configure_ingress(&broker)?;
+    configure_ingress(&broker, replicate)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(
@@ -719,7 +719,7 @@ where
     let credential = security_profile::credential(&config)?;
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
-    configure_ingress(&broker)?;
+    configure_ingress(&broker, false)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
@@ -780,9 +780,15 @@ pub async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
+fn configure_ingress(broker: &Broker, is_quorum: bool) -> anyhow::Result<()> {
     if let Some(value) = std::env::var_os("CHASKI_SEGMENT_WRITERS") {
-        broker.segment_writers(value.to_string_lossy().parse()?)?;
+        let count: usize = value.to_string_lossy().parse()?;
+        if count > 0 {
+            broker.segment_writers(count)?;
+        }
+    } else if !is_quorum {
+        // Default to 2 coalescing group-commit writer lanes for standalone FsyncAlways durability.
+        broker.segment_writers(2)?;
     }
     match std::env::var("CHASKI_AUDIT_ACKS").as_deref() {
         Ok("true") => broker.enable_ack_audit()?,

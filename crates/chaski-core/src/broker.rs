@@ -1955,6 +1955,9 @@ impl Broker {
             }
         }
         feedback.set_linger(linger_us);
+        if let Some(writers) = self.writers.get() {
+            writers.set_linger_us(linger_us);
+        }
         Ok(())
     }
 
