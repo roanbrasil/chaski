@@ -67,6 +67,12 @@ impl Principal {
             .any(|ns| ns == "*" || ns == namespace)
     }
 
+    /// Returns `true` if this principal holds administrative privileges.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        self.kind == PrincipalKind::Admin || self.roles.iter().any(|r| r == "admin")
+    }
+
     /// Returns `true` if this principal has `role` (or `"admin"`).
     #[must_use]
     pub fn has_role(&self, role: &str) -> bool {

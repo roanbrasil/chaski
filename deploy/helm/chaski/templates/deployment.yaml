@@ -4,6 +4,9 @@
 {{- if ne (int .Values.replicaCount) 1 }}
 {{- fail "Standalone storage requires one replica. Multiple independent brokers do not replicate events." }}
 {{- end }}
+{{- if and .Values.security.requireAuth (not .Values.security.existingSecret) }}
+{{- fail "security.existingSecret is required when security.requireAuth is true (provide a Kubernetes Secret with admin-token, or set security.requireAuth=false for local dev)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -51,6 +54,23 @@ spec:
           env:
             - name: CHASKI_VERSION
               value: {{ .Values.version | quote }}
+            {{- if .Values.security.existingSecret }}
+            - name: CHASKI_STREAM_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.existingSecret | quote }}
+                  key: {{ .Values.security.adminTokenKey | quote }}
+            - name: CHASKI_MASTER_KEK_B64
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.security.existingSecret | quote }}
+                  key: {{ .Values.security.masterKekKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.security.trustMtlsProxyHeader }}
+            - name: CHASKI_TRUST_MTLS_PROXY_HEADER
+              value: "true"
+            {{- end }}
           args: ["server", "--data-dir", "/var/lib/chaski", "--grpc-addr", "0.0.0.0:{{ .Values.service.grpcPort }}", "--http-addr", "0.0.0.0:{{ .Values.service.httpPort }}"]
           ports:
             - name: grpc

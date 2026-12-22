@@ -15,6 +15,15 @@ persistence:
   enabled: true
   size: 10Gi
 
+security:
+  # Require an existing Kubernetes Secret providing CHASKI_STREAM_ADMIN_TOKEN.
+  # Set requireAuth: false only for ephemeral local dev clusters.
+  requireAuth: true
+  existingSecret: ""
+  adminTokenKey: "admin-token"
+  masterKekKey: "master-kek-b64"
+  trustMtlsProxyHeader: false
+
 resources:
   requests:
     cpu: 250m

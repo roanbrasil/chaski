@@ -126,6 +126,7 @@ pub struct AiGateway {
     circuits: RwLock<HashMap<String, CircuitState>>,
     pricing: RwLock<HashMap<String, ModelPricing>>,
     keys: RwLock<HashMap<String, VirtualKeyRecord>>,
+    keys_store_path: RwLock<Option<std::path::PathBuf>>,
     rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
     exact_cache: RwLock<HashMap<String, (Instant, ChatCompletionResponse)>>,
     cache_generation: AtomicU64,
@@ -165,6 +166,7 @@ impl AiGateway {
             circuits: RwLock::new(HashMap::new()),
             pricing: RwLock::new(HashMap::new()),
             keys: RwLock::new(HashMap::new()),
+            keys_store_path: RwLock::new(None),
             rate_windows: RwLock::new(HashMap::new()),
             exact_cache: RwLock::new(HashMap::new()),
             cache_generation: AtomicU64::new(0),
@@ -308,8 +310,55 @@ impl AiGateway {
             allowed_models,
             active: true,
         };
-        self.keys.write().await.insert(key_hash, rec.clone());
+        {
+            let mut map = self.keys.write().await;
+            map.insert(key_hash, rec.clone());
+            self.persist_keys(&map).await;
+        }
         (raw_key, rec)
+    }
+
+    /// Attaches a durable file path for AI Gateway virtual keys, loading any previously
+    /// persisted keys so issued keys and spend counters survive restarts.
+    ///
+    /// # Errors
+    /// Returns an [`std::io::Error`] if an existing key file cannot be read or parsed.
+    pub async fn attach_keys_store(&self, path: std::path::PathBuf) -> std::io::Result<()> {
+        if path.exists() {
+            let raw = std::fs::read(&path)?;
+            let saved: Vec<VirtualKeyRecord> = serde_json::from_slice(&raw)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let mut map = self.keys.write().await;
+            for mut rec in saved {
+                // In-flight reservations do not survive process crash.
+                rec.reserved_cost_usd_micros = 0;
+                map.insert(rec.key_hash.clone(), rec);
+            }
+        }
+        *self.keys_store_path.write().await = Some(path);
+        Ok(())
+    }
+
+    async fn persist_keys(&self, map: &HashMap<String, VirtualKeyRecord>) {
+        let Some(path) = self.keys_store_path.read().await.clone() else {
+            return;
+        };
+        let snapshot: Vec<&VirtualKeyRecord> = map.values().collect();
+        let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 
     /// Lists all registered virtual keys (without exposing raw secrets).

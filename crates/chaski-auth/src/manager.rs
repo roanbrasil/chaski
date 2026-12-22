@@ -164,6 +164,12 @@ impl SecurityManager {
         decision
     }
 
+    /// Returns a handle to the durable [`SecurityStore`], if opened with persistence.
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<SecurityStore>> {
+        self.store.clone()
+    }
+
     /// Returns the shared PII field-level envelope encryption & crypto-shredding engine.
     #[must_use]
     pub fn privacy(&self) -> Arc<PrivacyEngine> {

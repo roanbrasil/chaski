@@ -13,6 +13,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use chaski_auth::{Principal, SecurityManager};
 use chaski_gateway_a2a::{
     A2aError, A2aGateway, A2aRpcRequest, A2aStreamEvent, PushNotificationConfig, RemoteA2aConfig,
     SendMessageParams,
@@ -26,14 +27,14 @@ use tokio_stream::wrappers::BroadcastStream;
 #[derive(Clone)]
 struct A2aState {
     gateway: Arc<A2aGateway>,
+    security: Arc<SecurityManager>,
 }
 
 /// Builds the A2A `v1.0` and `/admin/v1/a2a/*` Axum router.
-pub fn build_a2a_router(gateway: Arc<A2aGateway>) -> Router {
-    let state = A2aState { gateway };
+pub fn build_a2a_router(gateway: Arc<A2aGateway>, security: Arc<SecurityManager>) -> Router {
+    let state = A2aState { gateway, security };
 
-    Router::new()
-        .route("/.well-known/agent-card.json", get(get_agent_card))
+    let data_routes = Router::new()
         .route("/a2a", post(handle_rpc))
         .route("/a2a/v1/message:send", post(rest_send_message))
         .route("/a2a/v1/message:stream", post(rest_stream_message))
@@ -46,13 +47,136 @@ pub fn build_a2a_router(gateway: Arc<A2aGateway>) -> Router {
             "/a2a/v1/tasks/{id}/pushNotificationConfig",
             get(rest_get_push_config).post(rest_set_push_config),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_a2a_auth_when_enforcing,
+        ));
+
+    let admin_routes = Router::new()
         .route(
             "/admin/v1/a2a/remotes",
             get(list_remotes).post(register_remote),
         )
         .route("/admin/v1/a2a/remotes/{name}", delete(unregister_remote))
         .route("/admin/v1/a2a/stats", get(gateway_stats))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_a2a_admin_when_enforcing,
+        ));
+
+    Router::new()
+        .route("/.well-known/agent-card.json", get(get_agent_card))
+        .merge(data_routes)
+        .merge(admin_routes)
         .with_state(state)
+}
+
+async fn require_a2a_auth_when_enforcing(
+    State(state): State<A2aState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.security.is_enforcing() {
+        return next.run(req).await;
+    }
+    let auth_hdr = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let mtls_hdr = req
+        .headers()
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    match state.security.authenticate(auth_hdr, mtls_hdr).await {
+        Ok(_) => next.run(req).await,
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": err.to_string(),
+                "code": "unauthorized"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn require_a2a_admin_when_enforcing(
+    State(state): State<A2aState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.security.is_enforcing() {
+        return next.run(req).await;
+    }
+    let auth_hdr = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let mtls_hdr = req
+        .headers()
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    match state.security.authenticate(auth_hdr, mtls_hdr).await {
+        Ok(principal) if principal.is_admin() => next.run(req).await,
+        Ok(principal) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("admin role required for A2A admin endpoints (caller: {})", principal.subject),
+                "code": "forbidden"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": err.to_string(),
+                "code": "unauthorized"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn authenticate_a2a_caller(
+    security: &SecurityManager,
+    headers: &HeaderMap,
+) -> Option<Principal> {
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let mtls_hdr = headers
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    if auth_hdr.is_none() && mtls_hdr.is_none() {
+        return None;
+    }
+    security
+        .authenticate(auth_hdr, mtls_hdr)
+        .await
+        .ok()
+        .filter(|p| p.auth_method != "anonymous")
+}
+
+fn stamp_a2a_delegation(params: &mut SendMessageParams, caller: Option<&Principal>) {
+    // Strip any untrusted caller-supplied identity/delegation metadata first.
+    params
+        .message
+        .metadata
+        .remove("chaski.authenticated_caller");
+    params.message.metadata.remove("chaski.delegated_by");
+    params.message.metadata.remove("chaski.caller_auth_method");
+    if let Some(p) = caller {
+        params.message.metadata.insert(
+            "chaski.authenticated_caller".to_owned(),
+            Value::String(p.subject.clone()),
+        );
+        params.message.metadata.insert(
+            "chaski.delegated_by".to_owned(),
+            Value::String(p.subject.clone()),
+        );
+        params.message.metadata.insert(
+            "chaski.caller_auth_method".to_owned(),
+            Value::String(p.auth_method.clone()),
+        );
+    }
 }
 
 fn base_url_from_headers(headers: &HeaderMap) -> String {
@@ -76,7 +200,13 @@ async fn get_agent_card(
     Json(serde_json::to_value(card).unwrap_or_default())
 }
 
-async fn handle_rpc(State(state): State<A2aState>, Json(req): Json<A2aRpcRequest>) -> Response {
+async fn handle_rpc(
+    State(state): State<A2aState>,
+    headers: HeaderMap,
+    Json(mut req): Json<A2aRpcRequest>,
+) -> Response {
+    let caller = authenticate_a2a_caller(&state.security, &headers).await;
+
     if matches!(
         req.method.as_str(),
         "message/stream" | "SendStreamingMessage"
@@ -84,12 +214,26 @@ async fn handle_rpc(State(state): State<A2aState>, Json(req): Json<A2aRpcRequest
         let parsed: Result<SendMessageParams, _> =
             serde_json::from_value(req.params.unwrap_or_default());
         return match parsed {
-            Ok(params) => match state.gateway.send_message(params).await {
-                Ok(task) => task_sse_response(task),
-                Err(e) => A2aHttpError(e).into_response(),
-            },
+            Ok(mut params) => {
+                stamp_a2a_delegation(&mut params, caller.as_ref());
+                match state.gateway.send_message(params).await {
+                    Ok(task) => task_sse_response(task),
+                    Err(e) => A2aHttpError(e).into_response(),
+                }
+            }
             Err(e) => A2aHttpError(A2aError::InvalidParams(e.to_string())).into_response(),
         };
+    }
+
+    if matches!(req.method.as_str(), "message/send" | "SendMessage")
+        && let Some(raw_params) = req.params.take()
+    {
+        if let Ok(mut params) = serde_json::from_value::<SendMessageParams>(raw_params.clone()) {
+            stamp_a2a_delegation(&mut params, caller.as_ref());
+            req.params = serde_json::to_value(params).ok();
+        } else {
+            req.params = Some(raw_params);
+        }
     }
 
     if matches!(req.method.as_str(), "tasks/subscribe" | "SubscribeToTask") {
@@ -136,16 +280,22 @@ fn subscribe_sse_response(gateway: &A2aGateway, task_id: String) -> Response {
 
 async fn rest_send_message(
     State(state): State<A2aState>,
-    Json(params): Json<SendMessageParams>,
+    headers: HeaderMap,
+    Json(mut params): Json<SendMessageParams>,
 ) -> Result<Json<Value>, A2aHttpError> {
+    let caller = authenticate_a2a_caller(&state.security, &headers).await;
+    stamp_a2a_delegation(&mut params, caller.as_ref());
     let task = state.gateway.send_message(params).await?;
     Ok(Json(serde_json::to_value(task).unwrap_or_default()))
 }
 
 async fn rest_stream_message(
     State(state): State<A2aState>,
-    Json(params): Json<SendMessageParams>,
+    headers: HeaderMap,
+    Json(mut params): Json<SendMessageParams>,
 ) -> Result<Response, A2aHttpError> {
+    let caller = authenticate_a2a_caller(&state.security, &headers).await;
+    stamp_a2a_delegation(&mut params, caller.as_ref());
     let task = state.gateway.send_message(params).await?;
     Ok(task_sse_response(task))
 }
