@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{AgentRegistry, TaskManager};
+use chaski_auth::EgressFirewall;
 use chaski_core::{
     Broker, BrokerError, ExecutionJournal, build_causation_graph, causation_graph_to_otlp_json,
     diff_event_traces, export_stream_ndjson, inspect_dlq, now_ns, redrive_dlq, replay_stream,
@@ -34,6 +35,7 @@ struct ObsState {
     mcp_gateway: Arc<McpGateway>,
     a2a_gateway: Arc<A2aGateway>,
     chaskidb: Arc<ChaskiDb>,
+    egress: Arc<EgressFirewall>,
     started_at: Instant,
 }
 
@@ -48,6 +50,7 @@ pub fn build_obs_router(
     mcp_gateway: Arc<McpGateway>,
     a2a_gateway: Arc<A2aGateway>,
     chaskidb: Arc<ChaskiDb>,
+    egress: Arc<EgressFirewall>,
 ) -> Router {
     let state = ObsState {
         broker,
@@ -58,6 +61,7 @@ pub fn build_obs_router(
         mcp_gateway,
         a2a_gateway,
         chaskidb,
+        egress,
         started_at: Instant::now(),
     };
 
@@ -590,11 +594,11 @@ async fn push_otlp_traces(
     State(state): State<ObsState>,
     Json(body): Json<OtlpPushBody>,
 ) -> Result<Response, ObsHttpError> {
-    if !body.endpoint.starts_with("http://") && !body.endpoint.starts_with("https://") {
-        return Err(ObsHttpError(BrokerError::InvalidArgument(
-            "endpoint must start with http:// or https://".to_owned(),
-        )));
-    }
+    let validated = state
+        .egress
+        .validate_url(&body.endpoint)
+        .await
+        .map_err(|v| ObsHttpError(BrokerError::InvalidArgument(v.to_string())))?;
     let task_filter = (!body.task_id.is_empty()).then_some(body.task_id.as_str());
     let corr_filter = (!body.correlation_id.is_empty()).then_some(body.correlation_id.as_str());
     let graph = build_causation_graph(
@@ -611,7 +615,18 @@ async fn push_otlp_traces(
         body.service_name.as_str()
     };
     let payload = causation_graph_to_otlp_json(&graph, svc);
-    let client = reqwest::Client::new();
+    let pinned_addrs = validated.socket_addrs();
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    if !pinned_addrs.is_empty() && validated.host.parse::<std::net::IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&validated.host, &pinned_addrs);
+    }
+    let client = builder.build().map_err(|e| {
+        ObsHttpError(BrokerError::InvalidArgument(format!(
+            "HTTP client error: {e}"
+        )))
+    })?;
     match client.post(&body.endpoint).json(&payload).send().await {
         Ok(resp) => {
             let status_code = resp.status().as_u16();

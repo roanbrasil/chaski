@@ -88,7 +88,34 @@ async fn otlp_trace_export_live_push_and_ndjson_audit_export_e2e() {
     assert_eq!(spans[1]["traceId"], trace_id);
     assert_eq!(spans[1]["parentSpanId"], spans[0]["spanId"]);
 
-    // 2. POST /admin/v1/traces/otlp/push -> push into a real local mock OTLP collector
+    // 2a. SSRF egress firewall blocks private/IMDS OTLP endpoints by default
+    let blocked_resp = client
+        .post(format!("{base}/admin/v1/traces/otlp/push"))
+        .json(&json!({
+            "endpoint": "http://169.254.169.254/v1/traces",
+            "namespace": "default",
+            "correlation_id": "case-42"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status().as_u16(), 400);
+
+    // 2b. Explicitly allowlist local loopback collector for this E2E test
+    client
+        .put(format!("{base}/admin/v1/auth/egress"))
+        .json(&json!({
+            "enabled": true,
+            "allow_private_ips": false,
+            "require_https": false,
+            "allowed_hosts": ["127.0.0.1"],
+            "blocked_hosts": ["metadata.google.internal"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // 2c. POST /admin/v1/traces/otlp/push -> push into a real local mock OTLP collector
     let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let rec_clone = Arc::clone(&received);
     let mock_router = Router::new().route(
