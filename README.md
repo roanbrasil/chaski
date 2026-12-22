@@ -35,7 +35,7 @@ Traditional message brokers (Kafka, NATS, RabbitMQ) were built for deterministic
 - **Embedded `ChaskiDB` with Sub-Millisecond Retrieval:** Pure-Rust HNSW v2 (`SQ8` quantization + `f32` rescore + `MMR`) + `BM25` (`RRF`) + HippoRAG Personalized PageRank — measured at **`208.9 µs` p50**, **`3,011 QPS`** (single-threaded), and **`96.2% Recall@10`**, with persisted HNSW checkpoints for instant warm boot.
 - **Zero-Trust & Compliance Built Into the Data Plane:** SSRF Egress Firewall, Data-Plane Secret Redaction & Prompt-Injection Guardrails, **Ed25519 Event Provenance & Attenuated Delegation Chains** (Confused Deputy prevention), **LGPD/GDPR PII `AES-256-GCM` Envelope Encryption & Crypto-Shredding**, and **Policy-as-Code MCP Tool Sandboxing with Auto-HITL Escalation**.
 - **Framework-Agnostic & Standards-First:** Works seamlessly with **LangGraph, CrewAI, OpenAI Agents SDK, Claude Agent SDK**, or custom agents over **MCP `2026-07-28`**, **A2A `v1.0`**, **OpenAPI 3.1**, **AsyncAPI 3.0**, **LLMAPI 1.0 / `llms.txt`**, **AAIF `AGENTS.md`**, and **CSA/OWASP `AgBOM`**.
-- **Edge-to-Cluster Ready:** Runs comfortably on a laptop or Raspberry Pi 5 (`lightweight` profile) and scales to a multi-node **Raft cluster** with follower-to-leader write forwarding.
+- **Edge Ready:** Runs comfortably on a laptop or Raspberry Pi 5 (`lightweight` profile). Raft clustering is **experimental**: the standard binary starts one standalone broker.
 
 ### Chaski vs. Traditional Multi-Agent Stack
 
@@ -85,9 +85,22 @@ See the complete visual walkthrough in [Web Console Guide](docs/guides/web-conso
 
 ### Option 1: Docker (GHCR)
 
+Try it on your own machine. Authentication is off, so the ports are published on loopback only:
+
 ```bash
-docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:v1.3.0
+docker run --rm -e CHASKI_ALLOW_INSECURE_LISTEN=true \
+  -p 127.0.0.1:50051:50051 -p 127.0.0.1:8080:8080 ghcr.io/roanbrasil/chaski:v1.3.0
 ```
+
+To share a broker, turn authentication on. `docker compose up` reads both secrets from the environment:
+
+```bash
+export CHASKI_STREAM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+export CHASKI_MASTER_KEK_B64="$(openssl rand -base64 32)"
+docker compose up --build chaski
+```
+
+Keep both values in a secret manager. The broker cannot open encrypted data without the master key. See the [security guide](docs/guides/security.md) for keys, roles and network rules.
 
 Open:
 - **Web Console**: `http://127.0.0.1:8080/ui`
@@ -208,3 +221,10 @@ The cap is four UTF-8 bytes per requested token up to 32,000 estimated tokens. `
 For `POST /v1/db/impact`, a query owner can submit a change such as
 `{"state":"transition","id":"B","before":null,"after":{"id":"B","rank":2,"projection":{"name":"Hotel B"}}}`.
 Use null only for known ineligible or absent rows. Send `{"state":"unknown"}` for missing evidence and `{"state":"policy_changed"}` when eligibility or ranking rules change. Both require revalidation. A contradictory before-image or a stale previous revision also forces revalidation. The caller computes eligibility and ranks, applies the returned invalidation, and advances the revision atomically.
+
+---
+
+<p align="center">
+  <a href="https://daath.ai"><img src="assets/daath-logo.webp" alt="daath.ai logo" width="64" /></a><br/>
+  Developed by <a href="https://daath.ai">daath.ai</a>
+</p>

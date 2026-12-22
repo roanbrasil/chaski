@@ -28,7 +28,7 @@ Para explorar o console com dados de demonstração, execute `bash examples/seed
 
 ## Triagem completa
 
-Execute em ambiente local isolado com perfil padrão, sem clientes concorrentes. Use um diretório novo por execução para isolar caches, concessões e histórico. O servidor de demonstração registra um simulador chamado `local-echo` para os nomes `chaski-echo` e `gpt-4o-mini`. Selecionar o segundo nome também usa a simulação local.
+Execute em ambiente local isolado com perfil padrão, sem clientes concorrentes. Use um diretório novo por execução para isolar caches, concessões e histórico. O servidor de demonstração registra um simulador chamado `local-echo` para os nomes `chaski-echo` e `chaski-echo-alt`. Um broker iniciado com token de administrador não registra o simulador: configure um provedor real.
 
 ```sh
 # Terminal 1

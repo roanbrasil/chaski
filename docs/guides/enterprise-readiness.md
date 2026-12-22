@@ -8,6 +8,7 @@ Both default and lightweight servers support this explicit profile. Place the br
 
 ```sh
 export CHASKI_SECURITY_PROFILE=restricted
+: "${CHASKI_MASTER_KEK_B64:?inject a stable base64-encoded 32-byte key}"
 export CHASKI_HTTP_ADDR=127.0.0.1:8080
 export CHASKI_GRPC_ADDR=127.0.0.1:50051
 export CHASKI_STREAM_ADMIN_TOKEN_FILE=/run/secrets/chaski-admin
@@ -19,9 +20,36 @@ chaski-server
 
 Use a secret manager to generate at least 32 random bytes, encoded as visible ASCII. The broker checks length and format, not entropy. Mount a regular file readable only by the service account (0400 or 0600 on Unix), in a trusted directory. A single trailing LF or CRLF is allowed. Maximum file credential length is 4,096 characters. Alternatively use CHASKI_STREAM_ADMIN_TOKEN. Setting both sources is rejected. Secrets load at startup. Rotate by restarting under a planned maintenance window and verify old credentials fail. Restore stream-access.redb with its matching stream metadata. Revoking an agent grant and rotating the administrator credential are separate operations.
 
-The restricted profile rejects non-loopback listeners and missing credentials. Without the profile a new installation can run without authentication. Keep the management plane, internal Raft routes, metrics and console inaccessible from public networks. Health endpoints are intentionally unauthenticated. Terminate TLS at the proxy, verify client identity, restrict authorized routes, limit body size and connections, redact Authorization and request bodies, and validate proxy-to-broker isolation. Reject ambiguous bearer headers at the edge. The broker also requires a single credential when protected. Do not infer native TLS or network isolation from the profile. The experimental quorum server requires separately secured peer networking. Its cross-host transport is outside this profile's validated scope.
+The restricted profile rejects non-loopback listeners and missing credentials. Without the profile, a broker that has no administrator credential listens on loopback only. Keep the management plane, internal Raft routes, metrics and console inaccessible from public networks. Health endpoints are intentionally unauthenticated. Terminate TLS at the proxy, verify client identity, restrict authorized routes, limit body size and connections, redact Authorization and request bodies, and validate proxy-to-broker isolation. Reject ambiguous bearer headers at the edge. The broker also requires a single credential when protected. Do not infer native TLS or network isolation from the profile. The experimental quorum server requires separately secured peer networking. Its cross-host transport is outside this profile's validated scope.
 
-Use separate short-lived grants by namespace, stream incarnation, role and consumer group. Never supply administrator credentials to model prompts, agent tools or browser storage. Native delivery carries per-destination credentials in the request body. Exclude those bodies from traces and error capture. Bound agent egress and require independent approval before irreversible tool calls. [OWASP Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/) explains why downstream authorization and least privilege remain essential even when model output looks legitimate.
+Use separate short-lived grants by namespace, stream incarnation, role and consumer group. Never supply administrator credentials to model prompts or agent tools. The web console keeps the credential of the signed-in operator in that browser tab until it is closed. Native delivery carries per-destination credentials in the request body. Exclude those bodies from traces and error capture. Bound agent egress and require independent approval before irreversible tool calls. [OWASP Excessive Agency](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/) explains why downstream authorization and least privilege remain essential even when model output looks legitimate.
+
+## Pilot migration and rollback
+
+The [security guide](security.md) describes open and closed brokers, credentials and environment variables. Read these points before upgrading an existing installation:
+
+- A broker without an administrator credential no longer listens beyond loopback. Configure the credential, or set CHASKI_ALLOW_INSECURE_LISTEN=true when an isolated network protects it.
+- An audit chain that an earlier version restarted contains a real break, because that version began a new chain. Verification reports it. Export the old chain and record the reason before relying on the check.
+- A key previously generated in security.redb still opens existing PII. To move to an external key, configure exactly that value. A different key stops the broker from starting. Never delete the local key.
+
+1. Stop the broker and copy all data and metadata roots as one generation. Keep the previous binary, deployment configuration and secret versions. Never copy an active redb file as a backup.
+2. Restore to empty independent roots with matching secrets and mount points. Configure a local trusted proxy for TLS. Use a restricted management service identity for administrative calls. Operators sign in to the console with an administrator API key.
+3. Verify key revocations, grant expiry, protected payloads, audit continuity and consumer offsets before resuming producers. The automated smoke test covers a stopped single-root restore on the same machine. Cross-host recovery remains unverified.
+4. For rollback, quiesce producers and restore the matched generation. Reconcile writes since the backup and reapply later revocations before authorizing clients. Old binaries must remain isolated.
+
+The Helm chart expects a pre-provisioned Secret named by existingSecret containing CHASKI_STREAM_ADMIN_TOKEN and CHASKI_MASTER_KEK_B64. It uses authenticated network listeners. Terminate TLS and limit ingress separately. The systemd unit uses the restricted loopback profile and a root-only /etc/chaski/credentials.env file. Supply the same two secrets through your deployment environment for Compose. Restrict access to container metadata. Configure monitoring with an authenticated proxy before scraping metrics.
+
+## Agent credentials and boundaries
+
+Give each agent its own API key, limited to its namespaces. The same key works on HTTP, gRPC, MCP and A2A. MCP tools and A2A tasks are limited to the namespaces of the key, and tool sandbox policies apply to the authenticated agent. Combine the key with a sandbox policy that lists allowed_tools and allowed_streams.
+
+Use gateway virtual keys for chat and embeddings. Their hashed records and spend persist. Requests interrupted by a crash release their reservation at the next start, so reconcile with the provider's bill. Rate windows remain in memory.
+
+HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, inbound sources and MCP triggers persist. These registries are still in memory and must be recreated after a restart: agents, windows, wire taps, splitters, MCP servers, A2A remotes and connectors.
+
+Audit verification reads the whole chain. It does not prove the absence of truncation without an independent trusted checkpoint. Do not prune this stream without a verified retention and checkpoint policy.
+
+Release workflows request SPDX dependency manifests and signed build provenance for archives, manifests and image digests. Validate output on a controlled release before relying on it. Verify a downloaded archive using gh attestation verify FILE --repo roanbrasil/chaski. These CI changes need a real release run.
 
 ## Evidence and limits
 
@@ -62,3 +90,13 @@ python3 tools/check_write_slo.py --expected 7200 --deadline-ms 100 --required 0.
 
 Supply one CSV per empty single-partition stream with unique IDs, no retries and columns arrival, status, sequence, dispatch_lag_ms, total_ms. Arrival indices start at zero. Times start at the planned arrival. Use status 202 and a positive sequence for a successful publish, zero sequence for failures, and status zero for transport errors. The checker requires complete arrival and sequence sets. Its numerator includes only successes within deadline. Every scheduled attempt counts in the denominator. Any failed run returns a nonzero exit status. This measures producer responses. Verify consumer completion and business effects independently.
 Use a private maintainer channel for security reports. If GitHub private vulnerability reporting is available, use the repository Security tab. Include the affected version, deployment profile, affected boundary and a sanitized description of expected and observed behavior. Keep tokens, keys, customer events and sensitive logs out of public issues.
+
+## Operating a single node
+
+**Schedules.** A run is counted after its event is stored. After a crash the broker publishes the same event ID again and drops the duplicate while the ID is in the deduplication window. Consumers still need their own durable idempotency. Missed ticks are merged into one.
+
+**Registrations at rest.** Webhooks, schedules, pipes, inbound sources, MCP triggers and AI Gateway keys live in control-plane.redb, sealed with the external master key when one is configured. Back up that file with the rest of the stopped broker. During a restore, isolate the instance until you have checked its webhooks and schedules, because they start working at once. Registered webhooks survive a restart, but deliveries in progress do not.
+
+**Read-only console.** deploy/caddy/Caddyfile serves the console on localhost port 8443 and requires an operator certificate. Set CERT_DIR with server.crt, server.key and operators.crt, and give Caddy CHASKI_STREAM_ADMIN_TOKEN from a secret manager. Every accepted certificate has the same read access. tools/check_console_mtls.py exercises this setup with throwaway certificates.
+
+**Cluster.** Still experimental. Peers need CHASKI_RAFT_SHARED_SECRET, with at least 32 characters and different from the administrator token. Peer traffic is plain HTTP unless the peer URLs use HTTPS, so keep it on a private network.

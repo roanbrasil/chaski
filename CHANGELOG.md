@@ -5,6 +5,30 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Upgrade notes
+- A broker without an administrator credential now listens on loopback only. Set `CHASKI_STREAM_ADMIN_TOKEN_FILE`, or `CHASKI_ALLOW_INSECURE_LISTEN=true` on an isolated network.
+- `x-client-cert-subject` counts only together with `CHASKI_MTLS_PROXY_SECRET`.
+- Once enforcement is on, every route needs a credential, including metrics and API descriptions. Give Prometheus a key with the `metrics` role.
+- Audit chains that an earlier version restarted contain a real break, which verification now reports.
+- MCP upstreams on private addresses need `allow_private_urls`.
+- The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
+
+### Security
+- HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
+- Every external event passes the same authorization, guardrail, provenance and PII checks, whichever protocol carries it.
+- API keys, policies, enforcement and the audit chain survive restarts. Audit verification covers the whole chain.
+- Tool sandbox policies apply to the authenticated agent. MCP and A2A callers stay inside their namespaces.
+- Outbound requests check the address after DNS resolution.
+- Raft peer RPCs need a shared secret outside an open loopback cluster.
+- A replayed inbound webhook is deduplicated.
+
+### Added
+- Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
+- The web console has a sign-in page.
+- GitHub Actions are pinned by commit. Releases include an SBOM and build provenance.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added
