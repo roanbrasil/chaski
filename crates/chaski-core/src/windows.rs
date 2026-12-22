@@ -344,6 +344,10 @@ impl CoalescingWindowEngine {
 
     /// Flushes all partition buckets whose time/debounce deadline has expired at `current_ns`.
     pub async fn tick_flush(&self, current_ns: i64) -> Vec<FlushedBatch> {
+        // A clustered follower cannot publish. Keep the state for the leader.
+        if !self.broker.accepts_writes() {
+            return Vec::new();
+        }
         let expired: Vec<(CoalescingWindowRule, String, PartitionBucket)> = {
             let mut map = self.windows.write().await;
             let mut due = Vec::new();

@@ -446,6 +446,69 @@ async fn quorum_publish_survives_leader_partition_without_local_fallback() {
 }
 
 #[tokio::test]
+async fn quorum_streams_and_receipts_reach_followers_and_survive_failover() {
+    use chaski_log::{InMemoryNodeTransport, InMemoryRaftNetwork};
+    use std::sync::Arc;
+    let root = tempdir().unwrap();
+    let network = Arc::new(InMemoryRaftNetwork::new());
+    let mut brokers = Vec::new();
+    let mut nodes = Vec::new();
+    for id in 1..=3 {
+        let (broker, node) = Broker::open_quorum(
+            &root.path().join(id.to_string()),
+            id,
+            vec![1, 2, 3],
+            Arc::new(InMemoryNodeTransport::new(id, network.clone())),
+        )
+        .await
+        .unwrap();
+        network.register(node.clone()).await;
+        brokers.push(broker);
+        nodes.push(node);
+    }
+    // Only the leader provisions the stream. The followers learn it from the log.
+    assert!(nodes[0].start_election().await);
+    brokers[0]
+        .create_stream(StreamConfig::new("default", "orders"))
+        .unwrap();
+    let first = brokers[0]
+        .publish("default", "orders", make_event("a", "acct", "one"))
+        .await
+        .unwrap();
+    assert!(!first.deduplicated);
+    // A follower refuses writes instead of storing them locally.
+    assert!(
+        brokers[1]
+            .publish("default", "orders", make_event("b", "acct", "x"))
+            .await
+            .is_err()
+    );
+    nodes[0].heartbeat().await.unwrap();
+    // The receipt is replicated: the new leader recognizes the repeat and a changed payload.
+    assert!(nodes[1].start_election().await);
+    let repeat = brokers[1]
+        .publish("default", "orders", make_event("a", "acct", "one"))
+        .await
+        .unwrap();
+    assert!(repeat.deduplicated);
+    assert_eq!(repeat.sequence, first.sequence);
+    assert!(
+        brokers[1]
+            .publish("default", "orders", make_event("a", "acct", "different"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        brokers[1]
+            .read_events("default", "orders", 1, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn grouped_segment_receipts_match_data_after_reopen() {
     let root = tempdir().unwrap();
     let broker = Broker::open(root.path()).unwrap();
