@@ -35,7 +35,7 @@ async fn openai_compatible_ai_gateway_http_and_sse_e2e() {
         .json()
         .await
         .unwrap();
-    assert!(models["data"].as_array().unwrap().len() >= 2);
+    assert_ne!(models["data"].as_array().unwrap().len(), 0);
 
     // 2. Issue virtual key via /admin/v1/ai/keys
     let key_resp: serde_json::Value = http
@@ -136,9 +136,18 @@ async fn pricing_overrides_fallback_and_cache() {
             .error_for_status()
             .unwrap();
     }
+    server
+        .ai_gateway
+        .register_provider(std::sync::Arc::new(
+            chaski_gateway_ai::MockEchoProvider::new(
+                "test-secondary",
+                vec!["test-secondary-model".to_owned()],
+            ),
+        ))
+        .await;
     let mut total = 0;
     for (model, input, output) in [
-        ("gpt-4o-mini", 2u64, 4u64),
+        ("test-secondary-model", 2u64, 4u64),
         ("chaski-echo", 5, 7),
         ("chaski-echo", 0, 0),
     ] {

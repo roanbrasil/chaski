@@ -6,6 +6,7 @@
 //! audit logging on `_sys.timers`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -210,6 +211,7 @@ fn ms_to_ns(ms: u64) -> i64 {
 pub struct EventScheduler {
     broker: Arc<Broker>,
     schedules: RwLock<HashMap<String, ScheduleRecord>>,
+    store_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EventScheduler {
@@ -219,12 +221,59 @@ impl std::fmt::Debug for EventScheduler {
 }
 
 impl EventScheduler {
-    /// Creates a new [`EventScheduler`] bound to `broker`.
+    /// Creates a new in-memory [`EventScheduler`] bound to `broker`.
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
             schedules: RwLock::new(HashMap::new()),
+            store_path: None,
+        }
+    }
+
+    /// Opens a durable [`EventScheduler`] persisting schedule state atomically at `store_path`.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::InvalidArgument`] if an existing schedules file cannot be read or parsed.
+    pub fn open(broker: Arc<Broker>, store_path: PathBuf) -> BrokerResult<Self> {
+        let mut initial = HashMap::new();
+        if store_path.exists() {
+            let raw = std::fs::read(&store_path).map_err(|e| {
+                BrokerError::InvalidArgument(format!("failed to read schedules store: {e}"))
+            })?;
+            let saved: Vec<ScheduleRecord> = serde_json::from_slice(&raw).map_err(|e| {
+                BrokerError::InvalidArgument(format!("failed to parse schedules store: {e}"))
+            })?;
+            for rec in saved {
+                initial.insert(rec.id.clone(), rec);
+            }
+        }
+        Ok(Self {
+            broker,
+            schedules: RwLock::new(initial),
+            store_path: Some(store_path),
+        })
+    }
+
+    fn persist_snapshot(&self, map: &HashMap<String, ScheduleRecord>) {
+        let Some(path) = &self.store_path else {
+            return;
+        };
+        let snapshot: Vec<&ScheduleRecord> = map.values().collect();
+        let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            let _ = std::fs::rename(&tmp, path);
         }
     }
 
@@ -286,7 +335,11 @@ impl EventScheduler {
             last_fired_at_ns: None,
         };
 
-        self.schedules.write().await.insert(id, rec.clone());
+        {
+            let mut map = self.schedules.write().await;
+            map.insert(id, rec.clone());
+            self.persist_snapshot(&map);
+        }
         self.emit_timer_audit(&namespace, "chaski.timer.created", &rec)
             .await;
         Ok(rec)
@@ -320,7 +373,9 @@ impl EventScheduler {
                 BrokerError::InvalidArgument(format!("schedule '{id}' not found"))
             })?;
             entry.paused = true;
-            entry.clone()
+            let cloned = entry.clone();
+            self.persist_snapshot(&map);
+            cloned
         };
         self.emit_timer_audit(&rec.namespace, "chaski.timer.paused", &rec)
             .await;
@@ -339,7 +394,9 @@ impl EventScheduler {
             })?;
             entry.paused = false;
             entry.next_fire_at_ns = now_ns().saturating_add(ms_to_ns(entry.interval_ms));
-            entry.clone()
+            let cloned = entry.clone();
+            self.persist_snapshot(&map);
+            cloned
         };
         self.emit_timer_audit(&rec.namespace, "chaski.timer.resumed", &rec)
             .await;
@@ -348,7 +405,14 @@ impl EventScheduler {
 
     /// Deletes a schedule by ID.
     pub async fn delete(&self, id: &str) -> bool {
-        let removed = self.schedules.write().await.remove(id);
+        let removed = {
+            let mut map = self.schedules.write().await;
+            let item = map.remove(id);
+            if item.is_some() {
+                self.persist_snapshot(&map);
+            }
+            item
+        };
         if let Some(rec) = removed {
             self.emit_timer_audit(&rec.namespace, "chaski.timer.deleted", &rec)
                 .await;
@@ -377,7 +441,9 @@ impl EventScheduler {
             {
                 entry.paused = true;
             }
-            (entry.clone(), entry.run_count)
+            let out = (entry.clone(), entry.run_count);
+            self.persist_snapshot(&map);
+            out
         };
         self.publish_fire(&rec, run_number, now).await
     }
@@ -402,6 +468,9 @@ impl EventScheduler {
                     entry.paused = true;
                 }
                 ready.push((entry.clone(), entry.run_count));
+            }
+            if !ready.is_empty() {
+                self.persist_snapshot(&map);
             }
             ready
         };

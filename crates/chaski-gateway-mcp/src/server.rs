@@ -602,8 +602,18 @@ impl McpGateway {
     ) -> McpResult<Value> {
         let params = params
             .ok_or_else(|| McpError::InvalidParams("missing tools/call params".to_owned()))?;
-        let mut call: ToolCallParams = serde_json::from_value(params)
-            .map_err(|e| McpError::InvalidParams(format!("invalid tools/call params: {e}")))?;
+        let obj = params
+            .as_object()
+            .ok_or_else(|| McpError::InvalidParams("tools/call params must be an object".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| McpError::InvalidParams("invalid or missing tool name".to_owned()))?
+            .to_owned();
+        let arguments = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let mut call = ToolCallParams { name, arguments };
 
         let started = Instant::now();
         self.total_tool_calls.fetch_add(1, Ordering::Relaxed);
@@ -1260,11 +1270,50 @@ impl McpGateway {
     }
 
     async fn handle_events_poll(&self, params: Option<Value>) -> McpResult<Value> {
-        let p: EventsPollParams = serde_json::from_value(
-            params
-                .ok_or_else(|| McpError::InvalidParams("missing events/poll params".to_owned()))?,
-        )
-        .map_err(|e| McpError::InvalidParams(format!("invalid events/poll params: {e}")))?;
+        let params = params
+            .ok_or_else(|| McpError::InvalidParams("missing events/poll params".to_owned()))?;
+        let obj = params.as_object().ok_or_else(|| {
+            McpError::InvalidParams("events/poll params must be an object".to_owned())
+        })?;
+        let stream = obj
+            .get("stream")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| McpError::InvalidParams("invalid or missing stream".to_owned()))?
+            .to_owned();
+        let namespace = obj
+            .get("namespace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .unwrap_or("default")
+            .to_owned();
+        let cursor = obj.get("cursor").and_then(Value::as_u64).unwrap_or(1);
+        let limit = obj
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .map_or(50, |v| v.clamp(1, 200));
+        let event_type_filter = obj
+            .get("eventTypeFilter")
+            .or_else(|| obj.get("event_type_filter"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .take(64)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let p = EventsPollParams {
+            namespace,
+            stream,
+            cursor,
+            limit,
+            event_type_filter,
+        };
         let res = poll_stream_events(&self.broker, &p).await?;
         Ok(serde_json::to_value(res)?)
     }

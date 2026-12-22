@@ -40,8 +40,7 @@ pub fn build_mcp_router(
         tasks,
     };
 
-    Router::new()
-        .route("/mcp", post(handle_mcp_post))
+    let admin_routes = Router::new()
         .route(
             "/admin/v1/mcp/servers",
             get(list_servers).post(register_server),
@@ -57,7 +56,52 @@ pub fn build_mcp_router(
             post(dispatch_trigger),
         )
         .route("/admin/v1/mcp/stats", get(gateway_stats))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_mcp_admin_when_enforcing,
+        ));
+
+    Router::new()
+        .route("/mcp", post(handle_mcp_post))
+        .merge(admin_routes)
         .with_state(state)
+}
+
+async fn require_mcp_admin_when_enforcing(
+    State(state): State<McpState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.security.is_enforcing() {
+        return next.run(req).await;
+    }
+    let auth_hdr = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let mtls_hdr = req
+        .headers()
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    match state.security.authenticate(auth_hdr, mtls_hdr).await {
+        Ok(principal) if principal.is_admin() => next.run(req).await,
+        Ok(principal) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("admin role required for MCP admin endpoints (caller: {})", principal.subject),
+                "code": "forbidden"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": err.to_string(),
+                "code": "unauthorized"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 fn extract_context(headers: &HeaderMap) -> RequestContext {
@@ -107,26 +151,10 @@ async fn handle_mcp_post(
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    // MCP 2026-07-28 `subscriptions/listen`: long-lived POST response SSE stream.
-    if req.method == "subscriptions/listen" {
-        let rx = state.gateway.subscribe_notifications();
-        let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-            Ok(notification) => {
-                let data = serde_json::to_string(&notification).unwrap_or_default();
-                Some(Ok::<SseEvent, Infallible>(
-                    SseEvent::default().event("message").data(data),
-                ))
-            }
-            Err(_) => None,
-        });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
-    }
-
     let mut ctx = extract_context(&headers);
 
     // Derive verified agent identity from Authorization credentials when present,
+    // enforce AuthN across ALL MCP methods (including `subscriptions/listen`) when enforcing,
     // and NEVER skip ToolSandbox evaluation when `X-Chaski-Agent-Id` is omitted.
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let mtls_hdr = headers
@@ -150,6 +178,23 @@ async fn handle_mcp_post(
                     .into_response();
             }
         }
+    }
+
+    // MCP 2026-07-28 `subscriptions/listen`: long-lived POST response SSE stream.
+    if req.method == "subscriptions/listen" {
+        let rx = state.gateway.subscribe_notifications();
+        let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+            Ok(notification) => {
+                let data = serde_json::to_string(&notification).unwrap_or_default();
+                Some(Ok::<SseEvent, Infallible>(
+                    SseEvent::default().event("message").data(data),
+                ))
+            }
+            Err(_) => None,
+        });
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
     }
 
     // Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation (#151)

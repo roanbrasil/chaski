@@ -233,11 +233,14 @@ where
     let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
-    let ai_gateway = build_default_ai_gateway(Arc::clone(&broker)).await;
+    let ai_gateway = build_default_ai_gateway(Arc::clone(&broker), &config.data_dir).await?;
     let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
-    let scheduler = Arc::new(EventScheduler::new(Arc::clone(&broker)));
+    let scheduler = Arc::new(EventScheduler::open(
+        Arc::clone(&broker),
+        config.data_dir.join("schedules.json"),
+    )?);
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     let _ = sagas.rebuild_from_log("default").await;
@@ -313,8 +316,9 @@ where
         .await;
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
-    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress(
+    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress_and_store(
         security.egress(),
+        security.store(),
     ));
     let connectors = Arc::new(connect_http::ConnectorEngine::new(
         Arc::clone(&broker),
@@ -436,13 +440,19 @@ where
             object_store,
         ))
         .merge(prices)
-        .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
+        .merge(ai_http::build_ai_router(
+            Arc::clone(&ai_for_task),
+            Arc::clone(&sec_for_task),
+        ))
         .merge(mcp_http::build_mcp_router(
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
             Arc::clone(&tasks_for_task),
         ))
-        .merge(a2a_http::build_a2a_router(Arc::clone(&a2a_for_task)))
+        .merge(a2a_http::build_a2a_router(
+            Arc::clone(&a2a_for_task),
+            Arc::clone(&sec_for_task),
+        ))
         .merge(discovery_http::build_discovery_router(
             Arc::clone(&broker_for_task),
             Arc::clone(&schema_for_task),
@@ -595,13 +605,22 @@ fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>, gathers: &Arc<GatherCo
     });
 }
 
-async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
+async fn build_default_ai_gateway(
+    broker: Arc<Broker>,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Arc<AiGateway>> {
     let ai_gateway = Arc::new(AiGateway::new(Some(broker)));
     ai_gateway
-        .register_provider(Arc::new(MockEchoProvider::new(
-            "local-echo",
-            vec!["chaski-echo".to_owned(), "gpt-4o-mini".to_owned()],
-        )))
+        .attach_keys_store(data_dir.join("ai_keys.json"))
+        .await?;
+    let mut mock_models = vec!["chaski-echo".to_owned()];
+    let allow_mock_openai = std::env::var("CHASKI_AI_MOCK_OPENAI")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if allow_mock_openai {
+        mock_models.push("gpt-4o-mini".to_owned());
+    }
+    ai_gateway
+        .register_provider(Arc::new(MockEchoProvider::new("local-echo", mock_models)))
         .await;
     ai_gateway
         .add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
@@ -617,7 +636,7 @@ async fn build_default_ai_gateway(broker: Arc<Broker>) -> Arc<AiGateway> {
             .set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
             .await;
     }
-    ai_gateway
+    Ok(ai_gateway)
 }
 
 async fn serve_grpc(
