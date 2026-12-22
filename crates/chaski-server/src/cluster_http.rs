@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,7 +17,30 @@ use chaski_log::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
+
+const RAFT_TOKEN_HEADER: &str = "x-chaski-raft-token";
+
+fn raft_shared_secret_from_env() -> Option<String> {
+    std::env::var("CHASKI_RAFT_SHARED_SECRET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn verify_raft_token(expected: Option<&str>, headers: &HeaderMap) -> bool {
+    let Some(secret) = expected else {
+        return true;
+    };
+    let Some(provided) = headers.get(RAFT_TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let expected_digest = Sha256::digest(secret.as_bytes());
+    let provided_digest = Sha256::digest(provided.as_bytes());
+    bool::from(expected_digest.as_slice().ct_eq(provided_digest.as_slice()))
+}
 
 /// Cluster topology configuration for multi-node HTTP Raft deployments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +76,7 @@ impl Default for ClusterConfig {
 pub struct HttpRaftTransport {
     peers: RwLock<HashMap<NodeId, String>>,
     client: reqwest::Client,
+    shared_secret: Option<String>,
 }
 
 impl HttpRaftTransport {
@@ -61,11 +85,13 @@ impl HttpRaftTransport {
     pub fn new(peers: BTreeMap<NodeId, String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             peers: RwLock::new(peers.into_iter().collect()),
             client,
+            shared_secret: raft_shared_secret_from_env(),
         }
     }
 
@@ -100,15 +126,13 @@ impl RaftTransport for HttpRaftTransport {
         req: RequestVoteRequest,
     ) -> LogResult<RequestVoteResponse> {
         let base = self.peer_url(target).await?;
-        let resp = self
-            .client
-            .post(format!("{base}/internal/raft/vote"))
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| {
-                LogError::Raft(format!("HTTP RequestVote to peer {target} failed: {e}"))
-            })?;
+        let mut builder = self.client.post(format!("{base}/internal/raft/vote"));
+        if let Some(secret) = self.shared_secret.as_deref() {
+            builder = builder.header(RAFT_TOKEN_HEADER, secret);
+        }
+        let resp = builder.json(&req).send().await.map_err(|e| {
+            LogError::Raft(format!("HTTP RequestVote to peer {target} failed: {e}"))
+        })?;
         if !resp.status().is_success() {
             return Err(LogError::Raft(format!(
                 "HTTP RequestVote to peer {target} returned {}",
@@ -126,15 +150,13 @@ impl RaftTransport for HttpRaftTransport {
         req: AppendEntriesRequest,
     ) -> LogResult<AppendEntriesResponse> {
         let base = self.peer_url(target).await?;
-        let resp = self
-            .client
-            .post(format!("{base}/internal/raft/append"))
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| {
-                LogError::Raft(format!("HTTP AppendEntries to peer {target} failed: {e}"))
-            })?;
+        let mut builder = self.client.post(format!("{base}/internal/raft/append"));
+        if let Some(secret) = self.shared_secret.as_deref() {
+            builder = builder.header(RAFT_TOKEN_HEADER, secret);
+        }
+        let resp = builder.json(&req).send().await.map_err(|e| {
+            LogError::Raft(format!("HTTP AppendEntries to peer {target} failed: {e}"))
+        })?;
         if !resp.status().is_success() {
             return Err(LogError::Raft(format!(
                 "HTTP AppendEntries to peer {target} returned {}",
@@ -153,6 +175,7 @@ struct ClusterState {
     transport: Option<Arc<HttpRaftTransport>>,
     local_http_url: String,
     client: reqwest::Client,
+    shared_secret: Option<String>,
 }
 
 /// Builds the `/admin/v1/cluster/*` and `/internal/raft/*` Axum router.
@@ -163,6 +186,7 @@ pub fn build_cluster_router(
 ) -> Router {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let state = ClusterState {
@@ -170,6 +194,7 @@ pub fn build_cluster_router(
         transport,
         local_http_url,
         client,
+        shared_secret: raft_shared_secret_from_env(),
     };
 
     Router::new()
@@ -260,16 +285,32 @@ async fn trigger_election(State(state): State<ClusterState>) -> Json<Value> {
 
 async fn handle_vote(
     State(state): State<ClusterState>,
+    headers: HeaderMap,
     Json(req): Json<RequestVoteRequest>,
-) -> Json<Value> {
+) -> Response {
+    if !verify_raft_token(state.shared_secret.as_deref(), &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized internal Raft RPC" })),
+        )
+            .into_response();
+    }
     let resp = state.raft.handle_request_vote(req).await;
-    Json(serde_json::to_value(resp).unwrap_or_default())
+    Json(serde_json::to_value(resp).unwrap_or_default()).into_response()
 }
 
 async fn handle_append(
     State(state): State<ClusterState>,
+    headers: HeaderMap,
     Json(req): Json<AppendEntriesRequest>,
-) -> Json<Value> {
+) -> Response {
+    if !verify_raft_token(state.shared_secret.as_deref(), &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized internal Raft RPC" })),
+        )
+            .into_response();
+    }
     let resp = state.raft.handle_append_entries(req).await;
-    Json(serde_json::to_value(resp).unwrap_or_default())
+    Json(serde_json::to_value(resp).unwrap_or_default()).into_response()
 }
