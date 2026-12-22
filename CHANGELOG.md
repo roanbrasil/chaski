@@ -12,10 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x-client-cert-subject` counts only together with `CHASKI_MTLS_PROXY_SECRET`.
 - Once enforcement is on, every route needs a credential, including metrics and API descriptions. Give Prometheus a key with the `metrics` role.
 - Audit chains that an earlier version restarted contain a real break, which verification now reports.
+- With enforcement on, `/ai/v1/*` accepts AI Gateway virtual keys and administrators, not other API keys.
 - MCP upstreams on private addresses need `allow_private_urls`.
 - With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
 - Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
+- Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
+- Recreate webhooks, schedules and AI Gateway keys registered with an unreleased build of `main` after 1.3.0. They were kept in other files.
 
 ### Security
 - HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
@@ -33,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
+- A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
 - After a failed disk sync, the partition refuses writes until the broker restarts.
 - A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
@@ -41,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
 - The web console has a sign-in page.
+- Experimental cluster settings from the environment: `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS`, `CHASKI_CLUSTER_QUORUM`.
+- Index files of the active segment stay open between writes, and `CHASKI_COMMIT_LINGER_US` also applies to append lanes.
 - `/openapi.json` declares authentication and now covers every public route, including API keys, policies and schemas. Two `/contracts` operations that never existed are gone.
 - GitHub Actions are pinned by commit. Releases include an SBOM and build provenance.
 

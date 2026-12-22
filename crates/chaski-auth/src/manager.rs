@@ -30,7 +30,7 @@ use crate::store::SecurityStore;
 
 const STORE_KEY_EGRESS: &str = "egress.policy";
 const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
-const STORE_KEY_ENFORCE: &str = "auth.enforce";
+const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
 
 /// Looks up the PII field paths a stream's registered schema declares, by `(namespace, stream)`.
 pub type SchemaPiiLookup = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;

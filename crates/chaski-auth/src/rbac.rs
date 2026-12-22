@@ -10,7 +10,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::identity::{Principal, PrincipalKind};
 use crate::store::SecurityStore;
 
-const STORE_KEY_RULES: &str = "auth.acl_rules";
+const STORE_KEY_RULES: &str = "auth.rbac_rules";
 
 /// Broker action subject to RBAC/ACL evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,7 +199,15 @@ impl RbacEngine {
     /// Returns [`AuthError::Storage`] if saved rules exist but cannot be read.
     pub fn with_store(store: Arc<SecurityStore>) -> AuthResult<Self> {
         let mut engine = Self::with_default_rules();
-        if let Some(saved) = store.load(STORE_KEY_RULES).map_err(AuthError::Storage)? {
+        let saved: Option<BTreeMap<String, AclRule>> =
+            store.load(STORE_KEY_RULES).map_err(AuthError::Storage)?;
+        if let Some(mut saved) = saved {
+            // Earlier builds saved this default without the read restriction.
+            if let Some(rule) = saved.get_mut("deny-agent-sys-streams")
+                && rule.actions == [Action::Publish, Action::DeleteStream]
+            {
+                rule.actions.push(Action::Subscribe);
+            }
             engine.rules = RwLock::new(saved);
         }
         engine.store = Some(store);

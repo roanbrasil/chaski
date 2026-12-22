@@ -224,3 +224,34 @@ async fn per_event_type_acls_namespace_isolation_live_policies_and_tamper_eviden
     assert!(!tampered.valid);
     assert_eq!(tampered.tampered_at_seq, Some(entries[2].seq));
 }
+
+/// Unreleased builds of `main` already saved these entries. Reading them under other names would
+/// silently open a protected broker.
+#[tokio::test]
+async fn enforcement_and_rules_saved_by_an_earlier_build_stay_active() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let path = dir.path().join("security.redb");
+    let deny = |id: &str, stream: &str, actions: &[&str]| {
+        serde_json::json!({
+            "id": id, "effect": "deny", "subjects": ["agent:*"], "actions": actions,
+            "streams": [stream]
+        })
+    };
+    {
+        let store = chaski_auth::SecurityStore::open(&path).unwrap();
+        store.put_json("auth.enforce_mode", &true).unwrap();
+        let rules = serde_json::json!({
+            "keep-out": deny("keep-out", "payroll", &["subscribe"]),
+            "deny-agent-sys-streams":
+                deny("deny-agent-sys-streams", "_sys.*", &["publish", "delete_stream"]),
+        });
+        store.put_json("auth.rbac_rules", &rules).unwrap();
+    }
+    let security = SecurityManager::open(broker, false, &path).unwrap();
+    assert!(security.is_enforcing());
+    let rules = security.list_policies().await;
+    assert!(rules.iter().any(|r| r.id == "keep-out"));
+    let system = rules.iter().find(|r| r.id == "deny-agent-sys-streams");
+    assert!(system.unwrap().actions.contains(&Action::Subscribe));
+}

@@ -459,6 +459,7 @@ async fn handle_append(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

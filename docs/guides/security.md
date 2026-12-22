@@ -54,6 +54,8 @@ Save the token to a file that the Prometheus user can read, set `CHASKI_METRICS_
 | `CHASKI_ALLOW_INSECURE_LISTEN` | `true` lets an open broker listen beyond loopback, for isolated networks only |
 | `CHASKI_MTLS_PROXY_SECRET` | At least 32 characters. The client certificate header counts only when the proxy also sends this value in `x-chaski-proxy-secret` |
 | `CHASKI_RAFT_SHARED_SECRET` | Required by the experimental cluster outside an open loopback setup |
+| `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS` | This node's number and the peers of the experimental cluster, as `2=http://host:port,3=http://host:port` |
+| `CHASKI_CLUSTER_QUORUM` | `true` replicates the record log across those peers. Default `false` |
 
 ## 1. AuthN, RBAC/ACL & Tamper-Evident Audit
 - API keys (`chk_ak_*`), HS256 JWT, and client certificate subjects vouched for by a trusted proxy, with broker-stamped verified sender headers.
