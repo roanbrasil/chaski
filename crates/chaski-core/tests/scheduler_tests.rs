@@ -106,6 +106,13 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
         "expected timer lifecycle audits, got {}",
         audits.len()
     );
+    for audit in audits {
+        let data: serde_json::Value =
+            serde_json::from_slice(&audit.event.unwrap().payload).unwrap();
+        assert!(data.get("payload").is_none());
+        assert!(data.get("partition_key").is_none());
+        assert!(data.get("id").or_else(|| data.get("schedule_id")).is_some());
+    }
     let _ = now_ns();
 }
 

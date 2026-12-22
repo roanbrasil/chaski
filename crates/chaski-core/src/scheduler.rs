@@ -100,6 +100,19 @@ pub struct ScheduleRecord {
     pub last_fired_at_ns: Option<i64>,
 }
 
+impl ScheduleRecord {
+    // Explicit fields keep payloads, partition keys and future private inputs out of the audit log.
+    fn audit_metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "namespace": self.namespace, "stream": self.stream,
+            "event_type": self.event_type, "interval_ms": self.interval_ms,
+            "cron": self.cron, "max_runs": self.max_runs, "paused": self.paused,
+            "run_count": self.run_count, "created_at_ns": self.created_at_ns,
+            "next_fire_at_ns": self.next_fire_at_ns, "last_fired_at_ns": self.last_fired_at_ns
+        })
+    }
+}
+
 /// Result of a single schedule firing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FireResult {
@@ -342,7 +355,7 @@ impl EventScheduler {
             Ok(())
         })
         .await?;
-        self.emit_timer_audit(&namespace, "chaski.timer.created", &rec)
+        self.emit_timer_audit(&namespace, "chaski.timer.created", &rec.audit_metadata())
             .await;
         Ok(rec)
     }
@@ -376,7 +389,7 @@ impl EventScheduler {
                 Ok(entry.clone())
             })
             .await?;
-        self.emit_timer_audit(&rec.namespace, "chaski.timer.paused", &rec)
+        self.emit_timer_audit(&rec.namespace, "chaski.timer.paused", &rec.audit_metadata())
             .await;
         Ok(rec)
     }
@@ -394,8 +407,12 @@ impl EventScheduler {
                 Ok(entry.clone())
             })
             .await?;
-        self.emit_timer_audit(&rec.namespace, "chaski.timer.resumed", &rec)
-            .await;
+        self.emit_timer_audit(
+            &rec.namespace,
+            "chaski.timer.resumed",
+            &rec.audit_metadata(),
+        )
+        .await;
         Ok(rec)
     }
 
@@ -406,8 +423,12 @@ impl EventScheduler {
     pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
         let removed = self.change(|map| Ok(map.remove(id))).await?;
         if let Some(rec) = removed {
-            self.emit_timer_audit(&rec.namespace, "chaski.timer.deleted", &rec)
-                .await;
+            self.emit_timer_audit(
+                &rec.namespace,
+                "chaski.timer.deleted",
+                &rec.audit_metadata(),
+            )
+            .await;
             Ok(true)
         } else {
             Ok(false)
