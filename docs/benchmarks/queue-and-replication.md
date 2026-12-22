@@ -86,8 +86,17 @@ ID and payload after restart. The candidate objective is 99.9% of scheduled
 writes in 100 ms. The runs below last 30 or 60 seconds. These are exploratory
 measurements on a shared host.
 
-Combined storage used one NVMe filesystem. Split storage kept the data there
-and placed metadata on a second NVMe filesystem. The RAM control used an
+Use a machine with SSD storage for performance acceptance. Exclude the
+microSD-backed Raspberry Pi from testing. RAM-backed trials are diagnostic
+controls only. Before each run, check both scratch directories with
+`findmnt -T` and identify their physical devices with
+`lsblk -o NAME,PKNAME,MODEL,ROTA,TRAN,SIZE`. Record host contention and
+free space. Two directories on one SSD do not establish device isolation.
+
+On the local benchmark host, the data scratch directory mapped to a Viper
+VP4300L 2 TB NVMe SSD (ext4). Combined storage placed metadata there too.
+The split layout used a Samsung SSD 970 EVO Plus 2 TB (NVMe, ext4) for
+metadata. Both drives shared the host with other workloads. The RAM control used an
 isolated container with tmpfs and a different client environment. It provides
 no power-loss durability. Timing starts at the scheduled arrival. Dispatch
 lag measures client-side waiting. Call time includes HTTP and serialization.
