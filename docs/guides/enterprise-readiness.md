@@ -95,7 +95,12 @@ The trace generator starts a restricted disposable broker with per-stream grants
 synchronous publishing, 16 workers and a 1 KiB payload before JSON encoding.
 Use a new output filename for each run. Repeat with `--profile lightweight`.
 It measures local HTTP calls including client scheduling and connection setup.
-It checks accepted IDs in sequence order and payloads after restart. Treat a
+Use `--writers 2` to test two segment writers. The score reports client
+dispatch lag across all attempts and call time across accepted requests.
+Call time includes serialization, HTTP and response handling. Compute each
+percentile independently. The deadline always includes dispatch lag.
+History pages may be ordered by event timestamp. The drill checks the
+partition, sequence, ID and payload of each receipt after restart. Treat a
 failed generator as an invalid run even when it wrote a complete CSV. Keep
 each scheduled run below nine minutes to avoid grant expiry. Use separate
 long-duration tests with credential renewal for soak testing.

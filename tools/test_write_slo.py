@@ -29,6 +29,21 @@ class WriteSlo(unittest.TestCase):
         self.assertEqual(result["errors"], 1)
         self.assertTrue(score(rows, 4, 2, 0.5)["pass"])
 
+    def test_dispatch_wait_is_included_in_deadline(self):
+        result = score(
+            [{**self.row, "total_ms": 105, "dispatch_lag_ms": 100}], 1, 10, 1
+        )
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["p99_dispatch_lag_ms"], 100)
+        self.assertEqual(result["p99_accepted_call_ms"], 5)
+        self.assertEqual(result["max_accepted_ms"], 105)
+
+    def test_refusals_have_no_success_percentile(self):
+        result = score([{**self.row, "status": 429, "sequence": 0}], 1, 10, 1)
+        self.assertIsNone(result["p99_accepted_call_ms"])
+        self.assertIsNone(result["max_accepted_ms"])
+        self.assertFalse(result["pass"])
+
     def test_incomplete_or_invalid_trace(self):
         for rows in (
             [self.row],

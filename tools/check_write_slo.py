@@ -18,6 +18,8 @@ def score(rows, expected, deadline_ms, required):
     sequences = set()
     timely = refused = 0
     times = []
+    dispatch = []
+    calls = []
     for row in rows:
         i, status, seq = (int(row[k]) for k in ("arrival", "status", "sequence"))
         elapsed = float(row["total_ms"])
@@ -30,11 +32,13 @@ def score(rows, expected, deadline_ms, required):
         ):
             raise ValueError("invalid arrival or timing")
         arrivals.add(i)
+        dispatch.append(lag)
         if status == 202:
             if seq in sequences or seq < 1:
                 raise ValueError("invalid producer sequence")
             sequences.add(seq)
             times.append(elapsed)
+            calls.append(elapsed - lag)
             timely += int(elapsed <= deadline_ms)
         elif seq != 0:
             raise ValueError("failed request with success sequence")
@@ -42,7 +46,10 @@ def score(rows, expected, deadline_ms, required):
             refused += 1
     if len(arrivals) != expected or max(sequences, default=0) != len(sequences):
         raise ValueError("incomplete trace or gap in accepted sequences")
-    times.sort()
+
+    def p99(values):
+        return sorted(values)[math.ceil(0.99 * len(values)) - 1] if values else None
+
     return {
         "offered": expected,
         "accepted": len(times),
@@ -52,7 +59,10 @@ def score(rows, expected, deadline_ms, required):
         "fraction": timely / expected,
         "deadline_ms": deadline_ms,
         "required": required,
-        "p99_accepted_ms": times[math.ceil(0.99 * len(times)) - 1] if times else None,
+        "p99_accepted_ms": p99(times),
+        "max_accepted_ms": max(times, default=None),
+        "p99_dispatch_lag_ms": p99(dispatch),
+        "p99_accepted_call_ms": p99(calls),
         "pass": timely / expected >= required,
     }
 

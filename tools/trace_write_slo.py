@@ -20,6 +20,7 @@ def run(args, output):
             CHASKI_STREAM_ADMIN_TOKEN=admin,
             CHASKI_MASTER_KEK_B64=kek(),
             CHASKI_SECURITY_PROFILE="restricted",
+            **({"CHASKI_SEGMENT_WRITERS": str(args.writers)} if args.writers else {}),
         )
         with broker.running(), ThreadPoolExecutor(max_workers=args.clients) as pool:
             status, stream = broker.call(
@@ -75,6 +76,8 @@ def run(args, output):
                 if status == 202:
                     assert sequence not in expected, sequence
                     expected[sequence] = f"sample-{arrival}"
+        if not expected:
+            raise RuntimeError("no accepted writes to reconcile")
         with broker.running():
             consumer = grant(broker, stream["stream_id"], "consumer", admin)
             page = min(100, 4194304 // args.payload)
@@ -88,7 +91,9 @@ def run(args, output):
                 assert status == 200, status
                 if not body["events"]:
                     break
-                for event in body["events"]:
+                # HTTP history is timestamp-ordered. Concurrent commits can invert two timestamps.
+                for event in sorted(body["events"], key=lambda item: item["sequence"]):
+                    assert (event["partition"], event["sequence"]) == (0, cursor)
                     assert event["id"] == expected.pop(cursor, None), cursor
                     assert event["payload"] == {"data": data}, cursor
                     cursor += 1
@@ -106,6 +111,12 @@ if __name__ == "__main__":
         "--rate", type=int, default=120, help="Scheduled requests per second"
     )
     parser.add_argument("--count", type=int, default=7200)
+    parser.add_argument(
+        "--writers",
+        type=int,
+        choices=range(1, 17),
+        help="Optional segment writer lanes",
+    )
     parser.add_argument("--clients", type=int, default=16)
     parser.add_argument(
         "--payload", type=int, default=1024, help="ASCII bytes before JSON encoding"
