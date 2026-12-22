@@ -489,6 +489,8 @@ async fn publish_event(
     headers: HeaderMap,
     Json(body): Json<PublishEventBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
+    let _handler = crate::publish_timing::HANDLER.start();
+    let validation = crate::publish_timing::VALIDATION.start();
     let caller = state.caller(caller);
     caller
         .check_publish(&ns, &stream)
@@ -565,7 +567,9 @@ async fn publish_event(
         chaski_core::validate_sealed(&mut env, &meta.stream_id)
             .map_err(|err| HttpError(err).into_response())?;
     }
+    drop(validation);
     let result = {
+        let _broker = crate::publish_timing::BROKER.start();
         let _slot = state.broker.admit_publish().await.map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -601,6 +605,7 @@ async fn publish_event(
     if !out.deduplicated
         && let Some(ext) = &state.extensions
     {
+        let _extensions = crate::publish_timing::EXTENSIONS.start();
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
         let _ = ext.pipes.route_event(&ns, &stream, &routed_env).await;

@@ -41,6 +41,7 @@ async fn openapi_31_spec_and_interactive_docs_e2e() {
             "{method} {path} is not described"
         );
     }
+    assert_path_parameters(paths);
     for expected in [
         "/admin/v1/streams",
         "/v1/namespaces/{ns}/streams/{stream}/query",
@@ -122,4 +123,30 @@ fn registered_routes() -> Vec<(String, String)> {
     }
     assert!(found.len() > 200, "only {} routes found", found.len());
     found
+}
+
+fn assert_path_parameters(paths: &serde_json::Map<String, serde_json::Value>) {
+    for (path, methods) in paths {
+        for (method, operation) in methods.as_object().unwrap() {
+            let mut expected: Vec<_> = path
+                .split('{')
+                .skip(1)
+                .map(|part| part.split_once('}').unwrap().0)
+                .collect();
+            let mut declared: Vec<_> = operation["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["in"] == "path")
+                .map(|p| {
+                    assert_eq!(p["required"], true, "{method} {path}");
+                    assert!(p["schema"].is_object(), "{method} {path}");
+                    p["name"].as_str().unwrap()
+                })
+                .collect();
+            expected.sort_unstable();
+            declared.sort_unstable();
+            assert_eq!(declared, expected, "{method} {path}");
+        }
+    }
 }

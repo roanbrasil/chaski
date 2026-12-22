@@ -26,10 +26,21 @@ fn add_op(
         .entry(path.to_owned())
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Some(obj) = entry.as_object_mut() {
+        let parameters: Vec<_> = path
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}'))
+            .map(|(name, _)| {
+                json!({
+                    "name": name, "in": "path", "required": true, "schema": {"type": "string"}
+                })
+            })
+            .collect();
         obj.insert(
             method.to_owned(),
             json!({
                 "tags": [tag],
+                "parameters": parameters,
                 "summary": summary,
                 "responses": { status: { "description": "OK" } }
             }),

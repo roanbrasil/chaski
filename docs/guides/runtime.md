@@ -271,3 +271,32 @@ cargo test --locked -p chaski-log
 The process file-size test forces a short write after admission. It limits
 only its disposable broker child. The Docker test fills a bounded mount and
 can be rejected before any segment bytes are written. Exercise both paths.
+
+### Offline recovery drill
+
+Run the following on a disposable host with a built server. The test creates
+its own temporary volumes, grants and keys. It uses both runtime profiles and
+both single and split storage layouts.
+
+```sh
+CHASKI_BIN="$PWD/target/debug/chaski-server" python3 tools/check_offline_restore.py
+```
+
+The drill stops the writer, copies the data and metadata roots while the
+broker is down, moves the originals aside and restores to fresh directories.
+It verifies anonymous access is denied, existing grants work, three confirmed
+events retain their payloads, a retry keeps sequence 3 and a new event gets
+sequence 4. A second restart checks the resulting history.
+
+For an operational restore, drain traffic, stop all writers and capture a
+consistent copy of every volume. Record the broker build, configuration,
+backup time and last confirmed positions. Keep the key material separately.
+Keep the original volumes untouched and verify backup integrity before
+starting an isolated restore with the original volume layout and keys.
+Do not initialize split storage on restored volumes. Disable external
+delivery during reconciliation. Reconcile grants and revocations since the
+backup, consumer offsets, deduplication state and producer receipts before
+opening traffic. Restore missing events from the source where possible.
+Measure actual downtime and the gap between the backup and the last confirmed
+write against the service recovery objectives. This local drill does not
+exercise online snapshots, remote backup media or cluster failover.
