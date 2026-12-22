@@ -95,7 +95,13 @@ The trace generator starts a restricted disposable broker with per-stream grants
 synchronous publishing, 16 workers and a 1 KiB payload before JSON encoding.
 Use a new output filename for each run. Repeat with `--profile lightweight`.
 It measures local HTTP calls including client scheduling and connection setup.
-Use `--writers 2` to test two segment writers. The score reports client
+Use `--writers 2` to test two segment writers. Point `TMPDIR` at a
+scratch directory on the data volume. Add `--metadata-parent /path/to/scratch`
+to initialize a separate temporary metadata root on another volume. The test
+removes its own temporary roots at exit. The default profile supports `--metrics storage.prom` for
+process-wide persistence histograms sampled before restart. These counters
+may include internal writes and are independent of the client request count.
+The lightweight profile exposes no metrics endpoint. Omit `--metrics` and retain the client CSV. Keep output files outside the temporary roots. The score reports client
 dispatch lag across all attempts and call time across accepted requests.
 Call time includes serialization, HTTP and response handling. Compute each
 percentile independently. The deadline always includes dispatch lag.

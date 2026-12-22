@@ -3,25 +3,43 @@
 import argparse
 import csv
 import secrets
+import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from check_closed_broker import Broker, disposable, kek
+from check_closed_broker import BIN, Broker, disposable, kek
 from check_offline_restore import EVENTS, grant
 
 
 def run(args, output):
     admin = secrets.token_hex(32)
-    with disposable() as root:
+    with (
+        disposable() as root,
+        tempfile.TemporaryDirectory(dir=args.metadata_parent) as metadata,
+    ):
+        volumes = {}
+        if args.metadata_parent:
+            volumes["CHASKI_METADATA_DIR"] = metadata
+            (root / "data").mkdir()
         broker = Broker(
             root,
+            **volumes,
             CHASKI_VERSION=args.profile,
             CHASKI_STREAM_ADMIN_TOKEN=admin,
             CHASKI_MASTER_KEK_B64=kek(),
             CHASKI_SECURITY_PROFILE="restricted",
             **({"CHASKI_SEGMENT_WRITERS": str(args.writers)} if args.writers else {}),
         )
+        if args.metadata_parent:
+            subprocess.run(
+                [BIN, "--init-split-storage"],
+                env=broker.env,
+                cwd=root,
+                check=True,
+                timeout=30,
+            )
         with broker.running(), ThreadPoolExecutor(max_workers=args.clients) as pool:
             status, stream = broker.call(
                 "POST",
@@ -76,6 +94,19 @@ def run(args, output):
                 if status == 202:
                     assert sequence not in expected, sequence
                     expected[sequence] = f"sample-{arrival}"
+            if args.metrics:
+                status, metrics = broker.call("GET", "/metrics", token=admin)
+                if status != 200 or not isinstance(metrics, bytes):
+                    raise RuntimeError(f"metrics unavailable ({status})")
+                with args.metrics.open("x") as out:
+                    for line in metrics.decode().splitlines():
+                        if line.startswith(
+                            (
+                                "chaski_storage_duration_microseconds_",
+                                "chaski_commit_changes_total ",
+                            )
+                        ):
+                            print(line, file=out)
         if not expected:
             raise RuntimeError("no accepted writes to reconcile")
         with broker.running():
@@ -105,6 +136,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument(
+        "--metadata-parent",
+        type=Path,
+        help="Parent for a separate disposable metadata directory",
+    )
+    parser.add_argument(
+        "--metrics", type=Path, help="Write storage histograms before restart"
+    )
+    parser.add_argument(
         "--profile", choices=["default", "lightweight"], default="default"
     )
     parser.add_argument(
@@ -122,6 +161,14 @@ if __name__ == "__main__":
         "--payload", type=int, default=1024, help="ASCII bytes before JSON encoding"
     )
     args = parser.parse_args()
+    if args.metrics and args.profile == "lightweight":
+        parser.error(
+            "lightweight has no /metrics endpoint. Omit --metrics to collect client timings."
+        )
+    if args.metrics and (
+        args.metrics.exists() or args.metrics.resolve() == args.output.resolve()
+    ):
+        parser.error("Choose a new metrics path distinct from the output CSV")
     if not (
         0 < args.rate <= 100000
         and 0 < args.count <= 100000
