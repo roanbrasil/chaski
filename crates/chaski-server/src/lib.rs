@@ -29,6 +29,7 @@ mod openapi_ops;
 pub mod pipes_http;
 mod pricing_http;
 pub mod prompts_http;
+mod publish_timing;
 pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;

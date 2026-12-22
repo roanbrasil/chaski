@@ -1,6 +1,10 @@
 //! Tamper-evident hash-chained security audit log (`_sys.audit.security`).
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+use std::time::Instant;
 
 use chaski_core::{Broker, BrokerError, now_ns};
 use chaski_log::StreamConfig;
@@ -176,6 +180,39 @@ pub struct AuditChain {
 
 const PAGE: usize = 500;
 
+static LOCKS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static APPEND_US: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide security audit counters, independent of tenant and transport.
+#[derive(Clone, Copy, Debug)]
+pub struct AuditTiming {
+    /// Number of times an append acquired the chain lock.
+    pub locks: u64,
+    /// Elapsed microseconds waiting to acquire the lock.
+    pub wait_us: u64,
+    /// Elapsed microseconds in completed attempts, including lock wait.
+    pub append_us: u64,
+    /// Failed attempts to link or persist an audit record.
+    pub failures: u64,
+}
+
+/// Read independent cumulative counters. In-flight attempts may span two scrapes.
+#[must_use]
+pub fn audit_timing() -> AuditTiming {
+    AuditTiming {
+        locks: LOCKS.load(Relaxed),
+        wait_us: WAIT_US.load(Relaxed),
+        append_us: APPEND_US.load(Relaxed),
+        failures: ERRORS.load(Relaxed),
+    }
+}
+
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 impl AuditChain {
     /// Creates an [`AuditChain`] backed by `broker`. The first append continues from the last
     /// entry already stored, so the chain survives restarts.
@@ -259,14 +296,21 @@ impl AuditChain {
             prev_hash: String::new(),
             entry_hash: String::new(),
         };
-        if let Err(err) = self.link_and_store(&mut entry).await {
+        let started = Instant::now();
+        let result = self.link_and_store(&mut entry).await;
+        APPEND_US.fetch_add(micros(started), Relaxed);
+        if let Err(err) = result {
+            ERRORS.fetch_add(1, Relaxed);
             error!(error = %err, actor, action, outcome, "security audit entry was not stored");
         }
         entry
     }
 
     async fn link_and_store(&self, entry: &mut AuditEntry) -> AuthResult<()> {
+        let queued = Instant::now();
         let mut guard = self.state.lock().await;
+        WAIT_US.fetch_add(micros(queued), Relaxed);
+        LOCKS.fetch_add(1, Relaxed);
         let mut tip = match guard.take() {
             Some(tip) => tip,
             None => self.recover_tip().await?,

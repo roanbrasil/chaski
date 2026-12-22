@@ -45,10 +45,15 @@ def run(args, output):
             status, stream = broker.call(
                 "POST",
                 "/admin/v1/streams",
-                {"name": "orders", "schemaless": True, "sync_on_publish": True},
+                {
+                    "name": "orders",
+                    "schemaless": True,
+                    "sync_on_publish": args.sync == "always",
+                },
                 admin,
             )
             assert status == 201, status
+            assert stream["sync_on_publish"] == (args.sync == "always")
             producer = grant(broker, stream["stream_id"], "producer", admin)
             data = "x" * args.payload
             writer = csv.writer(output)
@@ -104,10 +109,15 @@ def run(args, output):
                         if line.startswith(
                             (
                                 "chaski_storage_duration_microseconds_",
+                                "chaski_http_publish_duration_microseconds_",
+                                "chaski_security_audit_",
                                 "chaski_commit_changes_total ",
                             )
                         ):
                             print(line, file=out)
+            if args.kill_after_publish:
+                broker.process.kill()
+                broker.process.wait(timeout=20)
         if not expected:
             raise RuntimeError("no accepted writes to reconcile")
         with broker.running():
@@ -130,6 +140,19 @@ def run(args, output):
                     assert event["payload"] == {"data": data}, cursor
                     cursor += 1
             assert not expected, len(expected)
+            if args.verify_audit:
+                status, report = broker.call(
+                    "GET", "/admin/v1/auth/audit/verify", token=admin
+                )
+                if (
+                    status != 200
+                    or not report["valid"]
+                    or report["entries_checked"] < cursor - 1
+                ):
+                    raise RuntimeError(
+                        "incomplete or invalid audit chain after restart"
+                    )
+                print("audit entries checked", report["entries_checked"])
             print(args.profile, cursor - 1, "receipts matched after restart")
 
 
@@ -167,7 +190,25 @@ if __name__ == "__main__":
         default=0,
         help="Maximum adaptive group commit wait in microseconds (0..1000)",
     )
+    parser.add_argument(
+        "--sync",
+        choices=["always", "interval"],
+        default="always",
+        help="Interval may acknowledge before device sync. Diagnostic use only.",
+    )
+    parser.add_argument(
+        "--kill-after-publish",
+        action="store_true",
+        help="Kill the disposable broker after collecting responses, before replay.",
+    )
+    parser.add_argument(
+        "--verify-audit",
+        action="store_true",
+        help="Check the stored chain after restart on the default profile",
+    )
     args = parser.parse_args()
+    if args.verify_audit and args.profile != "default":
+        parser.error("--verify-audit requires the default profile")
     if not 0 <= args.linger_us <= 1000:
         parser.error("--linger-us must be between 0 and 1000")
     if args.metrics and args.profile == "lightweight":

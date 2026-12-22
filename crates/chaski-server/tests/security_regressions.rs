@@ -660,6 +660,7 @@ async fn deleted_registrations_stay_deleted_after_a_restart() {
 
 #[tokio::test]
 async fn the_audit_chain_verifies_past_one_page_and_across_restarts() {
+    let before = chaski_auth::audit::audit_timing();
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;
     for _ in 0..260 {
@@ -675,6 +676,9 @@ async fn the_audit_chain_verifies_past_one_page_and_across_restarts() {
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["valid"], true, "{report}");
     let checked = report["entries_checked"].as_u64().unwrap();
+    let after = chaski_auth::audit::audit_timing();
+    assert!(after.locks - before.locks >= 520);
+    assert!(after.append_us > before.append_us);
     assert!(
         checked >= 520,
         "only {checked} entries were checked: {report}"

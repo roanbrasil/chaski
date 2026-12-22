@@ -96,6 +96,17 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let mut out = String::with_capacity(2048);
 
     chaski_log::timing::render(&mut out);
+    crate::publish_timing::render(&mut out);
+    let audit = chaski_auth::audit::audit_timing();
+    for (metric, value) in [
+        ("lock_acquisitions", audit.locks),
+        ("lock_wait_microseconds", audit.wait_us),
+        ("append_microseconds", audit.append_us),
+        ("append_failures", audit.failures),
+    ] {
+        let _ = writeln!(out, "# TYPE chaski_security_audit_{metric}_total counter");
+        let _ = writeln!(out, "chaski_security_audit_{metric}_total {value}");
+    }
     if let Some((limit, refused)) = state.broker.admission_metrics() {
         let _ = writeln!(
             out,
