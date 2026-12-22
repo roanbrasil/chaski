@@ -16,7 +16,8 @@ def score(rows, expected, deadline_ms, required):
         raise ValueError("invalid SLO parameters")
     arrivals = set()
     sequences = set()
-    timely = refused = 0
+    refused = 0
+    on_time = set()
     times = []
     dispatch = []
     calls = []
@@ -39,7 +40,8 @@ def score(rows, expected, deadline_ms, required):
             sequences.add(seq)
             times.append(elapsed)
             calls.append(elapsed - lag)
-            timely += int(elapsed <= deadline_ms)
+            if elapsed <= deadline_ms:
+                on_time.add(i)
         elif seq != 0:
             raise ValueError("failed request with success sequence")
         elif status == 429:
@@ -47,8 +49,17 @@ def score(rows, expected, deadline_ms, required):
     if len(arrivals) != expected or max(sequences, default=0) != len(sequences):
         raise ValueError("incomplete trace or gap in accepted sequences")
 
-    def p99(values):
-        return sorted(values)[math.ceil(0.99 * len(values)) - 1] if values else None
+    timely = len(on_time)
+    consecutive = longest = 0
+    for i in range(expected):
+        consecutive = 0 if i in on_time else consecutive + 1
+        longest = max(longest, consecutive)
+
+    for values in (times, dispatch, calls):
+        values.sort()
+
+    def percentile(values, per_mille=990):
+        return values[(per_mille * len(values) - 1) // 1000] if values else None
 
     return {
         "offered": expected,
@@ -59,10 +70,12 @@ def score(rows, expected, deadline_ms, required):
         "fraction": timely / expected,
         "deadline_ms": deadline_ms,
         "required": required,
-        "p99_accepted_ms": p99(times),
+        "p99_accepted_ms": percentile(times),
+        "p999_accepted_ms": percentile(times, 999),
+        "longest_miss_streak": longest,
         "max_accepted_ms": max(times, default=None),
-        "p99_dispatch_lag_ms": p99(dispatch),
-        "p99_accepted_call_ms": p99(calls),
+        "p99_dispatch_lag_ms": percentile(dispatch),
+        "p99_accepted_call_ms": percentile(calls),
         "pass": timely / expected >= required,
     }
 

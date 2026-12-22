@@ -119,3 +119,48 @@ Alternate the volume layouts and repeat on dedicated hardware before selecting
 a configuration. Include sustained peak traffic and independent failure domains.
 These trials provide no guarantee about consumer completion, application side
 effects or recovery after physical power loss.
+
+### Adaptive metadata commit wait
+
+The default profile used the same release server, restricted authentication,
+two segment writers and split storage for all four trials. Each run scheduled
+3,600 synchronous writes over 30 seconds. A disabled the optional metadata
+collection delay. B allowed up to 200 microseconds after a successful grouped
+commit. The delay depends on prior commit duration and queue age. It is not
+a fixed sleep. The first run overlapped a local build on this shared host.
+
+A timely response is HTTP 202 within 100 ms of the planned arrival.
+The last column counts consecutive late or failed attempts in scheduled
+order. All latency percentiles use accepted requests. Commit counts include
+internal writes. A count alone cannot identify the cause of a stall.
+
+| Trial | Wait cap (µs) | Metadata commits | Timely | p99 (ms) | p99.9 (ms) | Max (ms) | Longest miss streak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 | 0 | 7037 | 3425 | 504.88 | 678.21 | 691.63 | 113 |
+| B1 | 200 | 7109 | 3455 | 777.47 | 1011.19 | 1026.13 | 145 |
+| B2 | 200 | 7168 | 3600 | 16.49 | 34.31 | 37.50 | 0 |
+| A2 | 0 | 7190 | 3600 | 15.20 | 27.72 | 34.40 | 0 |
+
+All 14,400 receipts matched after restart. Each configuration met the
+99.9% objective once and missed it once. Neither latency nor commit counts
+show a consistent benefit from enabling the wait. Keep the default at zero.
+Repeat on a dedicated host and capture device and process timing before
+attributing the long pauses to metadata commits.
+
+To repeat, set `CHASKI_BIN` to the release server and set `TMPDIR` and
+`META_PARENT` to scratch directories on separate volumes. Run from the repository root and use a new output
+directory for each repetition. The scorer exits nonzero
+when any trial misses the example deadline objective.
+
+```sh
+out=$(mktemp -d) || exit 1
+for trial in a1 b1 b2 a2; do
+  wait_us=0
+  case "$trial" in b*) wait_us=200 ;; esac
+  python3 tools/trace_write_slo.py --writers 2 --rate 120 --count 3600 \
+    --metadata-parent "$META_PARENT" --linger-us "$wait_us" \
+    --metrics "$out/$trial.prom" "$out/$trial.csv" || exit 1
+done
+python3 tools/check_write_slo.py --expected 3600 --deadline-ms 100 \
+  --required .999 "$out"/*.csv
+```

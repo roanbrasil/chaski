@@ -27,6 +27,7 @@ def run(args, output):
             root,
             **volumes,
             CHASKI_VERSION=args.profile,
+            CHASKI_COMMIT_LINGER_US=str(args.linger_us),
             CHASKI_STREAM_ADMIN_TOKEN=admin,
             CHASKI_MASTER_KEK_B64=kek(),
             CHASKI_SECURITY_PROFILE="restricted",
@@ -160,7 +161,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--payload", type=int, default=1024, help="ASCII bytes before JSON encoding"
     )
+    parser.add_argument(
+        "--linger-us",
+        type=int,
+        default=0,
+        help="Maximum adaptive group commit wait in microseconds (0..1000)",
+    )
     args = parser.parse_args()
+    if not 0 <= args.linger_us <= 1000:
+        parser.error("--linger-us must be between 0 and 1000")
     if args.metrics and args.profile == "lightweight":
         parser.error(
             "lightweight has no /metrics endpoint. Omit --metrics to collect client timings."

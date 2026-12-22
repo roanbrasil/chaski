@@ -44,6 +44,26 @@ class WriteSlo(unittest.TestCase):
         self.assertIsNone(result["max_accepted_ms"])
         self.assertFalse(result["pass"])
 
+    def test_misses_follow_scheduled_order_including_refusals(self):
+        rows = [
+            {**self.row, "arrival": 2, "status": 429, "sequence": 0},
+            self.row,
+            {**self.row, "arrival": 3, "status": 0, "sequence": 0},
+            {**self.row, "arrival": 1, "sequence": 2, "total_ms": 11},
+            {**self.row, "arrival": 4, "sequence": 3},
+        ]
+        result = score(rows, 5, 10, 0.99)
+        self.assertEqual(result["longest_miss_streak"], 3)
+        self.assertEqual(result["p999_accepted_ms"], 11)
+
+    def test_one_late_success_in_a_thousand(self):
+        rows = [{**self.row, "arrival": i, "sequence": i + 1} for i in range(1000)]
+        rows[-1]["total_ms"] = 500
+        result = score(rows, 1000, 100, 0.999)
+        self.assertTrue(result["pass"])
+        self.assertEqual(result["max_accepted_ms"], 500)
+        self.assertEqual(result["p999_accepted_ms"], 1)
+
     def test_incomplete_or_invalid_trace(self):
         for rows in (
             [self.row],
