@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use crc32fast::Hasher;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::error::{LogError, LogResult};
 use crate::types::{CompactionStats, FsyncPolicy, LogRecord, PartitionStats, StoredRecord};
@@ -83,6 +83,24 @@ pub struct PartitionLog {
     active_file: Option<File>,
     next_sequence: u64,
     dirty_since_sync: bool,
+    /// The active file may hold bytes past `size_bytes` left by a failed append.
+    torn: bool,
+    /// Set when a sync failed. The kernel may have dropped the unsynced pages, so a later sync
+    /// that succeeds proves nothing. Writes stay refused until the partition is reopened.
+    sync_failure: Option<String>,
+    #[cfg(test)]
+    fault: Option<Fault>,
+}
+
+/// Storage failure to inject into the next append.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// The device fills up after this many bytes.
+    WriteAfter(usize),
+    /// As above, and the partial write cannot be undone at once.
+    WriteAfterWithoutRollback(usize),
+    Sync,
 }
 
 impl PartitionLog {
@@ -141,6 +159,10 @@ impl PartitionLog {
             active_file,
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
+            torn: false,
+            sync_failure: None,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -168,8 +190,12 @@ impl PartitionLog {
 
     /// Appends a batch of records with pre-assigned `(raft_term, first_sequence)`.
     ///
+    /// A failed append leaves no trace: the bytes already written are removed, so the next
+    /// append starts at a record boundary.
+    ///
     /// # Errors
-    /// Returns [`LogError`] on I/O failure or oversized records.
+    /// Returns [`LogError`] on I/O failure or oversized records, and refuses every write after a
+    /// failed sync until the partition is reopened.
     pub fn append_batch(
         &mut self,
         raft_term: u64,
@@ -182,6 +208,8 @@ impl PartitionLog {
                 "cannot append empty batch".to_owned(),
             ));
         }
+
+        self.ensure_writable()?;
 
         let append_timer = crate::timing::APPEND.start();
         let mut encoded_frames = Vec::with_capacity(records.len());
@@ -202,10 +230,22 @@ impl PartitionLog {
             self.roll_segment(first_sequence, records[0].timestamp_ns)?;
         }
 
-        let file = self
-            .active_file
-            .as_mut()
-            .ok_or_else(|| LogError::Corruption("missing active segment handle".to_owned()))?;
+        if let Err(err) = self.write_batch(&encoded_frames) {
+            self.discard_partial_append();
+            return Err(err);
+        }
+        drop(append_timer);
+        // Sync before publishing the records in memory: a failed batch must not become readable.
+        match fsync {
+            FsyncPolicy::Always => {
+                if let Err(err) = self.sync_active() {
+                    self.discard_partial_append();
+                    return Err(err);
+                }
+            }
+            FsyncPolicy::Interval { .. } | FsyncPolicy::Os => self.dirty_since_sync = true,
+        }
+
         let seg = self
             .segments
             .last_mut()
@@ -214,7 +254,6 @@ impl PartitionLog {
         let mut new_offset_entries = Vec::new();
         let mut new_time_entries = Vec::new();
 
-        write_frames(file, &encoded_frames)?;
         for (seq, ts_ns, frame) in &encoded_frames {
             let record_offset = seg.size_bytes;
 
@@ -250,31 +289,13 @@ impl PartitionLog {
             }
         }
 
-        if !new_offset_entries.is_empty() {
-            append_offset_index(&seg.idx_path, &new_offset_entries)?;
-            append_time_index(&seg.tix_path, &new_time_entries)?;
-        }
-
-        drop(append_timer);
-        match fsync {
-            FsyncPolicy::Always => {
-                {
-                    let _sync = crate::timing::FSYNC.start();
-                    // Keep the partition lock and synchronous completion semantics,
-                    // but let Tokio move unrelated tasks off this worker during fdatasync.
-                    if tokio::runtime::Handle::try_current().is_ok_and(|h| {
-                        h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-                    }) {
-                        tokio::task::block_in_place(|| file.sync_data())?;
-                    } else {
-                        file.sync_data()?;
-                    }
-                }
-                self.dirty_since_sync = false;
-            }
-            FsyncPolicy::Interval { .. } | FsyncPolicy::Os => {
-                self.dirty_since_sync = true;
-            }
+        // The records are stored. Index files are rebuilt from the segment at open, so failing to
+        // extend them must not report the append as failed.
+        if !new_offset_entries.is_empty()
+            && let Err(err) = append_offset_index(&seg.idx_path, &new_offset_entries)
+                .and_then(|()| append_time_index(&seg.tix_path, &new_time_entries))
+        {
+            warn!(path = %seg.idx_path.display(), %err, "could not extend segment index files");
         }
 
         let last_seq = first_sequence.saturating_add((records.len() - 1) as u64);
@@ -285,19 +306,98 @@ impl PartitionLog {
         Ok(last_seq)
     }
 
+    /// Refuses writes after a failed sync and finishes undoing an earlier partial append.
+    fn ensure_writable(&mut self) -> LogResult<()> {
+        if let Some(reason) = &self.sync_failure {
+            return Err(LogError::Io(std::io::Error::other(format!(
+                "partition is read-only after a failed sync ({reason}); \
+                 check the disk and restart the broker"
+            ))));
+        }
+        if self.torn {
+            self.rollback()?;
+        }
+        Ok(())
+    }
+
+    fn write_batch(&mut self, frames: &[(u64, i64, Vec<u8>)]) -> LogResult<()> {
+        let file = self
+            .active_file
+            .as_mut()
+            .ok_or_else(|| LogError::Corruption("missing active segment handle".to_owned()))?;
+        #[cfg(test)]
+        if let Some(Fault::WriteAfter(limit) | Fault::WriteAfterWithoutRollback(limit)) = self.fault
+        {
+            let bytes: Vec<u8> = frames.iter().flat_map(|(_, _, f)| f.clone()).collect();
+            file.write_all(&bytes[..limit])?;
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        write_frames(file, frames)
+    }
+
+    /// Syncs the active segment, and stops accepting writes if that fails.
+    fn sync_active(&mut self) -> LogResult<()> {
+        let Some(file) = self.active_file.as_ref() else {
+            return Ok(());
+        };
+        let _sync = crate::timing::FSYNC.start();
+        // Keep the partition lock and synchronous completion semantics,
+        // but let Tokio move unrelated tasks off this worker during fdatasync.
+        let result = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(|| file.sync_data())
+        } else {
+            file.sync_data()
+        };
+        #[cfg(test)]
+        let result = if matches!(self.fault, Some(Fault::Sync)) {
+            Err(std::io::Error::other("injected sync failure"))
+        } else {
+            result
+        };
+        match result {
+            Ok(()) => {
+                self.dirty_since_sync = false;
+                Ok(())
+            }
+            Err(err) => {
+                error!(dir = %self.dir.display(), %err, "sync failed; partition is now read-only");
+                self.sync_failure = Some(err.to_string());
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Removes the bytes of a failed append, or leaves the removal to the next append.
+    fn discard_partial_append(&mut self) {
+        self.torn = true;
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::WriteAfterWithoutRollback(_))) {
+            return;
+        }
+        if let Err(err) = self.rollback() {
+            error!(dir = %self.dir.display(), %err, "could not undo a partial append; will retry");
+        }
+    }
+
+    fn rollback(&mut self) -> LogResult<()> {
+        if let (Some(file), Some(seg)) = (self.active_file.as_mut(), self.segments.last()) {
+            file.set_len(seg.size_bytes)?;
+            file.seek(SeekFrom::Start(seg.size_bytes))?;
+        }
+        self.torn = false;
+        Ok(())
+    }
+
     /// Flushes any dirty writes to disk via `sync_data()`.
     ///
     /// # Errors
-    /// Returns [`LogError::Io`] if `sync_data` fails.
+    /// Returns [`LogError::Io`] if `sync_data` fails now or has failed before.
     pub fn sync_if_dirty(&mut self) -> LogResult<()> {
-        if self.dirty_since_sync
-            && let Some(file) = self.active_file.as_ref()
-        {
-            {
-                let _sync = crate::timing::FSYNC.start();
-                file.sync_data()?;
-            }
-            self.dirty_since_sync = false;
+        if self.dirty_since_sync {
+            self.ensure_writable()?;
+            self.sync_active()?;
         }
         Ok(())
     }
@@ -470,6 +570,8 @@ impl PartitionLog {
             return Ok(CompactionStats::default());
         }
 
+        self.ensure_writable()?;
+
         let before_records: u64 = self.segments.iter().map(|s| s.record_count).sum();
         let before_bytes: u64 = self.segments.iter().map(|s| s.size_bytes).sum();
 
@@ -545,34 +647,25 @@ impl PartitionLog {
     }
 
     fn roll_segment(&mut self, base_sequence: u64, created_at_ns: i64) -> LogResult<()> {
-        if let Some(file) = self.active_file.as_ref()
-            && self.dirty_since_sync
-        {
-            {
-                let _sync = crate::timing::FSYNC.start();
-                file.sync_data()?;
-            }
-            self.dirty_since_sync = false;
-        }
+        self.ensure_writable()?;
+        self.sync_if_dirty()?;
 
         let (seg_path, idx_path, tix_path) = segment_paths(&self.dir, base_sequence);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&seg_path)?;
+        let file = match create_segment_file(&seg_path, base_sequence, created_at_ns) {
+            Ok(file) => file,
+            Err(err) => {
+                // Without this, a full disk would leave a segment with a partial header.
+                let _ = fs::remove_file(&seg_path);
+                return Err(err);
+            }
+        };
 
-        let header = encode_segment_header(base_sequence, created_at_ns);
-        file.write_all(&header)?;
-        {
-            let _sync = crate::timing::FSYNC.start();
-            file.sync_data()?;
+        // Start from empty index files; they are rebuilt from the segment at open.
+        for path in [&idx_path, &tix_path] {
+            if let Err(err) = File::create(path) {
+                warn!(path = %path.display(), %err, "could not create segment index file");
+            }
         }
-
-        // Create empty index files.
-        File::create(&idx_path)?;
-        File::create(&tix_path)?;
 
         let seg = Segment {
             last_sequence: base_sequence.saturating_sub(1),
@@ -592,6 +685,19 @@ impl PartitionLog {
         self.active_file = Some(file);
         Ok(())
     }
+}
+
+fn create_segment_file(path: &Path, base_sequence: u64, created_at_ns: i64) -> LogResult<File> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(&encode_segment_header(base_sequence, created_at_ns))?;
+    let _sync = crate::timing::FSYNC.start();
+    file.sync_data()?;
+    Ok(file)
 }
 
 fn segment_paths(dir: &Path, base_sequence: u64) -> (PathBuf, PathBuf, PathBuf) {
@@ -790,6 +896,28 @@ fn read_next_record(file: &mut File) -> LogResult<Option<(StoredRecord, u64)>> {
     Ok(Some((record, (8 + body_len) as u64)))
 }
 
+/// Checks the header and returns the creation time.
+fn recover_segment_header(file: &mut File, seg_path: &Path, base_sequence: u64) -> LogResult<i64> {
+    let mut header_buf = [0u8; SEGMENT_HEADER_LEN];
+    if file.metadata()?.len() < SEGMENT_HEADER_LEN as u64 {
+        // The process stopped while creating the segment, so it holds no records. The file name
+        // still carries the base sequence.
+        warn!(path = %seg_path.display(), "crash recovery: rewriting partial segment header");
+        file.set_len(0)?;
+        file.write_all(&encode_segment_header(base_sequence, 0))?;
+        file.sync_data()?;
+        file.rewind()?;
+    }
+    file.read_exact(&mut header_buf)?;
+    let (header_base_seq, created_at_ns) = decode_segment_header(&header_buf)?;
+    if header_base_seq != base_sequence {
+        return Err(LogError::Corruption(format!(
+            "segment filename base_seq {base_sequence} != header {header_base_seq}"
+        )));
+    }
+    Ok(created_at_ns)
+}
+
 fn recover_segment(
     dir: &Path,
     base_sequence: u64,
@@ -798,15 +926,7 @@ fn recover_segment(
     let (seg_path, idx_path, tix_path) = segment_paths(dir, base_sequence);
     let mut file = OpenOptions::new().read(true).write(true).open(&seg_path)?;
 
-    let mut header_buf = [0u8; SEGMENT_HEADER_LEN];
-    file.read_exact(&mut header_buf)?;
-    let (header_base_seq, created_at_ns) = decode_segment_header(&header_buf)?;
-    if header_base_seq != base_sequence {
-        return Err(LogError::Corruption(format!(
-            "segment filename base_seq {base_sequence} != header {header_base_seq}"
-        )));
-    }
-
+    let created_at_ns = recover_segment_header(&mut file, &seg_path, base_sequence)?;
     let file_len = file.metadata()?.len();
     let mut offset = SEGMENT_HEADER_LEN as u64;
     let mut last_valid_offset = offset;
@@ -872,8 +992,12 @@ fn recover_segment(
     }
 
     // Reconcile index files from recovered segment truth.
-    rewrite_offset_index(&idx_path, &offset_index)?;
-    rewrite_time_index(&tix_path, &time_index)?;
+    // They are not read back, so a full disk must not keep the broker from starting.
+    if let Err(err) = rewrite_offset_index(&idx_path, &offset_index)
+        .and_then(|()| rewrite_time_index(&tix_path, &time_index))
+    {
+        warn!(path = %idx_path.display(), %err, "could not rewrite segment index files");
+    }
 
     debug!(
         path = %seg_path.display(),
@@ -1040,6 +1164,136 @@ mod frame_tests {
         let mut small = [0u8; 2];
         let mut sink = small.as_mut_slice();
         assert!(write_frames(&mut sink, &frames).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod storage_failure_tests {
+    use super::*;
+
+    fn records(payloads: &[&str]) -> Vec<LogRecord> {
+        payloads
+            .iter()
+            .map(|p| LogRecord {
+                key: Bytes::new(),
+                headers: Bytes::new(),
+                payload: Bytes::copy_from_slice(p.as_bytes()),
+                timestamp_ns: 1,
+                ttl_ms: 0,
+                deliver_at_ns: 0,
+            })
+            .collect()
+    }
+
+    fn payloads(log: &PartitionLog) -> LogResult<Vec<Bytes>> {
+        Ok(log
+            .read(0, 100, usize::MAX)?
+            .into_iter()
+            .map(|r| r.payload)
+            .collect())
+    }
+
+    #[test]
+    fn a_partial_append_leaves_no_trace() -> LogResult<()> {
+        // One frame is 64 bytes plus the payload: cut inside a length prefix, inside a body, and
+        // after the whole first record of a batch.
+        for (batch, cut) in [(&["lost"][..], 3), (&["lost"], 40), (&["lost", "lost"], 90)] {
+            for fault in [
+                Fault::WriteAfter(cut),
+                Fault::WriteAfterWithoutRollback(cut),
+            ] {
+                for fsync in [FsyncPolicy::Always, FsyncPolicy::Os] {
+                    let dir = tempfile::tempdir()?;
+                    let path = dir.path().join("p");
+                    let mut log = PartitionLog::open(path.clone(), SegmentOptions::default())?;
+                    log.append_batch(1, 1, fsync, &records(&["before"]))?;
+                    log.fault = Some(fault);
+                    assert!(log.append_batch(1, 2, fsync, &records(batch)).is_err());
+                    assert_eq!(payloads(&log)?, ["before"]);
+
+                    log.fault = None;
+                    log.append_batch(1, 4, fsync, &records(&["after"]))?;
+                    assert_eq!(payloads(&log)?, ["before", "after"]);
+                    drop(log);
+                    let reopened = PartitionLog::open(path, SegmentOptions::default())?;
+                    assert_eq!(payloads(&reopened)?, ["before", "after"]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_sync_stops_writes_until_reopen() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p");
+        let mut log = PartitionLog::open(path.clone(), SegmentOptions::default())?;
+        log.append_batch(1, 1, FsyncPolicy::Always, &records(&["before"]))?;
+        log.fault = Some(Fault::Sync);
+        assert!(
+            log.append_batch(1, 2, FsyncPolicy::Always, &records(&["lost"]))
+                .is_err()
+        );
+        log.fault = None;
+        for fsync in [FsyncPolicy::Always, FsyncPolicy::Os] {
+            assert!(log.append_batch(1, 3, fsync, &records(&["no"])).is_err());
+        }
+        assert!(log.compact_by_key().is_err());
+        assert_eq!(payloads(&log)?, ["before"]);
+        drop(log);
+
+        let mut log = PartitionLog::open(path, SegmentOptions::default())?;
+        log.append_batch(1, 2, FsyncPolicy::Always, &records(&["after"]))?;
+        assert_eq!(payloads(&log)?, ["before", "after"]);
+
+        // A background sync that fails must also be remembered.
+        log.append_batch(1, 3, FsyncPolicy::Os, &records(&["unsynced"]))?;
+        log.fault = Some(Fault::Sync);
+        assert!(log.sync_if_dirty().is_err());
+        log.fault = None;
+        assert!(log.sync_if_dirty().is_err());
+        assert!(
+            log.append_batch(1, 4, FsyncPolicy::Os, &records(&["no"]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn index_failure_does_not_fail_a_stored_append() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let options = SegmentOptions {
+            index_interval_bytes: 1,
+            ..SegmentOptions::default()
+        };
+        let mut log = PartitionLog::open(dir.path().join("p"), options)?;
+        log.append_batch(1, 1, FsyncPolicy::Always, &records(&["a"]))?;
+        for path in [&log.segments[0].idx_path, &log.segments[0].tix_path] {
+            fs::remove_file(path)?;
+            fs::create_dir(path)?;
+        }
+        log.append_batch(1, 2, FsyncPolicy::Always, &records(&["b", "c"]))?;
+        assert_eq!(payloads(&log)?, ["a", "b", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_segment_interrupted_at_creation_does_not_block_startup() -> LogResult<()> {
+        for len in [0, 10] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("p");
+            let mut log = PartitionLog::open(path.clone(), SegmentOptions::default())?;
+            log.append_batch(1, 1, FsyncPolicy::Always, &records(&["a"]))?;
+            drop(log);
+            let (seg, _, _) = segment_paths(&path, 7);
+            fs::write(seg, &SEGMENT_MAGIC.repeat(2)[..len])?;
+            for expected in [7, 8] {
+                let mut log = PartitionLog::open(path.clone(), SegmentOptions::default())?;
+                assert_eq!(log.next_sequence(), expected);
+                log.append_batch(1, expected, FsyncPolicy::Always, &records(&["b"]))?;
+            }
+        }
         Ok(())
     }
 }

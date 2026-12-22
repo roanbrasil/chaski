@@ -328,13 +328,21 @@ impl Broker {
         let weak_sync = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(10));
+            let mut failing = false;
             loop {
                 ticker.tick().await;
                 let Some(broker) = weak_sync.upgrade() else {
                     break;
                 };
-                if let Err(err) = broker.log.sync_all_dirty().await {
-                    warn!(error = %err, "interval fsync failed");
+                // Warn once per failure period: at this rate, repeated warnings would fill a disk.
+                match broker.log.sync_all_dirty().await {
+                    Ok(()) => failing = false,
+                    Err(err) => {
+                        if !failing {
+                            warn!(error = %err, "interval fsync failed");
+                        }
+                        failing = true;
+                    }
                 }
             }
         });

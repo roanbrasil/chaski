@@ -73,6 +73,8 @@ jobs:
           python3 tools/test_write_slo.py
       - name: Verify startup policy, enforcement lock and keys at rest
         run: CHASKI_BIN=target/debug/chaski-server python3 tools/check_closed_broker.py
+      - name: Verify full-volume writes and restarts
+        run: sudo CHASKI_BIN="$PWD/target/debug/chaski-server" unshare -m python3 tools/check_full_disk.py
 
   msrv:
     name: MSRV Check (1.90)

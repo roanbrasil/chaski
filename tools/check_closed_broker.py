@@ -56,6 +56,7 @@ class Broker:
         env = {k: v for k, v in {**self.env, **settings}.items() if v is not None}
         log = open(self.root / "log", "ab")
         process = subprocess.Popen([BIN], cwd=self.root, env=env, stdout=log, stderr=log)
+        self.process = process
         try:
             for _ in range(150):
                 if process.poll() is not None:

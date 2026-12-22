@@ -70,17 +70,21 @@ impl EmbeddedLogStore {
     /// and graceful shutdown).
     ///
     /// # Errors
-    /// Returns [`crate::LogError::Io`] if any partition fails to `sync_data`.
+    /// Returns the first [`crate::LogError::Io`] after trying every partition, so one failing
+    /// partition does not leave the others unsynced.
     pub async fn sync_all_dirty(&self) -> LogResult<()> {
         let handles: Vec<Arc<Mutex<PartitionLog>>> = {
             let map = self.partitions.read().await;
             map.values().cloned().collect()
         };
+        let mut result = Ok(());
         for handle in handles {
-            let mut log = handle.lock().await;
-            log.sync_if_dirty()?;
+            let synced = handle.lock().await.sync_if_dirty();
+            if result.is_ok() {
+                result = synced;
+            }
         }
-        Ok(())
+        result
     }
 
     async fn get_or_open_partition(
