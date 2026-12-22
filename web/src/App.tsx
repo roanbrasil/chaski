@@ -1,5 +1,6 @@
 import { Pricing } from "./Pricing";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { openEventStream } from "./auth";
 import {
   Activity,
   Brain,
@@ -423,7 +424,6 @@ function StreamsView({
   const [pubTaskId, setPubTaskId] = useState("");
   const [pubPayload, setPubPayload] = useState('{\n  "message": "hello from Chaski Console"\n}');
 
-  const sseRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
     if (!selected && streams.length > 0) {
@@ -473,15 +473,12 @@ function StreamsView({
   }, [selected?.namespace, selected?.name, subTab]);
 
   useEffect(() => {
-    sseRef.current?.close();
-    sseRef.current = null;
     if (!selected || !live) return;
 
     const url = `/v1/namespaces/${encodeURIComponent(selected.namespace)}/streams/${encodeURIComponent(selected.name)}/subscribe?from=latest`;
-    const es = new EventSource(url);
-    es.addEventListener("message", (ev) => {
+    const close = openEventStream(url, (data) => {
       try {
-        const parsed = JSON.parse(ev.data) as StreamEvent;
+        const parsed = JSON.parse(data) as StreamEvent;
         setEvents((prev) => {
           if (
             prev.some(
@@ -495,11 +492,15 @@ function StreamsView({
       } catch {
         // ignore malformed frame
       }
+    }, (message) => {
+      setStatusMsg({
+        kind: "err",
+        text: message === "HTTP 401" || message === "HTTP 403"
+          ? "Live events need an API key that may read this stream."
+          : `Live events stopped: ${message}`,
+      });
     });
-    sseRef.current = es;
-    return () => {
-      es.close();
-    };
+    return close;
   }, [selected?.namespace, selected?.name, live]);
 
   const filteredEvents = useMemo(() => {
