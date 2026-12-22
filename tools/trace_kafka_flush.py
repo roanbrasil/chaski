@@ -30,9 +30,9 @@ def ready(container, client):
     raise TimeoutError("Kafka readiness")
 
 
-def measure(producer, name, count, rate):
+def measure(producer, name, count, rate, payload_bytes, clients):
     rows = []
-    payload = b"x" * 1024
+    payload = b"x" * payload_bytes
 
     def send(i, due):
         def delivered(error, message):
@@ -52,6 +52,9 @@ def measure(producer, name, count, rate):
         due = start + i * 1_000_000_000 // rate
         while (left := due - time.monotonic_ns()) > 0:
             producer.poll(min(left / 1e9, 0.001))
+        # Match the HTTP worker ceiling without dropping scheduled arrivals.
+        while clients and i - len(rows) >= clients:
+            producer.poll(0.001)
         send(i, due)
         producer.poll(0)
     if producer.flush(30) or len(rows) != count:
@@ -59,7 +62,7 @@ def measure(producer, name, count, rate):
     return rows
 
 
-def verify(config, name, rows):
+def verify(config, name, rows, payload_bytes):
     client = Consumer(
         {
             **config,
@@ -79,7 +82,7 @@ def verify(config, name, rows):
                 message is None
                 or message.error()
                 or (message.offset(), message.key(), message.value())
-                != (seq - 1, str(i).encode(), b"x" * 1024)
+                != (seq - 1, str(i).encode(), b"x" * payload_bytes)
             ):
                 raise RuntimeError(f"replay mismatch in {name} at {seq - 1}")
     finally:
@@ -146,7 +149,12 @@ def run(args, root):
             print(name, flush, flush=True)
             producer.list_topics(name, timeout=15)
             rows = measure(
-                producer, name, 120 if name == "warm" else args.count, args.rate
+                producer,
+                name,
+                120 if name == "warm" else args.count,
+                args.rate,
+                args.payload,
+                args.clients,
             )
             if name != "warm":
                 data[name] = (flush, rows)
@@ -155,7 +163,7 @@ def run(args, root):
         docker("start", container)
         ready(container, AdminClient(config))
         for name, (flush, rows) in data.items():
-            verify(config, name, rows)
+            verify(config, name, rows, args.payload)
             path = args.output / f"{name}.csv"
             with path.open("x", newline="") as f:
                 w = csv.writer(f)
@@ -184,7 +192,22 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--count", type=int, default=1800)
     parser.add_argument("--rate", type=int, default=120)
+    parser.add_argument(
+        "--clients",
+        type=int,
+        default=0,
+        help="Maximum outstanding records, zero for original unbounded run",
+    )
+    parser.add_argument("--payload", type=int, default=1024)
     args = parser.parse_args()
+    if not (
+        0 <= args.clients <= 128
+        and 1 <= args.payload <= 512 * 1024
+        and args.payload * args.count <= 512 * 1024**2
+    ):
+        parser.error(
+            "Expected 0..128 clients, 1..524288 bytes and at most 512 MiB per trial"
+        )
     if not (1 <= args.count <= 100000 and 1 <= args.rate <= 10000):
         parser.error("count must be 1..100000 and rate 1..10000")
     args.output.mkdir()
