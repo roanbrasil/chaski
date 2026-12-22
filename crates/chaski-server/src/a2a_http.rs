@@ -12,10 +12,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
+use chaski_auth::{Action, SecurityManager};
+use chaski_core::normalize_namespace;
 use chaski_gateway_a2a::{
-    A2aError, A2aGateway, A2aRpcRequest, A2aStreamEvent, PushNotificationConfig, RemoteA2aConfig,
-    SendMessageParams,
+    A2aError, A2aGateway, A2aRpcRequest, A2aRpcResponse, A2aStreamEvent, A2aTask,
+    PushNotificationConfig, RemoteA2aConfig, SendMessageParams,
 };
 use futures::stream;
 use serde::Deserialize;
@@ -23,14 +25,69 @@ use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
+use crate::boundary::{Caller, auth_error_response};
+
 #[derive(Clone)]
 struct A2aState {
     gateway: Arc<A2aGateway>,
+    security: Arc<SecurityManager>,
+}
+
+type RequestCaller = Option<Extension<Caller>>;
+
+impl A2aState {
+    fn caller(&self, extension: RequestCaller) -> Caller {
+        extension.map_or_else(
+            || Caller::unverified(Arc::clone(&self.security)),
+            |Extension(caller)| caller,
+        )
+    }
+
+    /// Requires agent permissions in the namespace that owns `task_id`. A task of another tenant
+    /// is reported exactly like one that does not exist.
+    async fn check_task(&self, caller: &Caller, task_id: &str) -> Result<(), A2aError> {
+        if let Some(ns) = self.gateway.task_namespace(task_id).await
+            && check(caller, &ns).await.is_ok()
+        {
+            return Ok(());
+        }
+        Err(A2aError::TaskNotFound(task_id.to_owned()))
+    }
+
+    /// Runs a JSON-RPC method that names a task, once the caller may see that task.
+    async fn task_rpc(&self, caller: &Caller, req: A2aRpcRequest) -> Response {
+        let task_id = rpc_task_id(&req);
+        if !task_id.is_empty()
+            && let Err(err) = self.check_task(caller, &task_id).await
+        {
+            return rpc_response(req.id, Err(err));
+        }
+        Json(self.gateway.handle_rpc(req).await).into_response()
+    }
+}
+
+async fn check(caller: &Caller, ns: &str) -> Result<(), Response> {
+    caller
+        .check(Action::ManageAgents, &normalize_namespace(ns), "agents")
+        .await
+        .map_err(|e| auth_error_response(&e))
+}
+
+/// Authorizes a message and drops the private-network opt-in unless an operator asked for it.
+async fn prepare_message(
+    caller: &Caller,
+    mut params: SendMessageParams,
+) -> Result<SendMessageParams, Response> {
+    check(caller, &params.target_namespace()).await?;
+    if let Some(push) = &mut params.push_notification_config {
+        push.allow_private_urls &= caller.is_operator();
+    }
+    Ok(params)
 }
 
 /// Builds the A2A `v1.0` and `/admin/v1/a2a/*` Axum router.
-pub fn build_a2a_router(gateway: Arc<A2aGateway>) -> Router {
-    let state = A2aState { gateway };
+pub fn build_a2a_router(gateway: Arc<A2aGateway>, security: Arc<SecurityManager>) -> Router {
+    let state = A2aState { gateway, security };
 
     Router::new()
         .route("/.well-known/agent-card.json", get(get_agent_card))
@@ -76,35 +133,111 @@ async fn get_agent_card(
     Json(serde_json::to_value(card).unwrap_or_default())
 }
 
-async fn handle_rpc(State(state): State<A2aState>, Json(req): Json<A2aRpcRequest>) -> Response {
-    if matches!(
-        req.method.as_str(),
-        "message/stream" | "SendStreamingMessage"
-    ) {
-        let parsed: Result<SendMessageParams, _> =
-            serde_json::from_value(req.params.unwrap_or_default());
-        return match parsed {
-            Ok(params) => match state.gateway.send_message(params).await {
-                Ok(task) => task_sse_response(task),
-                Err(e) => A2aHttpError(e).into_response(),
-            },
-            Err(e) => A2aHttpError(A2aError::InvalidParams(e.to_string())).into_response(),
-        };
-    }
+fn rpc_task_id(req: &A2aRpcRequest) -> String {
+    req.params
+        .as_ref()
+        .and_then(|p| p.get("id").or_else(|| p.get("taskId")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
 
-    if matches!(req.method.as_str(), "tasks/subscribe" | "SubscribeToTask") {
-        let task_id = req
-            .params
-            .as_ref()
-            .and_then(|p| p.get("id").or_else(|| p.get("taskId")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        return subscribe_sse_response(&state.gateway, task_id);
+async fn handle_rpc(
+    caller: RequestCaller,
+    State(state): State<A2aState>,
+    Json(req): Json<A2aRpcRequest>,
+) -> Result<Response, Response> {
+    let caller = state.caller(caller);
+    match req.method.as_str() {
+        method @ ("message/send" | "SendMessage" | "message/stream" | "SendStreamingMessage") => {
+            let streaming = matches!(method, "message/stream" | "SendStreamingMessage");
+            let params: SendMessageParams =
+                match serde_json::from_value(req.params.clone().unwrap_or_default()) {
+                    Ok(params) => params,
+                    Err(e) => {
+                        let err = A2aError::InvalidParams(e.to_string());
+                        return Err(if streaming {
+                            A2aHttpError(err).into_response()
+                        } else {
+                            rpc_response(req.id, Err(err))
+                        });
+                    }
+                };
+            let params = prepare_message(&caller, params).await?;
+            let sent = state.gateway.send_message(params).await;
+            Ok(match sent {
+                Ok(task) if streaming => task_sse_response(task),
+                Err(err) if streaming => A2aHttpError(err).into_response(),
+                sent => rpc_response(
+                    req.id,
+                    sent.and_then(|task| Ok(serde_json::to_value(task)?)),
+                ),
+            })
+        }
+        "tasks/subscribe" | "SubscribeToTask" => {
+            subscribe_sse_response(&state, caller, rpc_task_id(&req)).await
+        }
+        "tasks/list" | "ListTasks" => {
+            let ns = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("contextId").or_else(|| p.get("namespace")))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let tasks = visible_tasks(&state, &caller, ns).await?;
+            Ok(rpc_response(req.id, Ok(json!({ "tasks": tasks }))))
+        }
+        "tasks/pushNotificationConfig/set" | "SetTaskPushNotificationConfig" => {
+            let mut req = req;
+            if !caller.is_operator()
+                && let Some(params) = &mut req.params
+            {
+                refuse_private_urls(params);
+            }
+            Ok(state.task_rpc(&caller, req).await)
+        }
+        _ => Ok(state.task_rpc(&caller, req).await),
     }
+}
 
-    let resp = state.gateway.handle_rpc(req).await;
-    Json(resp).into_response()
+/// The push configuration may be nested or inline, so the opt-in is cleared in both places.
+fn refuse_private_urls(params: &mut Value) {
+    const NAMES: [&str; 2] = ["allow_private_urls", "allowPrivateUrls"];
+    let clear = |value: &mut Value| {
+        if let Some(object) = value.as_object_mut() {
+            object.retain(|key, _| !NAMES.contains(&key.as_str()));
+        }
+    };
+    clear(params);
+    if let Some(nested) = params.get_mut("pushNotificationConfig") {
+        clear(nested);
+    }
+}
+
+fn rpc_response(id: Option<Value>, result: Result<Value, A2aError>) -> Response {
+    Json(match result {
+        Ok(value) => A2aRpcResponse::ok(id, value),
+        Err(err) => A2aRpcResponse::err(id, err.jsonrpc_code(), err.to_string()),
+    })
+    .into_response()
+}
+
+/// Lists the tasks of `ns`. Listing every namespace is reserved for global administrators.
+async fn visible_tasks(
+    state: &A2aState,
+    caller: &Caller,
+    ns: &str,
+) -> Result<Vec<A2aTask>, Response> {
+    let global = ns.is_empty() && caller.is_operator();
+    let ns = if global {
+        String::new()
+    } else {
+        normalize_namespace(ns)
+    };
+    if !global {
+        check(caller, &ns).await?;
+    }
+    Ok(state.gateway.list_tasks(&ns).await)
 }
 
 fn task_sse_response(task: chaski_gateway_a2a::A2aTask) -> Response {
@@ -120,8 +253,26 @@ fn task_sse_response(task: chaski_gateway_a2a::A2aTask) -> Response {
     Sse::new(stream::iter(events)).into_response()
 }
 
-fn subscribe_sse_response(gateway: &A2aGateway, task_id: String) -> Response {
-    let rx = gateway.subscribe_events();
+async fn subscribe_sse_response(
+    state: &A2aState,
+    caller: Caller,
+    task_id: String,
+) -> Result<Response, Response> {
+    if task_id.is_empty() {
+        if !caller.is_operator() {
+            return Err(A2aHttpError(A2aError::InvalidParams(
+                "a task 'id' is required".to_owned(),
+            ))
+            .into_response());
+        }
+    } else {
+        // The subscription outlives this check, so an ID that does not exist yet is refused.
+        state
+            .check_task(&caller, &task_id)
+            .await
+            .map_err(a2a_error)?;
+    }
+    let rx = state.gateway.subscribe_events();
     let s = BroadcastStream::new(rx).filter_map(move |item| match item {
         Ok(evt) if task_id.is_empty() || evt.task_id == task_id => {
             let data = serde_json::to_string(&evt).unwrap_or_default();
@@ -131,22 +282,38 @@ fn subscribe_sse_response(gateway: &A2aGateway, task_id: String) -> Response {
         }
         _ => None,
     });
-    Sse::new(s).keep_alive(KeepAlive::default()).into_response()
+    let s = futures::StreamExt::take_while(s, move |_| {
+        let caller = caller.clone();
+        async move { caller.is_active().await }
+    });
+    Ok(Sse::new(s).keep_alive(KeepAlive::default()).into_response())
 }
 
 async fn rest_send_message(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Json(params): Json<SendMessageParams>,
-) -> Result<Json<Value>, A2aHttpError> {
-    let task = state.gateway.send_message(params).await?;
+) -> Result<Json<Value>, Response> {
+    let params = prepare_message(&state.caller(caller), params).await?;
+    let task = state
+        .gateway
+        .send_message(params)
+        .await
+        .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(task).unwrap_or_default()))
 }
 
 async fn rest_stream_message(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Json(params): Json<SendMessageParams>,
-) -> Result<Response, A2aHttpError> {
-    let task = state.gateway.send_message(params).await?;
+) -> Result<Response, Response> {
+    let params = prepare_message(&state.caller(caller), params).await?;
+    let task = state
+        .gateway
+        .send_message(params)
+        .await
+        .map_err(a2a_error)?;
     Ok(task_sse_response(task))
 }
 
@@ -156,22 +323,34 @@ struct ListQuery {
     namespace: String,
 }
 
-async fn rest_list_tasks(State(state): State<A2aState>, Query(q): Query<ListQuery>) -> Json<Value> {
-    let tasks = state.gateway.list_tasks(&q.namespace).await;
-    Json(json!({ "tasks": tasks }))
+async fn rest_list_tasks(
+    caller: RequestCaller,
+    State(state): State<A2aState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Value>, Response> {
+    let tasks = visible_tasks(&state, &state.caller(caller), &q.namespace).await?;
+    Ok(Json(json!({ "tasks": tasks })))
 }
 
 async fn rest_get_or_subscribe_task(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Path(id_action): Path<String>,
-) -> Response {
+) -> Result<Response, Response> {
+    let caller = state.caller(caller);
     if let Some(id) = id_action.strip_suffix(":subscribe") {
-        return subscribe_sse_response(&state.gateway, id.to_owned());
+        return subscribe_sse_response(&state, caller, id.to_owned()).await;
     }
-    match state.gateway.get_task(&id_action).await {
-        Ok(task) => Json(serde_json::to_value(task).unwrap_or_default()).into_response(),
-        Err(e) => A2aHttpError(e).into_response(),
-    }
+    state
+        .check_task(&caller, &id_action)
+        .await
+        .map_err(a2a_error)?;
+    let task = state
+        .gateway
+        .get_task(&id_action)
+        .await
+        .map_err(a2a_error)?;
+    Ok(Json(serde_json::to_value(task).unwrap_or_default()).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,40 +360,63 @@ struct CancelBody {
 }
 
 async fn rest_post_task_action(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Path(id_action): Path<String>,
     body: Option<Json<CancelBody>>,
-) -> Result<Json<Value>, A2aHttpError> {
+) -> Result<Json<Value>, Response> {
     let Some(id) = id_action.strip_suffix(":cancel") else {
-        return Err(A2aHttpError(A2aError::MethodNotFound(format!(
+        return Err(a2a_error(A2aError::MethodNotFound(format!(
             "unsupported task action '{id_action}'"
         ))));
     };
+    state
+        .check_task(&state.caller(caller), id)
+        .await
+        .map_err(a2a_error)?;
     let reason = body
         .map(|b| b.0.reason)
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "canceled via A2A REST".to_owned());
-    let task = state.gateway.cancel_task(id, &reason).await?;
+    let task = state
+        .gateway
+        .cancel_task(id, &reason)
+        .await
+        .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(task).unwrap_or_default()))
 }
 
 async fn rest_set_push_config(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Path(id): Path<String>,
-    Json(config): Json<PushNotificationConfig>,
-) -> Result<Json<Value>, A2aHttpError> {
+    Json(mut config): Json<PushNotificationConfig>,
+) -> Result<Json<Value>, Response> {
+    let caller = state.caller(caller);
+    state.check_task(&caller, &id).await.map_err(a2a_error)?;
+    config.allow_private_urls &= caller.is_operator();
     let saved = state
         .gateway
         .set_push_notification_config(&id, config)
-        .await?;
+        .await
+        .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
 }
 
 async fn rest_get_push_config(
+    caller: RequestCaller,
     State(state): State<A2aState>,
     Path(id): Path<String>,
-) -> Result<Json<Value>, A2aHttpError> {
-    let saved = state.gateway.get_push_notification_config(&id).await?;
+) -> Result<Json<Value>, Response> {
+    state
+        .check_task(&state.caller(caller), &id)
+        .await
+        .map_err(a2a_error)?;
+    let saved = state
+        .gateway
+        .get_push_notification_config(&id)
+        .await
+        .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
 }
 
@@ -253,6 +455,10 @@ async fn gateway_stats(State(state): State<A2aState>) -> Json<Value> {
 }
 
 struct A2aHttpError(A2aError);
+
+fn a2a_error(err: A2aError) -> Response {
+    A2aHttpError(err).into_response()
+}
 
 impl From<A2aError> for A2aHttpError {
     fn from(value: A2aError) -> Self {

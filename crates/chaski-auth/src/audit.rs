@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use chaski_core::{Broker, now_ns};
+use chaski_core::{Broker, BrokerError, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
@@ -95,60 +95,69 @@ pub struct AuditVerifyReport {
     pub error: Option<String>,
 }
 
-/// Verifies an ordered slice of [`AuditEntry`] records for hash-chain integrity.
-#[must_use]
-pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditVerifyReport {
-    let mut expected_prev = GENESIS_HASH.to_owned();
+/// Running verification state, so a chain of any length is checked page by page.
+#[derive(Debug)]
+struct ChainCursor {
+    checked: u64,
+    head: String,
+}
 
-    for (expected_seq, entry) in (1u64..).zip(entries.iter()) {
-        if entry.seq != expected_seq {
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(format!(
-                    "sequence gap or reorder: expected {expected_seq}, found {}",
-                    entry.seq
-                )),
-            };
+impl ChainCursor {
+    fn genesis() -> Self {
+        Self {
+            checked: 0,
+            head: GENESIS_HASH.to_owned(),
         }
-        if entry.prev_hash != expected_prev {
-            let reason = format!(
-                "broken prev_hash link at seq {}: expected {expected_prev}, found {}",
-                entry.seq, entry.prev_hash
-            );
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(reason),
-            };
+    }
+
+    fn accept(&mut self, entry: &AuditEntry) -> Result<(), String> {
+        let expected_seq = self.checked + 1;
+        if entry.seq != expected_seq {
+            return Err(format!(
+                "sequence gap or reorder: expected {expected_seq}, found {}",
+                entry.seq
+            ));
+        }
+        if entry.prev_hash != self.head {
+            return Err(format!(
+                "broken prev_hash link at seq {}: expected {}, found {}",
+                entry.seq, self.head, entry.prev_hash
+            ));
         }
         let recomputed = entry.compute_hash();
         if entry.entry_hash != recomputed {
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(format!(
-                    "hash mismatch at seq {}: expected {recomputed}, found {}",
-                    entry.seq, entry.entry_hash
-                )),
-            };
+            return Err(format!(
+                "hash mismatch at seq {}: expected {recomputed}, found {}",
+                entry.seq, entry.entry_hash
+            ));
         }
-        expected_prev.clone_from(&entry.entry_hash);
+        self.checked = expected_seq;
+        self.head.clone_from(&entry.entry_hash);
+        Ok(())
     }
 
-    AuditVerifyReport {
-        valid: true,
-        entries_checked: entries.len(),
-        head_hash: expected_prev,
-        tampered_at_seq: None,
-        error: None,
+    fn report(self, failure: Option<(u64, String)>) -> AuditVerifyReport {
+        let (tampered_at_seq, error) = failure.unzip();
+        AuditVerifyReport {
+            valid: error.is_none(),
+            entries_checked: usize::try_from(self.checked).unwrap_or(usize::MAX),
+            head_hash: self.head,
+            tampered_at_seq,
+            error,
+        }
     }
+}
+
+/// Verifies an ordered slice of [`AuditEntry`] records for hash-chain integrity.
+#[must_use]
+pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditVerifyReport {
+    let mut cursor = ChainCursor::genesis();
+    for entry in entries {
+        if let Err(reason) = cursor.accept(entry) {
+            return cursor.report(Some((entry.seq, reason)));
+        }
+    }
+    cursor.report(None)
 }
 
 #[derive(Debug)]
@@ -161,23 +170,71 @@ struct ChainState {
 #[derive(Debug)]
 pub struct AuditChain {
     broker: Arc<Broker>,
-    state: Mutex<ChainState>,
+    /// `None` until the tip has been read back from the stream.
+    state: Mutex<Option<ChainState>>,
 }
 
+const PAGE: usize = 500;
+
 impl AuditChain {
-    /// Creates an [`AuditChain`] backed by `broker`.
+    /// Creates an [`AuditChain`] backed by `broker`. The first append continues from the last
+    /// entry already stored, so the chain survives restarts.
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            state: Mutex::new(ChainState {
-                next_seq: 1,
-                last_hash: GENESIS_HASH.to_owned(),
-            }),
+            state: Mutex::new(None),
         }
     }
 
+    async fn end_sequence(&self) -> AuthResult<u64> {
+        match self
+            .broker
+            .end_offsets("default", SECURITY_AUDIT_STREAM)
+            .await
+        {
+            Ok(ends) => Ok(ends.values().copied().max().unwrap_or_default()),
+            Err(BrokerError::StreamNotFound { .. }) => Ok(0),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    async fn read_page(&self, from: u64, limit: usize) -> AuthResult<Vec<(u64, AuditEntry)>> {
+        self.broker
+            .read_events("default", SECURITY_AUDIT_STREAM, from, limit)
+            .await?
+            .into_iter()
+            .filter_map(|d| d.event.map(|env| (d.sequence, env)))
+            .map(|(seq, env)| Ok((seq, serde_json::from_slice(&env.payload)?)))
+            .collect()
+    }
+
+    async fn recover_tip(&self) -> AuthResult<ChainState> {
+        let end = self.end_sequence().await?;
+        if end > 0 {
+            let last = self.read_page(end, 1).await?.pop().ok_or_else(|| {
+                AuthError::Storage(format!("audit entry at offset {end} is unreadable"))
+            })?;
+            return Ok(ChainState {
+                next_seq: last.1.seq + 1,
+                last_hash: last.1.entry_hash,
+            });
+        }
+        let mut cfg = StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+        cfg.schemaless = true;
+        match self.broker.create_stream(cfg) {
+            Ok(_) | Err(BrokerError::StreamAlreadyExists { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(ChainState {
+            next_seq: 1,
+            last_hash: GENESIS_HASH.to_owned(),
+        })
+    }
+
     /// Appends a new hash-chained entry to `_sys.audit.security`.
+    ///
+    /// The chain only advances once the entry is stored. Entries are written in chain order.
     #[allow(clippy::too_many_arguments)]
     pub async fn append(
         &self,
@@ -189,9 +246,8 @@ impl AuditChain {
         outcome: &str,
         reason: &str,
     ) -> AuditEntry {
-        let mut st = self.state.lock().await;
         let mut entry = AuditEntry {
-            seq: st.next_seq,
+            seq: 0,
             timestamp_ns: now_ns(),
             actor: actor.to_owned(),
             action: action.to_owned(),
@@ -200,63 +256,60 @@ impl AuditChain {
             event_type: event_type.to_owned(),
             outcome: outcome.to_owned(),
             reason: reason.to_owned(),
-            prev_hash: st.last_hash.clone(),
+            prev_hash: String::new(),
             entry_hash: String::new(),
         };
-        entry.entry_hash = entry.compute_hash();
-        st.next_seq += 1;
-        st.last_hash.clone_from(&entry.entry_hash);
-        drop(st);
-
-        let mut cfg = StreamConfig::new("default", SECURITY_AUDIT_STREAM);
-        cfg.schemaless = true;
-        let _ = self.broker.create_stream(cfg);
-
-        if let Ok(payload) = serde_json::to_vec(&entry) {
-            let env = CloudEventEnvelope {
-                id: Uuid::now_v7().to_string(),
-                source: "chaski://auth/audit".to_owned(),
-                specversion: "1.0".to_owned(),
-                event_type: "chaski.audit.security".to_owned(),
-                datacontenttype: "application/json".to_owned(),
-                payload: payload.into(),
-                partition_key: "audit-chain".to_owned(),
-                sender: actor.to_owned(),
-                ..CloudEventEnvelope::default()
-            };
-            if let Err(err) = self
-                .broker
-                .publish("default", SECURITY_AUDIT_STREAM, env)
-                .await
-            {
-                warn!(error = %err, "failed to publish _sys.audit.security entry");
-            }
+        if let Err(err) = self.link_and_store(&mut entry).await {
+            error!(error = %err, actor, action, outcome, "security audit entry was not stored");
         }
-
         entry
     }
 
-    /// Reads up to `limit` audit entries from `_sys.audit.security`.
+    async fn link_and_store(&self, entry: &mut AuditEntry) -> AuthResult<()> {
+        let mut guard = self.state.lock().await;
+        let mut tip = match guard.take() {
+            Some(tip) => tip,
+            None => self.recover_tip().await?,
+        };
+        entry.seq = tip.next_seq;
+        entry.prev_hash.clone_from(&tip.last_hash);
+        entry.entry_hash = entry.compute_hash();
+        let env = CloudEventEnvelope {
+            id: Uuid::now_v7().to_string(),
+            source: "chaski://auth/audit".to_owned(),
+            specversion: "1.0".to_owned(),
+            event_type: "chaski.audit.security".to_owned(),
+            datacontenttype: "application/json".to_owned(),
+            payload: serde_json::to_vec(entry)?.into(),
+            partition_key: "audit-chain".to_owned(),
+            sender: entry.actor.clone(),
+            ..CloudEventEnvelope::default()
+        };
+        // On failure the tip stays unset and is read back from the stream next time, because the
+        // write may or may not have reached the log.
+        self.broker
+            .publish("default", SECURITY_AUDIT_STREAM, env)
+            .await?;
+        tip.next_seq += 1;
+        tip.last_hash.clone_from(&entry.entry_hash);
+        *guard = Some(tip);
+        drop(guard);
+        Ok(())
+    }
+
+    /// Reads the most recent `limit` audit entries (at most 500), oldest first.
     ///
     /// # Errors
     /// Returns [`AuthError::Broker`] or [`AuthError::Json`].
     pub async fn read_entries(&self, limit: usize) -> AuthResult<Vec<AuditEntry>> {
-        let Ok(deliveries) = self
-            .broker
-            .read_events("default", SECURITY_AUDIT_STREAM, 1, limit)
-            .await
-        else {
+        let end = self.end_sequence().await?;
+        if end == 0 {
             return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(deliveries.len());
-        for d in deliveries {
-            if let Some(env) = d.event {
-                let entry: AuditEntry = serde_json::from_slice(&env.payload)?;
-                out.push(entry);
-            }
         }
-        out.sort_by_key(|e| e.seq);
-        Ok(out)
+        let limit = limit.clamp(1, PAGE);
+        let from = end.saturating_sub(limit as u64) + 1;
+        let page = self.read_page(from, limit).await?;
+        Ok(page.into_iter().map(|(_, entry)| entry).collect())
     }
 
     /// Reads and cryptographically verifies the entire `_sys.audit.security` chain.
@@ -264,14 +317,27 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::AuditTampered`] if verification fails, or storage errors.
     pub async fn verify_stored_chain(&self) -> AuthResult<AuditVerifyReport> {
-        let entries = self.read_entries(500).await?;
-        let report = verify_audit_chain(&entries);
-        if !report.valid {
-            return Err(AuthError::AuditTampered {
-                sequence: report.tampered_at_seq.unwrap_or(0),
-                reason: report.error.unwrap_or_else(|| "unknown tamper".to_owned()),
-            });
+        let end = self.end_sequence().await?;
+        let mut cursor = ChainCursor::genesis();
+        let mut from = 1;
+        while from <= end {
+            let page = self.read_page(from, PAGE).await?;
+            let Some((last, _)) = page.last() else {
+                return Err(AuthError::AuditTampered {
+                    sequence: cursor.checked + 1,
+                    reason: format!("entries from offset {from} to {end} are missing"),
+                });
+            };
+            from = last + 1;
+            for (_, entry) in &page {
+                cursor
+                    .accept(entry)
+                    .map_err(|reason| AuthError::AuditTampered {
+                        sequence: entry.seq,
+                        reason,
+                    })?;
+            }
         }
-        Ok(report)
+        Ok(cursor.report(None))
     }
 }

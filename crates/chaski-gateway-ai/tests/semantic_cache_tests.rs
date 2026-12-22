@@ -86,7 +86,10 @@ async fn cache_scope_fences_keys_history_options_and_policy() {
     let mut ids = std::collections::HashSet::new();
     for temp in [0.0, 0.2] {
         for ns in ["blue", "blue", "green"] {
-            let (token, _) = gw.create_virtual_key("support", ns, 0, 0, vec![]).await;
+            let (token, _) = gw
+                .create_virtual_key("support", ns, 0, 0, vec![])
+                .await
+                .unwrap();
             let mut ctx = CallContext {
                 virtual_key: Some(token),
                 ..Default::default()

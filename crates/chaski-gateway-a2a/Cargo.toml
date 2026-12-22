@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 chaski-agents.workspace = true
+chaski-auth.workspace = true
 chaski-core.workspace = true
 chaski-log.workspace = true
 chaski-proto.workspace = true

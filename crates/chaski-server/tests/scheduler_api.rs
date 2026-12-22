@@ -73,7 +73,7 @@ async fn recurring_scheduler_http_api_auto_fires_pauses_triggers_and_deletes() {
         .await
         .unwrap();
     assert_eq!(trig["run_number"], 3);
-    assert_eq!(trig["event_id"], "heartbeat-agent-run-3");
+    assert!(trig["event_id"].as_str().unwrap().ends_with("-run-3"));
 
     // 4. Verify target stream received all 3 events
     let events = srv

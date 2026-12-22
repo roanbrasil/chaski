@@ -46,6 +46,14 @@ pub enum AuthError {
     #[error("invalid policy: {0}")]
     InvalidPolicy(String),
 
+    /// Security state could not be read from or written to durable storage.
+    #[error("security storage error: {0}")]
+    Storage(String),
+
+    /// The requested change would leave the broker without a usable administrator.
+    #[error("refused: {0}")]
+    LockedOut(String),
+
     /// Broker error while writing system streams (`_sys.audit.security`, `_sys.policies`, etc.).
     #[error("broker error: {0}")]
     Broker(#[from] chaski_core::BrokerError),

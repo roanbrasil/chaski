@@ -43,7 +43,7 @@ fn extract_context(headers: &HeaderMap) -> CallContext {
             s.strip_prefix("Bearer ")
                 .or_else(|| s.strip_prefix("bearer "))
         })
-        .filter(|k| k.starts_with("chk_"))
+        .filter(|k| k.starts_with("chk_") && !k.starts_with("chk_ak_"))
         .map(ToOwned::to_owned);
 
     let agent_id = headers
@@ -187,7 +187,7 @@ struct CreateKeyBody {
 async fn create_key(
     State(state): State<AiState>,
     Json(body): Json<CreateKeyBody>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
     let (raw_key, record) = state
         .gateway
         .create_virtual_key(
@@ -197,14 +197,15 @@ async fn create_key(
             body.rpm_limit,
             body.allowed_models,
         )
-        .await;
-    (
+        .await
+        .map_err(|e| crate::http::HttpError(e).into_response())?;
+    Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
             "key": raw_key,
             "record": record,
         })),
-    )
+    ))
 }
 
 struct AiHttpError(GatewayError);

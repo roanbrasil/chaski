@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, RoutingStrategy, TaskManager, TaskState};
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_auth::outbound_client;
+use chaski_core::{Broker, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,6 @@ pub struct A2aGateway {
     push_configs: RwLock<HashMap<String, PushNotificationConfig>>,
     events: broadcast::Sender<A2aStreamEvent>,
     signing_secret: RwLock<Option<(String, Vec<u8>)>>,
-    http_client: reqwest::Client,
     messages_received: AtomicU64,
     remote_delegations: AtomicU64,
     tasks_canceled: AtomicU64,
@@ -66,11 +66,6 @@ impl A2aGateway {
     ) -> Self {
         let client = Arc::new(A2aClient::new(Arc::clone(&agent_registry)));
         let (events, _) = broadcast::channel(512);
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             broker,
             agent_registry,
@@ -79,7 +74,6 @@ impl A2aGateway {
             push_configs: RwLock::new(HashMap::new()),
             events,
             signing_secret: RwLock::new(None),
-            http_client,
             messages_received: AtomicU64::new(0),
             remote_delegations: AtomicU64::new(0),
             tasks_canceled: AtomicU64::new(0),
@@ -194,13 +188,7 @@ impl A2aGateway {
             validate_a2a_url(&push.url, push.allow_private_urls)?;
         }
 
-        let ns = normalize_namespace(
-            params
-                .namespace
-                .as_deref()
-                .or(params.message.context_id.as_deref())
-                .unwrap_or("default"),
-        );
+        let ns = params.target_namespace();
 
         let skill = params
             .skill
@@ -276,6 +264,14 @@ impl A2aGateway {
             .await
             .ok_or_else(|| A2aError::TaskNotFound(task_id.to_owned()))?;
         Ok(A2aTask::from(&record))
+    }
+
+    /// Returns the namespace that owns `task_id`.
+    pub async fn task_namespace(&self, task_id: &str) -> Option<String> {
+        self.task_manager
+            .get_task(task_id)
+            .await
+            .map(|record| record.namespace)
     }
 
     /// Lists tasks in `namespace` (`""` = all namespaces).
@@ -479,8 +475,14 @@ impl A2aGateway {
         let push = self.push_configs.read().await.get(&task.id).cloned();
         if let Some(cfg) = push {
             self.push_notifications_sent.fetch_add(1, Ordering::Relaxed);
-            let client = self.http_client.clone();
             tokio::spawn(async move {
+                let client = match outbound_client(Duration::from_secs(5), cfg.allow_private_urls) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        warn!(error = %err, "A2A push notification client unavailable");
+                        return;
+                    }
+                };
                 let mut req = client.post(&cfg.url).json(&event);
                 if let Some(token) = cfg.token {
                     req = req.header("X-A2A-Notification-Token", token);

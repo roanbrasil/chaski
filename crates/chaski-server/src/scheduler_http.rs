@@ -120,15 +120,18 @@ async fn delete_schedule(
     State(state): State<SchedulerState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    if state.scheduler.delete(&id).await {
-        (
+    match state.scheduler.delete(&id).await {
+        Ok(true) => (
             StatusCode::OK,
             Json(serde_json::json!({ "deleted": true, "id": id })),
-        )
-    } else {
-        (
+        ),
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("schedule '{id}' not found") })),
-        )
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        ),
     }
 }

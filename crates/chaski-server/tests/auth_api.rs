@@ -36,7 +36,37 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     let base = format!("http://{}", running.http_addr);
     let client = reqwest::Client::new();
 
-    // 1. Enable strict Zero-Trust enforcement mode
+    // 1. Enforcement cannot be switched on by a caller without a working administrator key.
+    let refused = client
+        .post(format!("{base}/admin/v1/auth/enforce"))
+        .json(&json!({ "enforce": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "admin:root", "kind": "admin", "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let anonymous = client;
+    let client = reqwest::Client::builder()
+        .default_headers(
+            [(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", admin_key["token"].as_str().unwrap())
+                    .parse()
+                    .unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .build()
+        .unwrap();
     let enf: Value = client
         .post(format!("{base}/admin/v1/auth/enforce"))
         .json(&json!({ "enforce": true }))
@@ -49,7 +79,7 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     assert_eq!(enf["enforce_mode"], true);
 
     // 2. Unauthenticated publish -> 401 Unauthorized
-    let unauth = client
+    let unauth = anonymous
         .post(format!(
             "{base}/v1/namespaces/default/streams/orders/events"
         ))

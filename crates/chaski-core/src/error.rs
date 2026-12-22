@@ -30,6 +30,10 @@ pub enum BrokerError {
         name: String,
     },
 
+    /// Control-plane state could not be saved or restored. The change was not applied.
+    #[error("control-plane storage error: {0}")]
+    ControlPlane(String),
+
     /// In-flight delivery ID was not found (already acked or expired).
     #[error("delivery not found: {0}")]
     DeliveryNotFound(String),

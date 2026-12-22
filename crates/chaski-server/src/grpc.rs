@@ -3,8 +3,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::stream_access::{Access, Permit};
-use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions};
+use crate::boundary::{Boundary, Caller, auth_error_status};
+use chaski_auth::{Action, IngestError, SecurityManager};
+use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions, normalize_namespace};
 use chaski_log::{FsyncPolicy, StreamConfig};
 use chaski_proto::v1::admin_service_server::AdminService;
 use chaski_proto::v1::broker_service_server::BrokerService;
@@ -25,47 +26,70 @@ use tonic::{Request, Response, Status, Streaming};
 /// gRPC implementation of `chaski.v1.BrokerService`.
 #[derive(Debug, Clone)]
 pub struct GrpcBrokerService {
-    pub(crate) access: Option<Arc<Access>>,
+    boundary: Arc<Boundary>,
+    security: Arc<SecurityManager>,
     broker: Arc<Broker>,
 }
 
 impl GrpcBrokerService {
-    /// Creates a new [`GrpcBrokerService`].
-    #[must_use]
-    pub const fn new(broker: Arc<Broker>) -> Self {
+    /// Creates a new [`GrpcBrokerService`] behind the shared authentication boundary.
+    pub(crate) const fn new(
+        broker: Arc<Broker>,
+        security: Arc<SecurityManager>,
+        boundary: Arc<Boundary>,
+    ) -> Self {
         Self {
+            boundary,
+            security,
             broker,
-            access: None,
         }
-    }
-    fn permit<T>(&self, req: &Request<T>) -> Result<Option<Permit>, Status> {
-        self.access.as_ref().map(|a| a.grpc(req)).transpose()
     }
 }
 
-fn check_publish(
-    permit: Option<&Permit>,
+/// Applies the same admission controls as the HTTP publish route.
+async fn admit(
+    security: &SecurityManager,
+    caller: &Caller,
     ns: &str,
-    name: &str,
+    stream: &str,
     event: &mut v1::CloudEventEnvelope,
 ) -> Result<(), Status> {
-    if let Some(p) = permit {
-        if !p.producer(ns, name)
-            || matches!(event.event_type.as_str(), "approval.decided")
-            || event.event_type.starts_with("hitl.decision.")
-        {
-            return Err(Status::permission_denied("producer grant required"));
-        }
-        chaski_auth::stamp_verified_sender(event, &p.principal());
+    caller
+        .check_publish(ns, stream)
+        .map_err(|err| auth_error_status(&err))?;
+    security
+        .admit_event(
+            &caller.principal(),
+            &normalize_namespace(ns),
+            stream,
+            event,
+            false,
+        )
+        .await
+        .map_err(|err| match err {
+            IngestError::Denied(err) => auth_error_status(&err),
+            IngestError::Guardrail(msg) | IngestError::Unprotected(msg) => {
+                Status::invalid_argument(msg)
+            }
+            IngestError::Provenance(msg) => Status::permission_denied(msg),
+            IngestError::Erased(msg) => Status::failed_precondition(msg),
+        })?;
+    if caller.is_active().await {
+        Ok(())
+    } else {
+        Err(Status::permission_denied("credential expired or revoked"))
     }
-    Ok(())
 }
 
-fn check_consume(permit: Option<&Permit>, ns: &str, name: &str, group: &str) -> Result<(), Status> {
-    if permit.is_some_and(|p| !p.consumer(ns, name, group)) {
-        return Err(Status::permission_denied("consumer group grant required"));
+/// Checked on every control message: a bidirectional stream may outlive its credential.
+async fn check_consume(caller: &Caller, ns: &str, stream: &str, group: &str) -> Result<(), Status> {
+    if !caller.is_active().await {
+        return Err(Status::permission_denied("credential expired or revoked"));
     }
-    Ok(())
+    caller
+        .check_consume(ns, stream, group)
+        .await
+        .map_err(|err| auth_error_status(&err))
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -81,12 +105,19 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<PublishRequest>,
     ) -> Result<Response<PublishResponse>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
         let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
-        check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
+        admit(
+            &self.security,
+            &caller,
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let _slot = self
             .broker
             .admit_publish()
@@ -111,9 +142,10 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<PublishRequest>>,
     ) -> Result<Response<Self::PublishStreamStream>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
+        let security = Arc::clone(&self.security);
         let (tx, rx) = mpsc::channel(128);
 
         tokio::spawn(async move {
@@ -127,7 +159,7 @@ impl BrokerService for GrpcBrokerService {
                             break;
                         };
                         if let Err(err) =
-                            check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)
+                            admit(&security, &caller, &req.namespace, &req.stream, &mut event).await
                         {
                             let _ = tx.send(Err(err)).await;
                             break;
@@ -174,14 +206,9 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let opts = sub_req_to_opts(req);
         let mut rx = self.broker.subscribe(opts).await.map_err(map_broker_err)?;
         let (tx, out_rx) = mpsc::channel(128);
@@ -190,9 +217,11 @@ impl BrokerService for GrpcBrokerService {
             while let Some(delivery) =
                 tokio::select! { () = tx.closed() => None, delivery=rx.recv()=>delivery }
             {
-                if permit.as_ref().is_some_and(|p| !p.valid()) {
+                if !caller.is_active().await {
                     let _ = tx
-                        .send(Err(Status::permission_denied("grant expired or revoked")))
+                        .send(Err(Status::permission_denied(
+                            "credential expired or revoked",
+                        )))
                         .await;
                     break;
                 }
@@ -209,7 +238,7 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<ClientControl>>,
     ) -> Result<Response<Self::SubscribeBidiStream>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
         let (tx, out_rx) = mpsc::channel(128);
@@ -221,11 +250,13 @@ impl BrokerService for GrpcBrokerService {
                 match ctrl.control {
                     Some(v1::client_control::Control::Subscribe(sub_req)) => {
                         if let Err(err) = check_consume(
-                            permit.as_ref(),
+                            &caller,
                             &sub_req.namespace,
                             &sub_req.stream,
                             &sub_req.consumer_group,
-                        ) {
+                        )
+                        .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -235,14 +266,14 @@ impl BrokerService for GrpcBrokerService {
                         match broker.subscribe(sub_req_to_opts(sub_req)).await {
                             Ok(mut rx) => {
                                 let tx_clone = tx.clone();
-                                let permit = permit.clone();
+                                let caller = caller.clone();
                                 forward_task = Some(tokio::spawn(async move {
                                     while let Some(delivery) = tokio::select! { () = tx_clone.closed() => None, delivery=rx.recv()=>delivery }
                                     {
-                                        if permit.as_ref().is_some_and(|p| !p.valid()) {
+                                        if !caller.is_active().await {
                                             let _ = tx_clone
                                                 .send(Err(Status::permission_denied(
-                                                    "grant expired or revoked",
+                                                    "credential expired or revoked",
                                                 )))
                                                 .await;
                                             break;
@@ -260,12 +291,10 @@ impl BrokerService for GrpcBrokerService {
                         }
                     }
                     Some(v1::client_control::Control::Ack(ack)) => {
-                        if let Err(err) = check_consume(
-                            permit.as_ref(),
-                            &ack.namespace,
-                            &ack.stream,
-                            &ack.consumer_group,
-                        ) {
+                        if let Err(err) =
+                            check_consume(&caller, &ack.namespace, &ack.stream, &ack.consumer_group)
+                                .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -280,11 +309,13 @@ impl BrokerService for GrpcBrokerService {
                     }
                     Some(v1::client_control::Control::Nack(nack)) => {
                         if let Err(err) = check_consume(
-                            permit.as_ref(),
+                            &caller,
                             &nack.namespace,
                             &nack.stream,
                             &nack.consumer_group,
-                        ) {
+                        )
+                        .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -311,14 +342,9 @@ impl BrokerService for GrpcBrokerService {
     }
 
     async fn ack(&self, request: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let acknowledged = self
             .broker
             .ack_async(
@@ -333,14 +359,9 @@ impl BrokerService for GrpcBrokerService {
     }
 
     async fn nack(&self, request: Request<NackRequest>) -> Result<Response<NackResponse>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let out = self
             .broker
             .nack(
@@ -363,16 +384,24 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<ResponseMessage>, Status> {
-        let permit = self.permit(&request)?;
-        if permit.is_some() {
+        let caller = self.boundary.grpc(&request).await?;
+        if caller.is_stream_grant() {
             return Err(Status::permission_denied(
                 "dynamic reply streams require separate authorization",
             ));
         }
         let req = request.into_inner();
-        let event = req
+        let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+        admit(
+            &self.security,
+            &caller,
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let reply = self
             .broker
             .request(&req.namespace, &req.stream, event, req.timeout_ms)
@@ -388,16 +417,24 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<Self::RequestStreamStream>, Status> {
-        let permit = self.permit(&request)?;
-        if permit.is_some() {
+        let caller = self.boundary.grpc(&request).await?;
+        if caller.is_stream_grant() {
             return Err(Status::permission_denied(
                 "dynamic reply streams require separate authorization",
             ));
         }
         let req = request.into_inner();
-        let event = req
+        let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+        admit(
+            &self.security,
+            &caller,
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let mut rx = self
             .broker
             .request_stream(&req.namespace, &req.stream, event, req.timeout_ms)
@@ -407,6 +444,14 @@ impl BrokerService for GrpcBrokerService {
         let (tx, out_rx) = mpsc::channel(64);
         tokio::spawn(async move {
             while let Some((env, is_final)) = rx.recv().await {
+                if !caller.is_active().await {
+                    let _ = tx
+                        .send(Err(Status::permission_denied(
+                            "credential expired or revoked",
+                        )))
+                        .await;
+                    break;
+                }
                 if tx
                     .send(Ok(ResponseMessage {
                         event: Some(env),
@@ -427,14 +472,14 @@ impl BrokerService for GrpcBrokerService {
 /// gRPC implementation of `chaski.v1.AdminService`.
 #[derive(Debug, Clone)]
 pub struct GrpcAdminService {
+    boundary: Arc<Boundary>,
     broker: Arc<Broker>,
 }
 
 impl GrpcAdminService {
-    /// Creates a new [`GrpcAdminService`].
-    #[must_use]
-    pub const fn new(broker: Arc<Broker>) -> Self {
-        Self { broker }
+    /// Creates a new [`GrpcAdminService`] behind the shared authentication boundary.
+    pub(crate) const fn new(broker: Arc<Broker>, boundary: Arc<Boundary>) -> Self {
+        Self { boundary, broker }
     }
 }
 
@@ -444,6 +489,15 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<CreateStreamRequest>,
     ) -> Result<Response<StreamInfo>, Status> {
+        let (ns, name) = request
+            .get_ref()
+            .config
+            .as_ref()
+            .map(|cfg| (cfg.namespace.clone(), cfg.name.clone()))
+            .unwrap_or_default();
+        self.boundary
+            .grpc_admin(&request, Action::CreateStream, &ns, &name)
+            .await?;
         let proto_cfg = request
             .into_inner()
             .config
@@ -457,6 +511,14 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<GetStreamRequest>,
     ) -> Result<Response<StreamInfo>, Status> {
+        self.boundary
+            .grpc_admin(
+                &request,
+                Action::Subscribe,
+                &request.get_ref().namespace,
+                &request.get_ref().name,
+            )
+            .await?;
         let req = request.into_inner();
         let summary = self
             .broker
@@ -470,6 +532,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ListStreamsRequest>,
     ) -> Result<Response<ListStreamsResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "streams")
+            .await?;
         let req = request.into_inner();
         let summaries = self
             .broker
@@ -485,6 +550,14 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<DeleteStreamRequest>,
     ) -> Result<Response<DeleteStreamResponse>, Status> {
+        self.boundary
+            .grpc_admin(
+                &request,
+                Action::DeleteStream,
+                &request.get_ref().namespace,
+                &request.get_ref().name,
+            )
+            .await?;
         let req = request.into_inner();
         let deleted = self
             .broker
@@ -498,6 +571,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<CompactStreamRequest>,
     ) -> Result<Response<CompactStreamResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "compact_stream")
+            .await?;
         let req = request.into_inner();
         let stats = self
             .broker
@@ -514,6 +590,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<GetConsumerGroupRequest>,
     ) -> Result<Response<ConsumerGroupInfo>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "get_consumer_group")
+            .await?;
         let req = request.into_inner();
         let summary = self
             .broker
@@ -532,6 +611,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ListConsumerGroupsRequest>,
     ) -> Result<Response<ListConsumerGroupsResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "list_consumer_groups")
+            .await?;
         let req = request.into_inner();
         let groups = self
             .broker
@@ -555,6 +637,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ResetCursorRequest>,
     ) -> Result<Response<ResetCursorResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "reset_cursor")
+            .await?;
         let req = request.into_inner();
         self.broker
             .reset_cursor(
@@ -655,6 +740,7 @@ fn map_broker_err(err: BrokerError) -> Status {
             Status::invalid_argument(err.to_string())
         }
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
+        BrokerError::ControlPlane(_) => Status::unavailable(err.to_string()),
         BrokerError::Log(_) | BrokerError::Decode(_) => Status::internal(err.to_string()),
     }
 }

@@ -1,0 +1,492 @@
+//! Regression tests for the unified boundary, the single admission path and durable registries.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::path::Path;
+use std::time::Duration;
+
+use chaski_log::StreamConfig;
+use chaski_proto::v1::broker_service_client::BrokerServiceClient;
+use chaski_proto::v1::{AckRequest, ClientControl, SubscribeRequest, client_control};
+use chaski_server::{RunningServer, ServerConfig, spawn_server};
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+
+const SECRET: &str = "a-long-enough-test-secret";
+
+struct Node {
+    running: RunningServer,
+    stop: oneshot::Sender<()>,
+    http: reqwest::Client,
+}
+
+impl Node {
+    async fn start(dir: &Path) -> Self {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running = spawn_server(
+            ServerConfig {
+                data_dir: dir.to_path_buf(),
+                grpc_addr: "127.0.0.1:0".parse().unwrap(),
+                http_addr: "127.0.0.1:0".parse().unwrap(),
+            },
+            async move {
+                let _ = stopped.await;
+            },
+        )
+        .await
+        .unwrap();
+        Self {
+            running,
+            stop,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.running.handle.await.unwrap().unwrap();
+    }
+
+    fn stream(&self, namespace: &str, name: &str) {
+        let mut config = StreamConfig::new(namespace, name);
+        config.schemaless = true;
+        self.running.broker.create_stream(config).unwrap();
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("http://{}{path}", self.running.http_addr));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, path: &str, token: Option<&str>) -> (StatusCode, Value) {
+        self.call(Method::GET, path, token, None).await
+    }
+
+    async fn post(&self, path: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, path, token, Some(body)).await
+    }
+
+    /// Issues an API key and returns its token and ID.
+    async fn key(
+        &self,
+        by: Option<&str>,
+        subject: &str,
+        namespace: &str,
+        role: &str,
+    ) -> (String, String) {
+        let kind = subject.split(':').next().unwrap();
+        let (status, body) = self
+            .post(
+                "/admin/v1/auth/keys",
+                by,
+                json!({ "subject": subject, "kind": kind, "namespaces": [namespace], "roles": [role] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        (
+            body["token"].as_str().unwrap().to_owned(),
+            body["record"]["key_id"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// Issues an administrator key and turns enforcement on.
+    async fn enforce(&self) -> String {
+        let (admin, _) = self.key(None, "admin:root", "*", "admin").await;
+        let (status, body) = self
+            .post(
+                "/admin/v1/auth/enforce",
+                Some(&admin),
+                json!({ "enforce": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        admin
+    }
+}
+
+#[tokio::test]
+async fn every_registered_route_needs_a_credential_once_enforcement_is_on() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.enforce().await;
+
+    for path in [
+        "/openapi.json",
+        "/admin/v1/overview",
+        "/admin/v1/auth/keys",
+        "/admin/v1/cluster/status",
+        "/admin/v1/webhooks",
+        "/admin/v1/mcp/servers",
+        "/admin/v1/a2a/remotes",
+        "/a2a/v1/tasks",
+        "/v1/db/stats",
+        "/v1/privacy/subjects",
+        "/metrics",
+    ] {
+        assert_eq!(
+            node.get(path, None).await.0,
+            StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    assert_eq!(node.get("/healthz", None).await.0, StatusCode::OK);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn percent_encoded_names_do_not_escape_a_deny_rule() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("prod", "secret");
+    let admin = node.enforce().await;
+    let (status, body) = node
+        .post(
+            "/admin/v1/auth/policies",
+            Some(&admin),
+            json!({ "rule": {
+                "id": "keep-secret", "effect": "deny", "subjects": ["*"],
+                "actions": ["delete_stream"], "namespaces": ["prod"],
+                "streams": ["secret"], "event_types": ["*"]
+            }}),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {body}");
+
+    for path in [
+        "/admin/v1/streams/prod/secret",
+        "/admin/v1/streams/%70rod/%73ecret",
+    ] {
+        let (status, _) = node.call(Method::DELETE, path, Some(&admin), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    assert!(
+        node.running
+            .broker
+            .get_stream("prod", "secret")
+            .await
+            .is_ok()
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_task_of_another_tenant_looks_like_a_missing_task() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    let admin = node.enforce().await;
+    let (owner, _) = node.key(Some(&admin), "agent:owner", "red", "admin").await;
+    let (other, _) = node.key(Some(&admin), "agent:other", "blue", "admin").await;
+
+    let (status, task) = node
+        .post(
+            "/a2a/v1/message:send",
+            Some(&owner),
+            json!({ "namespace": "red", "message": { "role": "user", "parts": [{ "text": "hi" }] } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{task}");
+    let id = task["id"].as_str().unwrap();
+    assert_eq!(
+        node.get(&format!("/a2a/v1/tasks/{id}"), Some(&owner))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let missing = uuid::Uuid::new_v4().to_string();
+    let hide = |body: Value, id: &str| body.to_string().replace(id, "ID");
+    let (status_a, a) = node.get(&format!("/a2a/v1/tasks/{id}"), Some(&other)).await;
+    let (status_b, b) = node
+        .get(&format!("/a2a/v1/tasks/{missing}"), Some(&other))
+        .await;
+    assert_eq!(status_a, StatusCode::NOT_FOUND);
+    assert_eq!((status_a, hide(a, id)), (status_b, hide(b, &missing)));
+
+    for method in [
+        "tasks/get",
+        "tasks/cancel",
+        "tasks/pushNotificationConfig/get",
+    ] {
+        let rpc = |id: &str| json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": { "id": id } });
+        let (_, a) = node.post("/a2a", Some(&other), rpc(id)).await;
+        let (_, b) = node.post("/a2a", Some(&other), rpc(&missing)).await;
+        assert!(a["error"].is_object(), "{method}: {a}");
+        assert_eq!(hide(a, id), hide(b, &missing), "{method}");
+    }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_revoked_key_cannot_keep_acknowledging_on_an_open_stream() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("default", "orders");
+    let admin = node.enforce().await;
+    let (token, key_id) = node
+        .key(Some(&admin), "agent:reader", "default", "agent")
+        .await;
+
+    let mut grpc = BrokerServiceClient::connect(format!("http://{}", node.running.grpc_addr))
+        .await
+        .unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(ClientControl {
+        control: Some(client_control::Control::Subscribe(SubscribeRequest {
+            namespace: "default".into(),
+            stream: "orders".into(),
+            consumer_group: "workers".into(),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut request = tonic::Request::new(ReceiverStream::new(rx));
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let mut deliveries = grpc.subscribe_bidi(request).await.unwrap().into_inner();
+
+    let (status, _) = node
+        .call(
+            Method::DELETE,
+            &format!("/admin/v1/auth/keys/{key_id}"),
+            Some(&admin),
+            None,
+        )
+        .await;
+    assert!(status.is_success());
+    tx.send(ClientControl {
+        control: Some(client_control::Control::Ack(AckRequest {
+            namespace: "default".into(),
+            stream: "orders".into(),
+            consumer_group: "workers".into(),
+            delivery_id: "any".into(),
+        })),
+    })
+    .await
+    .unwrap();
+    let refusal = tokio::time::timeout(Duration::from_secs(5), deliveries.message())
+        .await
+        .expect("the server must answer the acknowledgement")
+        .unwrap_err();
+    assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_key_stays_inside_its_namespace_on_mcp() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("red", "orders");
+    node.stream("blue", "orders");
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let publish = |namespace: &str| {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "chaski_publish",
+            "arguments": { "namespace": namespace, "stream": "orders",
+                           "event_type": "order.created", "payload": { "ok": true } }
+        }})
+    };
+
+    assert_eq!(
+        node.post("/mcp", None, publish("red")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, body) = node.post("/mcp", Some(&red), publish("red")).await;
+    assert!(body["error"].is_null(), "{body}");
+    node.post("/mcp", Some(&red), publish("blue")).await;
+
+    let stored = |ns: &'static str| node.running.broker.read_events(ns, "orders", 1, 10);
+    assert_eq!(stored("red").await.unwrap().len(), 1);
+    assert_eq!(stored("blue").await.unwrap().len(), 0);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_signed_webhook_needs_no_credential_but_obeys_policy_and_replay_protection() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("default", "orders");
+    let admin = node.enforce().await;
+    node.post(
+        "/admin/v1/auth/policies",
+        Some(&admin),
+        json!({ "rule": {
+            "id": "no-refunds", "effect": "deny", "subjects": ["*"],
+            "actions": ["publish"], "namespaces": ["default"],
+            "streams": ["orders"], "event_types": ["order.refunded"]
+        }}),
+    )
+    .await;
+    for event_type in ["order.refunded", "order.paid"] {
+        let (status, body) = node
+            .post(
+                "/admin/v1/ingest/webhooks",
+                Some(&admin),
+                json!({ "source": event_type, "namespace": " ", "stream": "orders",
+                        "event_type": event_type, "signing_secret": SECRET }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    // The sender has no broker credential: the signature is what admits the event.
+    let send = |source: &'static str, signature: String| {
+        node.http
+            .post(format!(
+                "http://{}/v1/ingest/webhooks/{source}",
+                node.running.http_addr
+            ))
+            .header("x-chaski-signature-256", signature)
+            .body("{}")
+            .send()
+    };
+    let signature = || chaski_gateway_mcp::sign_webhook_payload(SECRET, 1_765_000_000, b"{}");
+    let refused = send("order.refunded", signature()).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let unsigned = send("order.paid", "t=1,v1=00".into()).await.unwrap();
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    for _ in 0..2 {
+        let accepted = send("order.paid", signature()).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    }
+    let stored = node
+        .running
+        .broker
+        .read_events("default", "orders", 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1, "a replay must not be stored twice");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn control_plane_registrations_survive_a_restart() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    for stream in ["source", "target"] {
+        node.stream("default", stream);
+    }
+    let created = [
+        (
+            "/admin/v1/webhooks",
+            json!({ "id": "hook-1", "source_stream": "source", "target_url": "https://example.com/hook" }),
+        ),
+        (
+            "/admin/v1/schedules",
+            json!({ "id": "schedule-1", "namespace": "default", "stream": "source",
+                    "event_type": "tick", "payload": {}, "cron": "@every 1h" }),
+        ),
+        (
+            "/admin/v1/pipes",
+            json!({ "id": "pipe-1", "namespace": "default", "source_stream": "source",
+                    "target_stream": "target", "event_type_filter": "a.*" }),
+        ),
+        (
+            "/admin/v1/ingest/webhooks",
+            json!({ "source": "source-1", "namespace": "default", "stream": "source",
+                    "event_type": "in", "signing_secret": SECRET }),
+        ),
+        (
+            "/admin/v1/mcp/triggers",
+            json!({ "id": "trigger-1", "namespace": "default", "stream": "source",
+                    "url": "https://example.com/hook", "signing_secret": SECRET }),
+        ),
+        (
+            "/admin/v1/ai/keys",
+            json!({ "agent_id": "agent-1", "max_cost_usd_micros": 1000 }),
+        ),
+    ];
+    for (path, body) in &created {
+        let (status, answer) = node.post(path, None, body.clone()).await;
+        assert!(status.is_success(), "{path}: {status} {answer}");
+    }
+    node.stop().await;
+
+    let node = Node::start(dir.path()).await;
+    for ((path, _), id) in created.iter().zip([
+        "hook-1",
+        "schedule-1",
+        "pipe-1",
+        "source-1",
+        "trigger-1",
+        "agent-1",
+    ]) {
+        let (status, listed) = node.get(path, None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(
+            listed.to_string().contains(id),
+            "{path} lost {id}: {listed}"
+        );
+        assert!(
+            !listed.to_string().contains(SECRET),
+            "{path} shows its secret"
+        );
+    }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn deleted_registrations_stay_deleted_after_a_restart() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("default", "source");
+    node.post(
+        "/admin/v1/webhooks",
+        None,
+        json!({ "id": "hook-1", "source_stream": "source", "target_url": "https://example.com/hook" }),
+    )
+    .await;
+    let (status, _) = node
+        .call(Method::DELETE, "/admin/v1/webhooks/hook-1", None, None)
+        .await;
+    assert!(status.is_success());
+    node.stop().await;
+
+    let node = Node::start(dir.path()).await;
+    let (_, listed) = node.get("/admin/v1/webhooks", None).await;
+    assert!(!listed.to_string().contains("hook-1"), "{listed}");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn the_audit_chain_verifies_past_one_page_and_across_restarts() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    for _ in 0..260 {
+        node.key(None, "agent:audit", "default", "agent").await;
+    }
+    node.stop().await;
+
+    let node = Node::start(dir.path()).await;
+    for _ in 0..260 {
+        node.key(None, "agent:audit", "default", "agent").await;
+    }
+    let (status, report) = node.get("/admin/v1/auth/audit/verify", None).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["valid"], true, "{report}");
+    let checked = report["entries_checked"].as_u64().unwrap();
+    assert!(
+        checked >= 520,
+        "only {checked} entries were checked: {report}"
+    );
+    node.stop().await;
+}

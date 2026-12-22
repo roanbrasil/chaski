@@ -9,9 +9,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chaski_agents::{TaskManager, TaskState};
-use chaski_auth::{SecurityManager, ToolDecision, ToolEvaluationRequest};
+use chaski_auth::{SecurityManager, ToolDecision};
 use chaski_core::now_ns;
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
@@ -20,6 +20,8 @@ use chaski_gateway_mcp::{
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+
+use crate::boundary::Caller;
 
 #[derive(Clone)]
 struct McpState {
@@ -69,7 +71,7 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
     let namespace = headers
         .get("x-chaski-namespace")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("default")
+        .unwrap_or_default()
         .to_owned();
     let task_id = headers
         .get("x-chaski-task-id")
@@ -98,15 +100,21 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
         mcp_method,
         mcp_name,
         protocol_version: String::new(),
+        principal: None,
     }
 }
 
 #[allow(clippy::too_many_lines)]
 async fn handle_mcp_post(
+    caller: Option<Extension<Caller>>,
     State(state): State<McpState>,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
+    let caller = caller.map_or_else(
+        || Caller::unverified(Arc::clone(&state.security)),
+        |Extension(caller)| caller,
+    );
     // MCP 2026-07-28 `subscriptions/listen`: long-lived POST response SSE stream.
     if req.method == "subscriptions/listen" {
         let rx = state.gateway.subscribe_notifications();
@@ -119,15 +127,25 @@ async fn handle_mcp_post(
             }
             Err(_) => None,
         });
+        let stream = futures::StreamExt::take_while(stream, move |_| {
+            let caller = caller.clone();
+            async move { caller.is_active().await }
+        });
         return Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response();
     }
 
-    let ctx = extract_context(&headers);
+    let mut ctx = extract_context(&headers);
+    if caller.is_verified() {
+        ctx = ctx.with_principal(caller.principal());
+    }
+    if ctx.namespace.is_empty() {
+        "default".clone_into(&mut ctx.namespace);
+    }
 
     // Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation (#151)
-    if req.method == "tools/call" && !ctx.agent_id.is_empty() {
+    if req.method == "tools/call" {
         let params_ref = req.params.as_ref();
         let tool_name = params_ref
             .and_then(|p| p.get("name"))
@@ -138,20 +156,11 @@ async fn handle_mcp_post(
             .and_then(|p| p.get("arguments"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let eval_req = ToolEvaluationRequest {
-            agent_id: ctx.agent_id.clone(),
-            tool_name: tool_name.clone(),
-            arguments: arguments.clone(),
-            stream: arguments
-                .get("stream")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            estimated_cost_usd: arguments
-                .get("estimated_cost_usd")
-                .or_else(|| arguments.get("amount_usd"))
-                .and_then(Value::as_f64),
-        };
-        match state.security.evaluate_tool_call(&eval_req).await {
+        match state
+            .gateway
+            .evaluate_sandbox(&ctx, &tool_name, &arguments)
+            .await
+        {
             ToolDecision::Allow => {}
             ToolDecision::Deny { policy_id, reason } => {
                 return (
@@ -294,7 +303,7 @@ async fn unregister_trigger(
     State(state): State<McpState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, McpHttpError> {
-    if state.gateway.triggers().unregister(&id).await {
+    if state.gateway.triggers().unregister(&id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(McpHttpError(McpError::NotFound(format!(

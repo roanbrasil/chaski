@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
             0,
             "admin:bootstrap",
         )
-        .await;
+        .await?;
 
     let jwt = JwtVerifier::new(b"demo-hs256-secret".to_vec(), Some("chaski".to_owned()));
     sec.set_jwt_verifier(jwt.clone()).await;

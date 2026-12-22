@@ -86,7 +86,8 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
             10,
             vec!["smart-alias".to_owned()],
         )
-        .await;
+        .await
+        .unwrap();
 
     let ctx = CallContext {
         virtual_key: Some(raw_key.clone()),
@@ -142,7 +143,8 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
     // 6. Tighter virtual key ($0.0001 < $0.0005 upfront reservation) rejected by Reserve -> Settle!
     let (tiny_key, _) = gw
         .create_virtual_key("broke-agent", "default", 100, 10, vec![])
-        .await;
+        .await
+        .unwrap();
     let over = gw
         .chat_completion(
             CallContext {

@@ -13,10 +13,11 @@ use bytes::Bytes;
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::broker::Broker;
+use crate::durable::Durable;
 use crate::envelope::{normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
 
@@ -81,10 +82,10 @@ pub struct ScheduleRecord {
     /// Effective firing interval in milliseconds.
     pub interval_ms: u64,
     /// Original cron/interval expression, if supplied.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cron: Option<String>,
     /// Optional cap on total firings.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_runs: Option<u64>,
     /// Whether the schedule is currently paused (or completed via `max_runs`).
     pub paused: bool,
@@ -95,7 +96,7 @@ pub struct ScheduleRecord {
     /// Next scheduled firing timestamp in nanoseconds.
     pub next_fire_at_ns: i64,
     /// Timestamp of most recent firing in nanoseconds.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at_ns: Option<i64>,
 }
 
@@ -206,10 +207,31 @@ fn ms_to_ns(ms: u64) -> i64 {
     i64::try_from(ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX)
 }
 
+fn find<'a>(
+    map: &'a mut HashMap<String, ScheduleRecord>,
+    id: &str,
+) -> BrokerResult<&'a mut ScheduleRecord> {
+    map.get_mut(id)
+        .ok_or_else(|| BrokerError::InvalidArgument(format!("schedule '{id}' not found")))
+}
+
+/// Counts one firing. Missed intervals are coalesced instead of caught up in a burst.
+fn advance(entry: &mut ScheduleRecord, now: i64) {
+    entry.run_count = entry.run_count.saturating_add(1);
+    entry.last_fired_at_ns = Some(now);
+    entry.next_fire_at_ns = now.saturating_add(ms_to_ns(entry.interval_ms));
+    if entry.max_runs.is_some_and(|max| entry.run_count >= max) {
+        entry.paused = true;
+    }
+}
+
 /// Durable recurring event scheduler publishing periodic `CloudEvents` into Chaski streams.
 pub struct EventScheduler {
     broker: Arc<Broker>,
     schedules: RwLock<HashMap<String, ScheduleRecord>>,
+    durable: Durable,
+    /// Serializes firings, so two of them never share a run number.
+    firing: Mutex<()>,
 }
 
 impl std::fmt::Debug for EventScheduler {
@@ -225,7 +247,36 @@ impl EventScheduler {
         Self {
             broker,
             schedules: RwLock::new(HashMap::new()),
+            durable: Durable::default(),
+            firing: Mutex::new(()),
         }
+    }
+
+    /// Restores the schedules saved in `durable` and keeps it up to date.
+    ///
+    /// A run is counted only after its event is stored. Run numbers form the event IDs, so a crash
+    /// in between publishes the same ID again and the broker drops the duplicate.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if saved schedules cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.schedules = RwLock::new(durable.load()?);
+        self.durable = durable;
+        Ok(self)
+    }
+
+    /// Applies `change` to a copy of the schedules, saves it, and only then makes it visible.
+    async fn change<T>(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, ScheduleRecord>) -> BrokerResult<T> + Send,
+    ) -> BrokerResult<T> {
+        let mut map = self.schedules.write().await;
+        let mut next = map.clone();
+        let out = change(&mut next)?;
+        self.durable.save(&next)?;
+        *map = next;
+        drop(map);
+        Ok(out)
     }
 
     /// Registers a new recurring schedule and records a `chaski.timer.created` audit event
@@ -286,7 +337,11 @@ impl EventScheduler {
             last_fired_at_ns: None,
         };
 
-        self.schedules.write().await.insert(id, rec.clone());
+        self.change(|map| {
+            map.insert(id, rec.clone());
+            Ok(())
+        })
+        .await?;
         self.emit_timer_audit(&namespace, "chaski.timer.created", &rec)
             .await;
         Ok(rec)
@@ -314,14 +369,13 @@ impl EventScheduler {
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] if the schedule does not exist.
     pub async fn pause(&self, id: &str) -> BrokerResult<ScheduleRecord> {
-        let rec = {
-            let mut map = self.schedules.write().await;
-            let entry = map.get_mut(id).ok_or_else(|| {
-                BrokerError::InvalidArgument(format!("schedule '{id}' not found"))
-            })?;
-            entry.paused = true;
-            entry.clone()
-        };
+        let rec = self
+            .change(|map| {
+                let entry = find(map, id)?;
+                entry.paused = true;
+                Ok(entry.clone())
+            })
+            .await?;
         self.emit_timer_audit(&rec.namespace, "chaski.timer.paused", &rec)
             .await;
         Ok(rec)
@@ -332,29 +386,31 @@ impl EventScheduler {
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] if the schedule does not exist.
     pub async fn resume(&self, id: &str) -> BrokerResult<ScheduleRecord> {
-        let rec = {
-            let mut map = self.schedules.write().await;
-            let entry = map.get_mut(id).ok_or_else(|| {
-                BrokerError::InvalidArgument(format!("schedule '{id}' not found"))
-            })?;
-            entry.paused = false;
-            entry.next_fire_at_ns = now_ns().saturating_add(ms_to_ns(entry.interval_ms));
-            entry.clone()
-        };
+        let rec = self
+            .change(|map| {
+                let entry = find(map, id)?;
+                entry.paused = false;
+                entry.next_fire_at_ns = now_ns().saturating_add(ms_to_ns(entry.interval_ms));
+                Ok(entry.clone())
+            })
+            .await?;
         self.emit_timer_audit(&rec.namespace, "chaski.timer.resumed", &rec)
             .await;
         Ok(rec)
     }
 
-    /// Deletes a schedule by ID.
-    pub async fn delete(&self, id: &str) -> bool {
-        let removed = self.schedules.write().await.remove(id);
+    /// Deletes a schedule by ID. Returns `false` if it does not exist.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
+        let removed = self.change(|map| Ok(map.remove(id))).await?;
         if let Some(rec) = removed {
             self.emit_timer_audit(&rec.namespace, "chaski.timer.deleted", &rec)
                 .await;
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -363,56 +419,58 @@ impl EventScheduler {
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] if not found, or any publish error.
     pub async fn trigger_now(&self, id: &str) -> BrokerResult<FireResult> {
-        let now = now_ns();
-        let (rec, run_number) = {
-            let mut map = self.schedules.write().await;
-            let entry = map.get_mut(id).ok_or_else(|| {
-                BrokerError::InvalidArgument(format!("schedule '{id}' not found"))
-            })?;
-            entry.run_count = entry.run_count.saturating_add(1);
-            entry.last_fired_at_ns = Some(now);
-            entry.next_fire_at_ns = now.saturating_add(ms_to_ns(entry.interval_ms));
-            if let Some(max) = entry.max_runs
-                && entry.run_count >= max
-            {
-                entry.paused = true;
-            }
-            (entry.clone(), entry.run_count)
-        };
-        self.publish_fire(&rec, run_number, now).await
+        let _firing = self.firing.lock().await;
+        let rec = self
+            .get(id)
+            .await
+            .ok_or_else(|| BrokerError::InvalidArgument(format!("schedule '{id}' not found")))?;
+        self.fire(&rec, now_ns()).await
     }
 
     /// Evaluates all schedules at `current_ns` and fires every due, non-paused schedule once
-    /// (coalescing any missed intervals).
+    /// (coalescing any missed intervals). A schedule that cannot fire stays due.
     pub async fn tick_once(&self, current_ns: i64) -> Vec<FireResult> {
-        let due: Vec<(ScheduleRecord, u64)> = {
-            let mut map = self.schedules.write().await;
-            let mut ready = Vec::new();
-            for entry in map.values_mut() {
-                if entry.paused || entry.next_fire_at_ns > current_ns {
-                    continue;
-                }
-                entry.run_count = entry.run_count.saturating_add(1);
-                entry.last_fired_at_ns = Some(current_ns);
-                // Coalesce missed fires: advance from current_ns rather than catching up in a burst.
-                entry.next_fire_at_ns = current_ns.saturating_add(ms_to_ns(entry.interval_ms));
-                if let Some(max) = entry.max_runs
-                    && entry.run_count >= max
-                {
-                    entry.paused = true;
-                }
-                ready.push((entry.clone(), entry.run_count));
-            }
-            ready
-        };
+        let _firing = self.firing.lock().await;
+        let due: Vec<ScheduleRecord> = self
+            .schedules
+            .read()
+            .await
+            .values()
+            .filter(|entry| !entry.paused && entry.next_fire_at_ns <= current_ns)
+            .cloned()
+            .collect();
 
         let mut results = Vec::with_capacity(due.len());
-        for (rec, run_number) in due {
-            if let Ok(fired) = self.publish_fire(&rec, run_number, current_ns).await {
-                results.push(fired);
+        for rec in due {
+            match self.fire(&rec, current_ns).await {
+                Ok(fired) => results.push(fired),
+                Err(err) => {
+                    tracing::error!(schedule = %rec.id, error = %err, "schedule not fired, will retry");
+                }
             }
         }
         results
+    }
+
+    /// Publishes the next run of `rec`, then counts it.
+    async fn fire(&self, rec: &ScheduleRecord, now: i64) -> BrokerResult<FireResult> {
+        let result = self
+            .publish_fire(rec, rec.run_count.saturating_add(1), now)
+            .await?;
+        self.change(|map| {
+            // The schedule may have been deleted or replaced while the event was being stored.
+            if let Some(entry) = map
+                .get_mut(&rec.id)
+                .filter(|entry| entry.created_at_ns == rec.created_at_ns)
+            {
+                advance(entry, now);
+            }
+            Ok(())
+        })
+        .await?;
+        self.emit_timer_audit(&rec.namespace, "chaski.timer.fired", &result)
+            .await;
+        Ok(result)
     }
 
     /// Spawns a background tokio task that ticks the scheduler every `tick_interval`.
@@ -449,7 +507,9 @@ impl EventScheduler {
             let _ = self.broker.create_stream(cfg);
         }
 
-        let event_id = format!("{}-run-{run_number}", rec.id);
+        // The creation time keeps a recreated schedule from reusing the IDs of the deleted one,
+        // whose events the broker would take for duplicates.
+        let event_id = format!("{}-{}-run-{run_number}", rec.id, rec.created_at_ns);
         let payload_bytes = serde_json::to_vec(&rec.payload).unwrap_or_default();
         let env = CloudEventEnvelope {
             id: event_id.clone(),
@@ -470,15 +530,12 @@ impl EventScheduler {
             .publish(&rec.namespace, &rec.stream, env)
             .await?;
 
-        let result = FireResult {
+        Ok(FireResult {
             schedule_id: rec.id.clone(),
             run_number,
             event_id,
             sequence: outcome.sequence,
-        };
-        self.emit_timer_audit(&rec.namespace, "chaski.timer.fired", &result)
-            .await;
-        Ok(result)
+        })
     }
 
     async fn emit_timer_audit<T: Serialize>(&self, namespace: &str, event_type: &str, body: &T) {

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chaski_agents::{AgentCard, AgentRegistry, CapabilitySpec};
+use chaski_auth::outbound_client;
 use chaski_core::{normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -119,14 +120,14 @@ impl StreamableHttpUpstream {
     /// # Errors
     /// Returns [`McpError::Upstream`] if the HTTP client cannot be constructed.
     pub fn new(config: &UpstreamServerConfig) -> McpResult<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(100)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| McpError::Upstream {
-                server: config.name.clone(),
-                message: format!("failed to build HTTP client: {e}"),
-            })?;
+        let client = outbound_client(
+            Duration::from_millis(config.timeout_ms.max(100)),
+            config.allow_private_urls,
+        )
+        .map_err(|e| McpError::Upstream {
+            server: config.name.clone(),
+            message: format!("failed to build HTTP client: {e}"),
+        })?;
         Ok(Self {
             server_name: config.name.clone(),
             endpoint: config.endpoint.clone(),
@@ -450,12 +451,28 @@ impl McpProxy {
         out
     }
 
-    /// Returns all proxied tools visible to `agent_id`, namespaced as `<server>__<tool>`.
-    pub async fn list_proxied_tools_for(&self, agent_id: &str) -> Vec<McpTool> {
+    /// Returns the namespace that owns upstream `name`.
+    pub async fn server_namespace(&self, name: &str) -> Option<String> {
+        self.servers
+            .read()
+            .await
+            .get(name)
+            .map(|entry| entry.config.namespace.clone())
+    }
+
+    /// Returns the proxied tools of `agent_id` in the namespaces accepted by `visible`, named
+    /// `<server>__<tool>`.
+    pub async fn list_proxied_tools_for(
+        &self,
+        agent_id: &str,
+        visible: impl Fn(&str) -> bool + Send,
+    ) -> Vec<McpTool> {
         let guard = self.servers.read().await;
         let mut tools = Vec::new();
         for entry in guard.values() {
-            if !is_agent_allowed(&entry.config.allowed_agents, agent_id) {
+            if !is_agent_allowed(&entry.config.allowed_agents, agent_id)
+                || !visible(&entry.config.namespace)
+            {
                 continue;
             }
             for tool in &entry.tools {

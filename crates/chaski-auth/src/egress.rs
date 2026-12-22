@@ -5,6 +5,8 @@
 //! allow/deny lists, and both literal and DNS-resolved IP addresses.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -284,6 +286,83 @@ impl EgressFirewall {
             resolved_ips: resolved,
         })
     }
+}
+
+/// Checks the target exactly as the HTTP client will interpret it.
+///
+/// Parsing with the client's own URL type matters: `http://0x7f.1/` and `http://2130706433/` look
+/// like hostnames to a string check but dial `127.0.0.1`. Hostnames are checked again after DNS
+/// resolution by [`outbound_client`].
+///
+/// # Errors
+/// Returns a description of the violated rule.
+pub fn check_outbound_url(raw_url: &str, allow_private: bool) -> Result<(), String> {
+    let url = reqwest::Url::parse(raw_url.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported scheme '{}' (only http:// and https:// allowed)",
+            url.scheme()
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "missing host in URL".to_owned())?;
+    if allow_private {
+        return Ok(());
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost"
+        || [".localhost", ".local", ".internal"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    {
+        return Err(format!("private/local hostname '{host}' is blocked"));
+    }
+    match name.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if is_forbidden_ip(ip) => Err(format!(
+            "IP address '{ip}' is in a private, loopback, or link-local range"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Resolver that refuses hostnames pointing at non-public addresses.
+#[derive(Debug)]
+struct PublicResolver;
+
+impl reqwest::dns::Resolve for PublicResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_owned();
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            if let Some(addr) = addrs.iter().find(|a| is_forbidden_ip(a.ip())) {
+                return Err(
+                    format!("'{host}' resolves to non-public address {}", addr.ip()).into(),
+                );
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// Builds an HTTP client for operator- or agent-supplied URLs.
+///
+/// Redirects are never followed. Unless `allow_private` is set, addresses are checked when the
+/// connection is made, so a hostname cannot pass registration and later point inside the network.
+///
+/// # Errors
+/// Returns the client construction error.
+pub fn outbound_client(timeout: Duration, allow_private: bool) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if !allow_private {
+        // A proxy would resolve the name itself and skip the check.
+        builder = builder.dns_resolver(Arc::new(PublicResolver)).no_proxy();
+    }
+    builder.build()
 }
 
 /// Returns `true` if `ip` belongs to a non-public / SSRF-sensitive range:

@@ -1,5 +1,6 @@
 //! MCP `2026-07-28` wire types, JSON-RPC 2.0 envelopes, and audit records.
 
+use chaski_auth::Principal;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -131,9 +132,32 @@ pub struct RequestContext {
     pub mcp_name: Option<String>,
     /// Negotiated protocol version from `_meta["io.modelcontextprotocol/protocolVersion"]`.
     pub protocol_version: String,
+    /// Identity proven by the transport. When set, it replaces `agent_id`; when `None`, the
+    /// caller is refused as soon as enforcement is on.
+    pub principal: Option<Principal>,
 }
 
 impl RequestContext {
+    /// Binds the context to a proven identity, discarding the agent ID the client claimed.
+    ///
+    /// The namespace claimed by the client stays, because every tool checks it; an unset one
+    /// falls back to the only namespace the credential can use.
+    #[must_use]
+    pub fn with_principal(mut self, principal: Principal) -> Self {
+        principal
+            .subject
+            .strip_prefix("agent:")
+            .unwrap_or(&principal.subject)
+            .clone_into(&mut self.agent_id);
+        if self.namespace.is_empty()
+            && let Some(ns) = principal.namespaces.first().filter(|ns| *ns != "*")
+        {
+            self.namespace.clone_from(ns);
+        }
+        self.principal = Some(principal);
+        self
+    }
+
     /// Creates a minimal context for a given agent and namespace.
     #[must_use]
     pub fn for_agent(agent_id: impl Into<String>, namespace: impl Into<String>) -> Self {

@@ -9,8 +9,12 @@ use chaski_agents::{
     AgentRegistry, BudgetGuard, MemorySearchQuery, ReserveBudgetRequest, SagaOrchestrator,
     SettleBudgetRequest, StartSagaRequest, TaskManager, UpsertMemoryRequest, VectorMemoryStore,
 };
+use chaski_auth::{
+    Action, AuthzRequest, IngestError, Principal, SecurityManager, ToolDecision,
+    ToolEvaluationRequest,
+};
 use chaski_core::{
-    Broker, CreatePipeRequest, CreateScheduleRequest, EvalCompareRequest, EventPipeEngine,
+    Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EvalCompareRequest, EventPipeEngine,
     EventScheduler, StreamQuery, normalize_namespace, now_ns, query_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
@@ -64,6 +68,7 @@ pub struct McpGateway {
     pipes: Arc<EventPipeEngine>,
     budgets: Arc<BudgetGuard>,
     proxy: Arc<McpProxy>,
+    security: Option<Arc<SecurityManager>>,
     triggers: Arc<WebhookTriggerManager>,
     guardrails: RwLock<Vec<Arc<dyn McpGuardrail>>>,
     notifications: broadcast::Sender<JsonRpcNotification>,
@@ -100,6 +105,7 @@ impl McpGateway {
             pipes,
             budgets,
             proxy,
+            security: None,
             triggers,
             guardrails: RwLock::new(Vec::new()),
             notifications,
@@ -108,6 +114,23 @@ impl McpGateway {
             denied_calls: AtomicU64::new(0),
             failed_calls: AtomicU64::new(0),
         }
+    }
+
+    /// Applies the broker's authorization, tool sandbox and event admission to every request.
+    #[must_use]
+    pub fn with_security(mut self, security: Arc<SecurityManager>) -> Self {
+        self.security = Some(security);
+        self
+    }
+
+    /// Restores webhook triggers from `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`McpError::Broker`] if saved triggers cannot be read.
+    pub fn with_durable_triggers(mut self, durable: Durable) -> McpResult<Self> {
+        self.triggers =
+            Arc::new(WebhookTriggerManager::new(Arc::clone(&self.broker)).with_durable(durable)?);
+        Ok(self)
     }
 
     /// Attaches a shared [`VectorMemoryStore`] so MCP memory tools share state with REST APIs.
@@ -244,13 +267,16 @@ impl McpGateway {
             }
             "initialize" => Ok(Self::compat_initialize()),
             "notifications/initialized" | "ping" => Ok(json!({})),
+            _ if self.is_refused(&ctx) => {
+                Err(McpError::Forbidden("credential required".to_owned()))
+            }
             "tools/list" => self.handle_tools_list(&ctx).await,
             "tools/call" => self.handle_tools_call(&ctx, req.params).await,
             "resources/list" => self.handle_resources_list(&ctx).await,
             "resources/read" => self.handle_resources_read(&ctx, req.params).await,
-            "tasks/get" => self.handle_tasks_get(req.params).await,
+            "tasks/get" => self.handle_tasks_get(&ctx, req.params).await,
             "tasks/list" => self.handle_tasks_list(&ctx, req.params).await,
-            "events/poll" => self.handle_events_poll(req.params).await,
+            "events/poll" => self.handle_events_poll(&ctx, req.params).await,
             other => Err(McpError::MethodNotFound(other.to_owned())),
         };
 
@@ -588,9 +614,129 @@ impl McpGateway {
         ]
     }
 
+    /// Whether enforcement is on and the caller proved no identity.
+    fn is_refused(&self, ctx: &RequestContext) -> bool {
+        ctx.principal.is_none() && self.enforcing().is_some()
+    }
+
+    fn enforcing(&self) -> Option<&SecurityManager> {
+        self.security.as_deref().filter(|s| s.is_enforcing())
+    }
+
+    async fn authorize(
+        &self,
+        ctx: &RequestContext,
+        action: Action,
+        ns: &str,
+        stream: &str,
+    ) -> McpResult<()> {
+        let Some(security) = self.enforcing() else {
+            return Ok(());
+        };
+        let principal = proven(ctx)?;
+        let req = AuthzRequest {
+            action,
+            namespace: &normalize_namespace(ns),
+            stream,
+            event_type: "",
+        };
+        security
+            .authorize_quietly(principal, &req)
+            .await
+            .map_err(|e| McpError::Forbidden(e.to_string()))
+    }
+
+    async fn authorize_agents(&self, ctx: &RequestContext, ns: &str) -> McpResult<()> {
+        self.authorize(ctx, Action::ManageAgents, ns, "agents")
+            .await
+    }
+
+    async fn authorize_read(&self, ctx: &RequestContext, ns: &str, stream: &str) -> McpResult<()> {
+        let Some(security) = self.enforcing() else {
+            return Ok(());
+        };
+        security
+            .authorize_stream_read(proven(ctx)?, &normalize_namespace(ns), stream)
+            .await
+            .map_err(|e| McpError::Forbidden(e.to_string()))
+    }
+
+    /// Whether listings may mention objects of `ns`.
+    fn can_see(&self, ctx: &RequestContext, ns: &str) -> bool {
+        self.enforcing().is_none()
+            || ctx
+                .principal
+                .as_ref()
+                .is_some_and(|p| p.allows_namespace(&normalize_namespace(ns)))
+    }
+
+    /// Schema subjects are `<namespace>/<stream>-value`, or have no namespace when shared.
+    fn can_see_subject(&self, ctx: &RequestContext, subject: &str) -> bool {
+        subject
+            .split_once('/')
+            .is_none_or(|(ns, _)| self.can_see(ctx, ns))
+    }
+
+    /// Applies the same admission controls as every other publish path.
+    async fn admit(
+        &self,
+        ctx: &RequestContext,
+        ns: &str,
+        stream: &str,
+        env: &mut CloudEventEnvelope,
+    ) -> McpResult<()> {
+        let Some(security) = &self.security else {
+            return Ok(());
+        };
+        let anonymous = Principal::anonymous();
+        let principal = if security.is_enforcing() {
+            proven(ctx)?
+        } else {
+            ctx.principal.as_ref().unwrap_or(&anonymous)
+        };
+        security
+            .admit_event(principal, &normalize_namespace(ns), stream, env, true)
+            .await
+            .map_err(|err| match err {
+                IngestError::Unprotected(msg) => McpError::InvalidParams(msg),
+                other => McpError::Forbidden(other.to_string()),
+            })
+    }
+
+    /// Evaluates the tool sandbox. Runs for every caller: one that omits its agent ID is matched
+    /// by every policy instead of by none.
+    pub async fn evaluate_sandbox(
+        &self,
+        ctx: &RequestContext,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> ToolDecision {
+        let Some(security) = &self.security else {
+            return ToolDecision::Allow;
+        };
+        security
+            .evaluate_tool_call(&ToolEvaluationRequest {
+                agent_id: ctx.agent_id.clone(),
+                tool_name: tool_name.to_owned(),
+                arguments: arguments.clone(),
+                stream: arguments
+                    .get("stream")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                estimated_cost_usd: arguments
+                    .get("estimated_cost_usd")
+                    .or_else(|| arguments.get("amount_usd"))
+                    .and_then(Value::as_f64),
+            })
+            .await
+    }
+
     async fn handle_tools_list(&self, ctx: &RequestContext) -> McpResult<Value> {
         let mut tools = Self::builtin_tools();
-        let proxied = self.proxy.list_proxied_tools_for(&ctx.agent_id).await;
+        let proxied = self
+            .proxy
+            .list_proxied_tools_for(&ctx.agent_id, |ns| self.can_see(ctx, ns))
+            .await;
         tools.extend(proxied);
         Ok(json!({ "tools": tools }))
     }
@@ -646,10 +792,7 @@ impl McpGateway {
 
         let (upstream_server, outcome) = if let Some((server, tool)) = call.name.split_once("__") {
             self.proxied_tool_calls.fetch_add(1, Ordering::Relaxed);
-            let res = self
-                .proxy
-                .call_proxied_tool(server, tool, call.arguments.clone(), ctx)
-                .await;
+            let res = self.call_proxied(ctx, server, tool, call.arguments).await;
             (server.to_owned(), res)
         } else {
             let res = self
@@ -696,6 +839,21 @@ impl McpGateway {
         Ok(serde_json::to_value(tool_result)?)
     }
 
+    async fn call_proxied(
+        &self,
+        ctx: &RequestContext,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> McpResult<ToolCallResult> {
+        if let Some(ns) = self.proxy.server_namespace(server).await {
+            self.authorize_agents(ctx, &ns).await?;
+        }
+        self.proxy
+            .call_proxied_tool(server, tool, arguments, ctx)
+            .await
+    }
+
     async fn execute_builtin_tool(
         &self,
         ctx: &RequestContext,
@@ -707,21 +865,21 @@ impl McpGateway {
             "chaski_request" => self.tool_request(ctx, &args).await,
             "chaski_task_status" => self.tool_task_status(ctx, &args).await,
             "chaski_list_agents" => self.tool_list_agents(ctx, &args).await,
-            "chaski_get_schema" => self.tool_get_schema(&args),
-            "chaski_list_streams" => self.tool_list_streams(&args).await,
+            "chaski_get_schema" => self.tool_get_schema(ctx, &args),
+            "chaski_list_streams" => self.tool_list_streams(ctx, &args).await,
             "chaski_memory_upsert" => self.tool_memory_upsert(ctx, &args).await,
             "chaski_memory_search" => self.tool_memory_search(ctx, &args).await,
             "chaski_query_stream" => self.tool_query_stream(ctx, &args).await,
             "chaski_saga_start" => self.tool_saga_start(ctx, &args).await,
-            "chaski_saga_get" => self.tool_saga_get(&args).await,
+            "chaski_saga_get" => self.tool_saga_get(ctx, &args).await,
             "chaski_schedule_create" => self.tool_schedule_create(ctx, &args).await,
-            "chaski_schedule_list" => self.tool_schedule_list(&args).await,
+            "chaski_schedule_list" => self.tool_schedule_list(ctx, &args).await,
             "chaski_pipe_create" => self.tool_pipe_create(ctx, &args).await,
-            "chaski_pipe_list" => self.tool_pipe_list(&args).await,
+            "chaski_pipe_list" => self.tool_pipe_list(ctx, &args).await,
             "chaski_eval_compare" => self.tool_eval_compare(ctx, &args).await,
-            "chaski_budget_reserve" => self.tool_budget_reserve(&args).await,
-            "chaski_budget_settle" => self.tool_budget_settle(&args).await,
-            "chaski_budget_release" => self.tool_budget_release(&args).await,
+            "chaski_budget_reserve" => self.tool_budget_reserve(ctx, &args).await,
+            "chaski_budget_settle" => self.tool_budget_settle(ctx, &args).await,
+            "chaski_budget_release" => self.tool_budget_release(ctx, &args).await,
             other => Err(McpError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
     }
@@ -756,7 +914,7 @@ impl McpGateway {
             .to_owned();
 
         let payload_bytes = serde_json::to_vec(payload)?;
-        let env = CloudEventEnvelope {
+        let mut env = CloudEventEnvelope {
             id: Uuid::now_v7().to_string(),
             source: if ctx.agent_id.is_empty() {
                 "mcp://client".to_owned()
@@ -774,6 +932,7 @@ impl McpGateway {
             ..CloudEventEnvelope::default()
         };
 
+        self.admit(ctx, ns, stream, &mut env).await?;
         let outcome = self.broker.publish(ns, stream, env).await?;
         Ok(ToolCallResult::ok_json(json!({
             "message_id": outcome.message_id,
@@ -813,7 +972,7 @@ impl McpGateway {
             .unwrap_or(5_000);
 
         let payload_bytes = serde_json::to_vec(payload)?;
-        let env = CloudEventEnvelope {
+        let mut env = CloudEventEnvelope {
             id: Uuid::now_v7().to_string(),
             source: if ctx.agent_id.is_empty() {
                 "mcp://client".to_owned()
@@ -830,6 +989,7 @@ impl McpGateway {
             ..CloudEventEnvelope::default()
         };
 
+        self.admit(ctx, ns, stream, &mut env).await?;
         let reply = self.broker.request(ns, stream, env, timeout_ms).await?;
         let reply_payload: Value = serde_json::from_slice(&reply.payload).unwrap_or_else(|_| {
             Value::String(String::from_utf8_lossy(&reply.payload).into_owned())
@@ -858,6 +1018,7 @@ impl McpGateway {
                 .get_task(task_id)
                 .await
                 .ok_or_else(|| McpError::NotFound(format!("task '{task_id}'")))?;
+            self.authorize_agents(ctx, &task.namespace).await?;
             return Ok(ToolCallResult::ok_json(serde_json::to_value(task)?));
         }
 
@@ -865,7 +1026,9 @@ impl McpGateway {
             .get("namespace")
             .and_then(Value::as_str)
             .unwrap_or(&ctx.namespace);
-        let tasks = self.task_manager.list_tasks(ns).await;
+        self.authorize_agents(ctx, ns).await?;
+        let mut tasks = self.task_manager.list_tasks(ns).await;
+        tasks.retain(|t| self.can_see(ctx, &t.namespace));
         Ok(ToolCallResult::ok_json(json!({ "tasks": tasks })))
     }
 
@@ -880,28 +1043,38 @@ impl McpGateway {
             .unwrap_or(&ctx.namespace);
         let capability_filter = args.get("capability").and_then(Value::as_str);
 
+        self.authorize_agents(ctx, ns).await?;
         let mut agents = self.agent_registry.list(ns).await;
+        agents.retain(|a| self.can_see(ctx, &a.namespace));
         if let Some(cap) = capability_filter {
             agents.retain(|a| a.capabilities.iter().any(|c| c.name == cap));
         }
         Ok(ToolCallResult::ok_json(json!({ "agents": agents })))
     }
 
-    fn tool_get_schema(&self, args: &Value) -> McpResult<ToolCallResult> {
+    fn tool_get_schema(&self, ctx: &RequestContext, args: &Value) -> McpResult<ToolCallResult> {
         let subject = args
             .get("subject")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| McpError::InvalidParams("missing 'subject'".to_owned()))?;
+        if !self.can_see_subject(ctx, subject) {
+            return Err(McpError::Forbidden(format!("schema subject '{subject}'")));
+        }
         let schema = self.schema_registry.get_latest(subject)?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(schema)?))
     }
 
-    async fn tool_list_streams(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_list_streams(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let ns = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         let streams = self.broker.list_streams(ns).await?;
         let items: Vec<Value> = streams
             .into_iter()
+            .filter(|s| self.can_see(ctx, &s.meta.config.namespace))
             .map(|s| {
                 json!({
                     "namespace": s.meta.config.namespace,
@@ -936,6 +1109,7 @@ impl McpGateway {
         if req.content.trim().is_empty() {
             return Err(McpError::InvalidParams("missing 'content'".to_owned()));
         }
+        self.authorize_agents(ctx, &req.namespace).await?;
         let entry = self.memory_store.upsert(req).await;
         Ok(ToolCallResult::ok_json(serde_json::to_value(entry)?))
     }
@@ -950,6 +1124,7 @@ impl McpGateway {
         if query.namespace.is_empty() {
             query.namespace = normalize_namespace(&ctx.namespace);
         }
+        self.authorize_agents(ctx, &query.namespace).await?;
         let hits = self.memory_store.search(&query, now_ns()).await;
         Ok(ToolCallResult::ok_json(json!({
             "query": query.query,
@@ -979,6 +1154,7 @@ impl McpGateway {
             .ok_or_else(|| McpError::InvalidParams("missing 'stream'".to_owned()))?;
         let query: StreamQuery = serde_json::from_value(args.clone())
             .map_err(|e| McpError::InvalidParams(format!("invalid stream query params: {e}")))?;
+        self.authorize_read(ctx, ns, stream).await?;
         let res = query_stream(&self.broker, ns, stream, &query).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(res)?))
     }
@@ -993,11 +1169,12 @@ impl McpGateway {
         if req.namespace.is_empty() {
             req.namespace = normalize_namespace(&ctx.namespace);
         }
+        self.authorize_agents(ctx, &req.namespace).await?;
         let rec = self.sagas.start(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
     }
 
-    async fn tool_saga_get(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_saga_get(&self, ctx: &RequestContext, args: &Value) -> McpResult<ToolCallResult> {
         let saga_id = args
             .get("saga_id")
             .and_then(Value::as_str)
@@ -1008,6 +1185,7 @@ impl McpGateway {
             .get(saga_id)
             .await
             .ok_or_else(|| McpError::NotFound(format!("saga '{saga_id}'")))?;
+        self.authorize_agents(ctx, &rec.namespace).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
     }
 
@@ -1021,16 +1199,36 @@ impl McpGateway {
         if req.namespace.is_empty() {
             req.namespace = normalize_namespace(&ctx.namespace);
         }
+        // The scheduler publishes this payload later without a caller, so it must be admissible now.
+        let payload = serde_json::to_vec(&req.payload)?;
+        let mut probe = CloudEventEnvelope {
+            event_type: req.event_type.clone(),
+            partition_key: req.partition_key.clone(),
+            payload: payload.clone().into(),
+            ..CloudEventEnvelope::default()
+        };
+        self.admit(ctx, &req.namespace, &req.stream, &mut probe)
+            .await?;
+        if probe.payload != payload {
+            return Err(McpError::InvalidParams(
+                "a scheduled payload cannot contain secrets or PII fields".to_owned(),
+            ));
+        }
         let rec = self.scheduler.create(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(rec)?))
     }
 
-    async fn tool_schedule_list(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_schedule_list(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let ns = args
             .get("namespace")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let schedules = self.scheduler.list(ns).await;
+        let mut schedules = self.scheduler.list(ns).await;
+        schedules.retain(|s| self.can_see(ctx, &s.namespace));
         Ok(ToolCallResult::ok_json(json!({ "schedules": schedules })))
     }
 
@@ -1044,16 +1242,25 @@ impl McpGateway {
         if req.namespace.is_empty() {
             req.namespace = normalize_namespace(&ctx.namespace);
         }
+        // A pipe keeps copying events after its author's credential is gone, so creating one is an
+        // administrative act in the namespace.
+        self.authorize(ctx, Action::Admin, &req.namespace, &req.target_stream)
+            .await?;
         let rule = self.pipes.create(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(rule)?))
     }
 
-    async fn tool_pipe_list(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_pipe_list(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let ns = args
             .get("namespace")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let pipes = self.pipes.list(ns).await;
+        let mut pipes = self.pipes.list(ns).await;
+        pipes.retain(|p| self.can_see(ctx, &p.namespace));
         Ok(ToolCallResult::ok_json(json!({ "pipes": pipes })))
     }
 
@@ -1068,11 +1275,26 @@ impl McpGateway {
         if req.namespace.trim().is_empty() {
             req.namespace = normalize_namespace(&ctx.namespace);
         }
+        self.authorize_read(ctx, &req.namespace, &req.baseline_stream)
+            .await?;
+        self.authorize_read(ctx, &req.namespace, &req.candidate_stream)
+            .await?;
         let report = run_eval_compare(&self.broker, &req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(report)?))
     }
 
-    async fn tool_budget_reserve(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn authorize_budget(&self, ctx: &RequestContext, budget_id: &str) -> McpResult<()> {
+        match self.budgets.get_budget(budget_id).await {
+            Some(budget) => self.authorize_agents(ctx, &budget.namespace).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn tool_budget_reserve(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let budget_id = args
             .get("budget_id")
             .and_then(Value::as_str)
@@ -1080,13 +1302,18 @@ impl McpGateway {
         let req: ReserveBudgetRequest = serde_json::from_value(args.clone()).map_err(|e| {
             McpError::InvalidParams(format!("invalid chaski_budget_reserve args: {e}"))
         })?;
+        self.authorize_budget(ctx, budget_id).await?;
         match self.budgets.reserve(budget_id, req).await {
             Ok(res) => Ok(ToolCallResult::ok_json(serde_json::to_value(res)?)),
             Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
         }
     }
 
-    async fn tool_budget_settle(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_budget_settle(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let budget_id = args
             .get("budget_id")
             .and_then(Value::as_str)
@@ -1094,13 +1321,18 @@ impl McpGateway {
         let req: SettleBudgetRequest = serde_json::from_value(args.clone()).map_err(|e| {
             McpError::InvalidParams(format!("invalid chaski_budget_settle args: {e}"))
         })?;
+        self.authorize_budget(ctx, budget_id).await?;
         match self.budgets.settle(budget_id, req).await {
             Ok(snap) => Ok(ToolCallResult::ok_json(serde_json::to_value(snap)?)),
             Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
         }
     }
 
-    async fn tool_budget_release(&self, args: &Value) -> McpResult<ToolCallResult> {
+    async fn tool_budget_release(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
         let budget_id = args
             .get("budget_id")
             .and_then(Value::as_str)
@@ -1109,13 +1341,14 @@ impl McpGateway {
             .get("reservation_id")
             .and_then(Value::as_str)
             .ok_or_else(|| McpError::InvalidParams("missing 'reservation_id'".to_owned()))?;
+        self.authorize_budget(ctx, budget_id).await?;
         match self.budgets.release(budget_id, reservation_id).await {
             Ok(snap) => Ok(ToolCallResult::ok_json(serde_json::to_value(snap)?)),
             Err(e) => Ok(ToolCallResult::error_text(e.to_string())),
         }
     }
 
-    async fn handle_resources_list(&self, _ctx: &RequestContext) -> McpResult<Value> {
+    async fn handle_resources_list(&self, ctx: &RequestContext) -> McpResult<Value> {
         let mut resources = vec![
             McpResource {
                 uri: "chaski://streams".to_owned(),
@@ -1139,6 +1372,9 @@ impl McpGateway {
 
         for s in self.broker.list_streams("").await? {
             let ns = &s.meta.config.namespace;
+            if !self.can_see(ctx, ns) {
+                continue;
+            }
             let name = &s.meta.config.name;
             resources.push(McpResource {
                 uri: format!("chaski://streams/{ns}/{name}"),
@@ -1149,6 +1385,9 @@ impl McpGateway {
         }
 
         for subject in self.schema_registry.list_subjects(false)? {
+            if !self.can_see_subject(ctx, &subject) {
+                continue;
+            }
             resources.push(McpResource {
                 uri: format!("chaski://schemas/{subject}"),
                 name: format!("Schema {subject}"),
@@ -1162,7 +1401,7 @@ impl McpGateway {
 
     async fn handle_resources_read(
         &self,
-        _ctx: &RequestContext,
+        ctx: &RequestContext,
         params: Option<Value>,
     ) -> McpResult<Value> {
         let uri = params
@@ -1175,6 +1414,7 @@ impl McpGateway {
             let streams = self.broker.list_streams("").await?;
             let list: Vec<Value> = streams
                 .into_iter()
+                .filter(|s| self.can_see(ctx, &s.meta.config.namespace))
                 .map(|s| {
                     json!({
                         "namespace": s.meta.config.namespace,
@@ -1188,6 +1428,7 @@ impl McpGateway {
             let (ns, name) = rest.split_once('/').ok_or_else(|| {
                 McpError::InvalidParams(format!("expected chaski://streams/<ns>/<name>, got {uri}"))
             })?;
+            self.authorize_read(ctx, ns, name).await?;
             let deliveries = self.broker.read_events(ns, name, 1, 50).await?;
             let list: Vec<Value> = deliveries
                 .into_iter()
@@ -1211,13 +1452,18 @@ impl McpGateway {
                 .collect();
             serde_json::to_string(&list)?
         } else if uri == "chaski://schemas" {
-            let subjects = self.schema_registry.list_subjects(false)?;
+            let mut subjects = self.schema_registry.list_subjects(false)?;
+            subjects.retain(|subject| self.can_see_subject(ctx, subject));
             serde_json::to_string(&subjects)?
         } else if let Some(subject) = uri.strip_prefix("chaski://schemas/") {
+            if !self.can_see_subject(ctx, subject) {
+                return Err(McpError::Forbidden(format!("schema subject '{subject}'")));
+            }
             let schema = self.schema_registry.get_latest(subject)?;
             serde_json::to_string(&schema)?
         } else if uri == "chaski://agents" {
-            let agents = self.agent_registry.list("").await;
+            let mut agents = self.agent_registry.list("").await;
+            agents.retain(|a| self.can_see(ctx, &a.namespace));
             serde_json::to_string(&agents)?
         } else {
             return Err(McpError::NotFound(format!("unknown resource URI '{uri}'")));
@@ -1231,7 +1477,11 @@ impl McpGateway {
         Ok(json!({ "contents": [rc] }))
     }
 
-    async fn handle_tasks_get(&self, params: Option<Value>) -> McpResult<Value> {
+    async fn handle_tasks_get(
+        &self,
+        ctx: &RequestContext,
+        params: Option<Value>,
+    ) -> McpResult<Value> {
         let task_id = params
             .as_ref()
             .and_then(|p| p.get("taskId").or_else(|| p.get("task_id")))
@@ -1242,6 +1492,7 @@ impl McpGateway {
             .get_task(task_id)
             .await
             .ok_or_else(|| McpError::NotFound(format!("task '{task_id}'")))?;
+        self.authorize_agents(ctx, &task.namespace).await?;
         Ok(serde_json::to_value(task)?)
     }
 
@@ -1255,16 +1506,23 @@ impl McpGateway {
             .and_then(|p| p.get("namespace"))
             .and_then(Value::as_str)
             .unwrap_or(&ctx.namespace);
-        let tasks = self.task_manager.list_tasks(ns).await;
+        self.authorize_agents(ctx, ns).await?;
+        let mut tasks = self.task_manager.list_tasks(ns).await;
+        tasks.retain(|t| self.can_see(ctx, &t.namespace));
         Ok(json!({ "tasks": tasks }))
     }
 
-    async fn handle_events_poll(&self, params: Option<Value>) -> McpResult<Value> {
+    async fn handle_events_poll(
+        &self,
+        ctx: &RequestContext,
+        params: Option<Value>,
+    ) -> McpResult<Value> {
         let p: EventsPollParams = serde_json::from_value(
             params
                 .ok_or_else(|| McpError::InvalidParams("missing events/poll params".to_owned()))?,
         )
         .map_err(|e| McpError::InvalidParams(format!("invalid events/poll params: {e}")))?;
+        self.authorize_read(ctx, &p.namespace, &p.stream).await?;
         let res = poll_stream_events(&self.broker, &p).await?;
         Ok(serde_json::to_value(res)?)
     }
@@ -1295,6 +1553,12 @@ impl McpGateway {
             warn!(error = %err, "failed to emit _sys.audit.mcp event");
         }
     }
+}
+
+fn proven(ctx: &RequestContext) -> McpResult<&Principal> {
+    ctx.principal
+        .as_ref()
+        .ok_or_else(|| McpError::Forbidden("credential required".to_owned()))
 }
 
 fn make_tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> McpTool {

@@ -54,12 +54,15 @@ async fn create_pipe(
 }
 
 async fn delete_pipe(State(state): State<PipesState>, Path(id): Path<String>) -> impl IntoResponse {
-    if state.pipes.delete(&id).await {
-        (StatusCode::OK, Json(json!({ "deleted": true, "id": id })))
-    } else {
-        (
+    match state.pipes.delete(&id).await {
+        Ok(true) => (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))),
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("pipe '{id}' not found") })),
-        )
+        ),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": e.to_string() })),
+        ),
     }
 }

@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chaski_auth::EgressFirewall;
-use chaski_core::{normalize_namespace, now_ns};
+use chaski_core::{BrokerResult, Durable, normalize_namespace, now_ns};
 use chaski_gateway_mcp::sign_webhook_payload;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,7 @@ const fn default_timeout_ms() -> u64 {
 }
 
 /// Public snapshot of an outbound webhook subscription (secret redacted).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundWebhookRule {
     /// Subscription identifier.
     pub id: String,
@@ -84,7 +84,7 @@ pub struct OutboundWebhookRule {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredWebhook {
     rule: OutboundWebhookRule,
     signing_secret: String,
@@ -96,7 +96,7 @@ pub struct OutboundWebhookEngine {
     client: reqwest::Client,
     egress: Arc<EgressFirewall>,
     rules: RwLock<HashMap<String, StoredWebhook>>,
-    seq: std::sync::atomic::AtomicU64,
+    durable: Durable,
 }
 
 impl Default for OutboundWebhookEngine {
@@ -124,8 +124,31 @@ impl OutboundWebhookEngine {
             client,
             egress,
             rules: RwLock::new(HashMap::new()),
-            seq: std::sync::atomic::AtomicU64::new(1),
+            durable: Durable::default(),
         }
+    }
+
+    /// Restores the subscriptions saved in `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns an error if saved subscriptions cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.rules = RwLock::new(durable.load()?);
+        self.durable = durable;
+        Ok(self)
+    }
+
+    async fn change<T>(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, StoredWebhook>) -> T + Send,
+    ) -> Result<T, String> {
+        let mut rules = self.rules.write().await;
+        let mut next = rules.clone();
+        let out = change(&mut next);
+        self.durable.save(&next).map_err(|e| e.to_string())?;
+        *rules = next;
+        drop(rules);
+        Ok(out)
     }
 
     /// Registers a new outbound webhook subscription.
@@ -144,8 +167,7 @@ impl OutboundWebhookEngine {
             .await
             .map_err(|e| e.to_string())?;
         let id = if req.id.trim().is_empty() {
-            let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            format!("wh-{n}")
+            format!("wh-{}", uuid::Uuid::now_v7().simple())
         } else {
             req.id.trim().to_owned()
         };
@@ -164,13 +186,11 @@ impl OutboundWebhookEngine {
             last_status: None,
             last_error: None,
         };
-        self.rules.write().await.insert(
-            id,
-            StoredWebhook {
-                rule: rule.clone(),
-                signing_secret: req.signing_secret,
-            },
-        );
+        let stored = StoredWebhook {
+            rule: rule.clone(),
+            signing_secret: req.signing_secret,
+        };
+        self.change(|rules| rules.insert(id, stored)).await?;
         Ok(rule)
     }
 
@@ -188,8 +208,11 @@ impl OutboundWebhookEngine {
     }
 
     /// Deletes an outbound webhook subscription by `id`.
-    pub async fn delete(&self, id: &str) -> bool {
-        self.rules.write().await.remove(id).is_some()
+    ///
+    /// # Errors
+    /// Returns an error message if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> Result<bool, String> {
+        self.change(|rules| rules.remove(id).is_some()).await
     }
 
     /// Validates `target_url` via the SSRF egress firewall and returns an HTTP client
@@ -385,11 +408,18 @@ async fn delete_webhook(
     State(state): State<WebhooksState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let deleted = state.engine.delete(&id).await;
-    let status = if deleted {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    };
-    (status, Json(serde_json::json!({ "deleted": deleted })))
+    match state.engine.delete(&id).await {
+        Ok(deleted) => {
+            let status = if deleted {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            (status, Json(serde_json::json!({ "deleted": deleted })))
+        }
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e })),
+        ),
+    }
 }

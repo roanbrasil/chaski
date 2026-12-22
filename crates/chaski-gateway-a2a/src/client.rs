@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chaski_agents::{AgentCard, AgentRegistry, CapabilitySpec};
+use chaski_auth::outbound_client;
 use chaski_core::{normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -88,14 +89,14 @@ impl HttpA2aTransport {
     /// # Errors
     /// Returns [`A2aError::Remote`] if the HTTP client cannot be created.
     pub fn new(config: &RemoteA2aConfig) -> A2aResult<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(100)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| A2aError::Remote {
-                agent: config.name.clone(),
-                message: format!("failed to build HTTP client: {e}"),
-            })?;
+        let client = outbound_client(
+            Duration::from_millis(config.timeout_ms.max(100)),
+            config.allow_private_urls,
+        )
+        .map_err(|e| A2aError::Remote {
+            agent: config.name.clone(),
+            message: format!("failed to build HTTP client: {e}"),
+        })?;
         Ok(Self {
             name: config.name.clone(),
             base_url: config.base_url.trim_end_matches('/').to_owned(),

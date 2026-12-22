@@ -64,3 +64,27 @@ pub(crate) fn credential(config: &ServerConfig) -> anyhow::Result<Option<String>
     );
     Ok(Some(token))
 }
+
+/// Refuses to serve an unauthenticated broker to the network.
+pub(crate) fn check_exposure(config: &ServerConfig, protected: bool) -> anyhow::Result<()> {
+    if protected || (config.http_addr.ip().is_loopback() && config.grpc_addr.ip().is_loopback()) {
+        return Ok(());
+    }
+    match env::var("CHASKI_ALLOW_INSECURE_LISTEN").as_deref() {
+        Ok("true") => {
+            tracing::warn!(
+                http = %config.http_addr,
+                grpc = %config.grpc_addr,
+                "authentication is off and the broker listens beyond loopback"
+            );
+            Ok(())
+        }
+        Ok("false") | Err(env::VarError::NotPresent) => anyhow::bail!(
+            "refusing to listen on {} and {} without authentication: set CHASKI_STREAM_ADMIN_TOKEN_FILE, \
+             or CHASKI_ALLOW_INSECURE_LISTEN=true when an isolated network protects the broker",
+            config.http_addr,
+            config.grpc_addr
+        ),
+        _ => anyhow::bail!("CHASKI_ALLOW_INSECURE_LISTEN must be true or false"),
+    }
+}

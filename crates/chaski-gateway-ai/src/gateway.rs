@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_core::{Broker, BrokerResult, Durable, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::Serialize;
@@ -126,6 +126,7 @@ pub struct AiGateway {
     circuits: RwLock<HashMap<String, CircuitState>>,
     pricing: RwLock<HashMap<String, ModelPricing>>,
     keys: RwLock<HashMap<String, VirtualKeyRecord>>,
+    durable: Durable,
     rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
     exact_cache: RwLock<HashMap<String, (Instant, ChatCompletionResponse)>>,
     cache_generation: AtomicU64,
@@ -165,6 +166,7 @@ impl AiGateway {
             circuits: RwLock::new(HashMap::new()),
             pricing: RwLock::new(HashMap::new()),
             keys: RwLock::new(HashMap::new()),
+            durable: Durable::default(),
             rate_windows: RwLock::new(HashMap::new()),
             exact_cache: RwLock::new(HashMap::new()),
             cache_generation: AtomicU64::new(0),
@@ -183,6 +185,21 @@ impl AiGateway {
             recent_audits: RwLock::new(Vec::new()),
             storm_limiter: TokenStormLimiter::default(),
         }
+    }
+
+    /// Restores virtual keys and their settled spend from `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved keys cannot be read.
+    pub fn with_durable_keys(mut self, durable: Durable) -> BrokerResult<Self> {
+        let mut keys: HashMap<String, VirtualKeyRecord> = durable.load()?;
+        for record in keys.values_mut() {
+            // Reservations belong to calls that ended with the previous process.
+            record.reserved_cost_usd_micros = 0;
+        }
+        self.keys = RwLock::new(keys);
+        self.durable = durable;
+        Ok(self)
     }
 
     /// Configures the Token-Storm Burst Circuit Breaker thresholds at runtime.
@@ -283,7 +300,10 @@ impl AiGateway {
         self.invalidate_responses();
     }
 
-    /// Issues a new virtual key (`chk_<uuid>`) for an agent/team and returns `(raw_key, record)`.
+    /// Issues a new virtual key (`chk_<random>`) for an agent/team and returns `(raw_key, record)`.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if the key cannot be saved.
     pub async fn create_virtual_key(
         &self,
         agent_id: impl Into<String>,
@@ -291,8 +311,10 @@ impl AiGateway {
         max_cost_usd_micros: u64,
         rpm_limit: u32,
         allowed_models: Vec<String>,
-    ) -> (String, VirtualKeyRecord) {
-        let raw_key = format!("chk_{}", Uuid::now_v7().simple());
+    ) -> BrokerResult<(String, VirtualKeyRecord)> {
+        // Version 4 UUIDs come from the operating system's random source. Version 7 would encode
+        // the creation time in the secret.
+        let raw_key = format!("chk_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let key_hash = sha256_hex(raw_key.as_bytes());
         let key_prefix = raw_key[..12.min(raw_key.len())].to_owned();
 
@@ -308,8 +330,22 @@ impl AiGateway {
             allowed_models,
             active: true,
         };
-        self.keys.write().await.insert(key_hash, rec.clone());
-        (raw_key, rec)
+        let mut keys = self.keys.write().await;
+        let mut next = keys.clone();
+        next.insert(key_hash, rec.clone());
+        self.durable.save(&next)?;
+        *keys = next;
+        drop(keys);
+        Ok((raw_key, rec))
+    }
+
+    /// Whether `raw_key` is a known, active virtual key.
+    pub async fn is_virtual_key_active(&self, raw_key: &str) -> bool {
+        self.keys
+            .read()
+            .await
+            .get(&sha256_hex(raw_key.as_bytes()))
+            .is_some_and(|record| record.active)
     }
 
     /// Lists all registered virtual keys (without exposing raw secrets).
@@ -806,9 +842,17 @@ impl AiGateway {
 
     async fn settle_reservation(&self, key_hash: Option<&str>, reserved: u64, actual: u64) {
         let Some(hash) = key_hash else { return };
-        if let Some(rec) = self.keys.write().await.get_mut(hash) {
-            rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
-            rec.spent_cost_usd_micros = rec.spent_cost_usd_micros.saturating_add(actual);
+        let mut keys = self.keys.write().await;
+        let Some(rec) = keys.get_mut(hash) else {
+            return;
+        };
+        rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
+        rec.spent_cost_usd_micros = rec.spent_cost_usd_micros.saturating_add(actual);
+        if actual > 0
+            && let Err(err) = self.durable.save(&*keys)
+        {
+            // The call already happened, so the spend stays counted in memory.
+            warn!(error = %err, "virtual key spend not saved");
         }
     }
 

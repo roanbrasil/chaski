@@ -23,7 +23,10 @@ async fn authn_api_keys_jwt_mtls_and_verified_sender_stamping() {
         roles: vec!["agent".to_owned()],
         auth_method: "api_key".to_owned(),
     };
-    let (token, rec) = sec.create_api_key(agent_principal, 0, "admin:root").await;
+    let (token, rec) = sec
+        .create_api_key(agent_principal, 0, "admin:root")
+        .await
+        .unwrap();
     assert!(token.starts_with("chk_ak_"));
 
     let verified = sec
@@ -47,7 +50,7 @@ async fn authn_api_keys_jwt_mtls_and_verified_sender_stamping() {
         Some("agent:invoice-bot")
     );
 
-    assert!(sec.revoke_api_key(&rec.key_id, "admin:root").await);
+    assert!(sec.revoke_api_key(&rec.key_id, "admin:root").await.unwrap());
     assert!(
         sec.authenticate(Some(&format!("Bearer {token}")), None)
             .await

@@ -138,7 +138,7 @@ async fn pricing_overrides_fallback_and_cache() {
     }
     let mut total = 0;
     for (model, input, output) in [
-        ("gpt-4o-mini", 2u64, 4u64),
+        ("chaski-echo-alt", 2u64, 4u64),
         ("chaski-echo", 5, 7),
         ("chaski-echo", 0, 0),
     ] {

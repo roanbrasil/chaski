@@ -6,19 +6,37 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chaski_auth::{
     AclRule, Action, AuthError, AuthzRequest, DataPlaneGuardrailPolicy, DelegationLink,
-    EgressPolicy, Principal, PrincipalKind, SecurityManager, ToolEvaluationRequest,
-    ToolSandboxPolicy,
+    EgressPolicy, Principal, PrincipalKind, ProvenanceError, SecurityManager,
+    ToolEvaluationRequest, ToolSandboxPolicy,
 };
 use chaski_core::now_ns;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::boundary::{Caller, auth_error_response};
+
 #[derive(Clone)]
 struct AuthState {
     security: Arc<SecurityManager>,
+}
+
+/// Present on every request that crossed the boundary.
+type RequestCaller = Option<Extension<Caller>>;
+
+fn actor(caller: Option<&Extension<Caller>>, claimed: &str) -> String {
+    caller.map_or_else(|| claimed.to_owned(), |c| c.actor(claimed))
+}
+
+/// The change was not applied because it could not be made durable.
+fn storage_failure(err: &impl ToString) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": err.to_string() })),
+    )
+        .into_response()
 }
 
 /// Builds the `/admin/v1/auth/*` Axum router.
@@ -90,8 +108,9 @@ struct CreateKeyBody {
     subject: String,
     #[serde(default = "default_kind")]
     kind: PrincipalKind,
-    #[serde(default = "default_ns")]
-    namespaces: Vec<String>,
+    /// Defaults to every namespace for administrators and to `default` for everyone else.
+    #[serde(default)]
+    namespaces: Option<Vec<String>>,
     #[serde(default)]
     roles: Vec<String>,
     #[serde(default)]
@@ -104,36 +123,42 @@ const fn default_kind() -> PrincipalKind {
     PrincipalKind::Agent
 }
 
-fn default_ns() -> Vec<String> {
-    vec!["default".to_owned()]
-}
-
 fn default_actor() -> String {
     "admin:cli".to_owned()
 }
 
 async fn create_key(
+    caller: RequestCaller,
     State(state): State<AuthState>,
     Json(body): Json<CreateKeyBody>,
-) -> (StatusCode, Json<Value>) {
+) -> Result<(StatusCode, Json<Value>), AuthHttpError> {
+    let fallback = if body.kind == PrincipalKind::Admin {
+        "*"
+    } else {
+        "default"
+    };
     let principal = Principal {
         subject: body.subject,
         kind: body.kind,
-        namespaces: body.namespaces,
+        namespaces: body.namespaces.unwrap_or_else(|| vec![fallback.to_owned()]),
         roles: body.roles,
         auth_method: "api_key".to_owned(),
     };
     let (token, record) = state
         .security
-        .create_api_key(principal, body.expires_at_ns, &body.actor)
-        .await;
-    (
+        .create_api_key(
+            principal,
+            body.expires_at_ns,
+            &actor(caller.as_ref(), &body.actor),
+        )
+        .await?;
+    Ok((
         StatusCode::CREATED,
         Json(json!({
             "token": token,
             "record": record
         })),
-    )
+    ))
 }
 
 async fn list_keys(State(state): State<AuthState>) -> Json<Value> {
@@ -141,12 +166,17 @@ async fn list_keys(State(state): State<AuthState>) -> Json<Value> {
     Json(json!({ "keys": keys }))
 }
 
-async fn revoke_key(State(state): State<AuthState>, Path(id): Path<String>) -> StatusCode {
-    if state.security.revoke_api_key(&id, "admin:api").await {
+async fn revoke_key(
+    caller: RequestCaller,
+    State(state): State<AuthState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AuthHttpError> {
+    let actor = actor(caller.as_ref(), "admin:api");
+    Ok(if state.security.revoke_api_key(&id, &actor).await? {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
-    }
+    })
 }
 
 async fn list_policies(State(state): State<AuthState>) -> Json<Value> {
@@ -164,12 +194,17 @@ struct UpsertPolicyBody {
 }
 
 async fn upsert_policy(
+    caller: RequestCaller,
     State(state): State<AuthState>,
     Json(body): Json<UpsertPolicyBody>,
 ) -> Result<(StatusCode, Json<Value>), AuthHttpError> {
     let ev = state
         .security
-        .upsert_policy(body.rule, &body.actor, &body.reason)
+        .upsert_policy(
+            body.rule,
+            &actor(caller.as_ref(), &body.actor),
+            &body.reason,
+        )
         .await?;
     Ok((
         StatusCode::OK,
@@ -177,16 +212,24 @@ async fn upsert_policy(
     ))
 }
 
-async fn delete_policy(State(state): State<AuthState>, Path(id): Path<String>) -> StatusCode {
-    if state
+async fn delete_policy(
+    caller: RequestCaller,
+    State(state): State<AuthState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, AuthHttpError> {
+    let deleted = state
         .security
-        .delete_policy(&id, "admin:api", "deleted via admin API")
-        .await
-    {
+        .delete_policy(
+            &id,
+            &actor(caller.as_ref(), "admin:api"),
+            "deleted via admin API",
+        )
+        .await?;
+    Ok(if deleted {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
-    }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,9 +260,28 @@ struct EnforceBody {
     enforce: bool,
 }
 
-async fn set_enforce(State(state): State<AuthState>, Json(body): Json<EnforceBody>) -> Json<Value> {
-    state.security.set_enforce_mode(body.enforce);
-    Json(json!({ "enforce_mode": state.security.is_enforcing() }))
+/// Only a caller that presents a working administrator credential may flip enforcement, in both
+/// directions. That also guarantees the broker is never closed without a usable administrator.
+async fn set_enforce(
+    caller: RequestCaller,
+    State(state): State<AuthState>,
+    Json(body): Json<EnforceBody>,
+) -> Result<Json<Value>, AuthHttpError> {
+    let Some(Extension(caller)) =
+        caller.filter(|c| c.is_verified() && c.principal().is_global_admin())
+    else {
+        return Err(AuthHttpError(AuthError::Forbidden(
+            "send an administrator credential with this request; create one with POST /admin/v1/auth/keys (kind: admin)"
+                .to_owned(),
+        )));
+    };
+    state
+        .security
+        .set_enforce_mode(body.enforce, &caller.actor(""))
+        .await?;
+    Ok(Json(
+        json!({ "enforce_mode": state.security.is_enforcing() }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,12 +316,16 @@ async fn get_egress_policy(State(state): State<AuthState>) -> Json<Value> {
 }
 
 async fn update_egress_policy(
+    caller: RequestCaller,
     State(state): State<AuthState>,
     Json(policy): Json<EgressPolicy>,
-) -> Json<Value> {
-    state.security.set_egress_policy(policy, "admin:api").await;
+) -> Result<Json<Value>, AuthHttpError> {
+    state
+        .security
+        .set_egress_policy(policy, &actor(caller.as_ref(), "admin:api"))
+        .await?;
     let current = state.security.egress_policy().await;
-    Json(serde_json::to_value(current).unwrap_or_default())
+    Ok(Json(serde_json::to_value(current).unwrap_or_default()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,19 +362,20 @@ async fn get_guardrail_policy(State(state): State<AuthState>) -> Json<Value> {
 }
 
 async fn update_guardrail_policy(
+    caller: RequestCaller,
     State(state): State<AuthState>,
     Json(policy): Json<DataPlaneGuardrailPolicy>,
-) -> Json<Value> {
+) -> Result<Json<Value>, AuthHttpError> {
     state
         .security
-        .set_guardrail_policy(policy, "admin:api")
-        .await;
+        .set_guardrail_policy(policy, &actor(caller.as_ref(), "admin:api"))
+        .await?;
     let current = state.security.guardrail_policy().await;
     let telemetry = state.security.guardrail_stats();
-    Json(json!({
+    Ok(Json(json!({
         "policy": current,
         "stats": telemetry,
-    }))
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -354,23 +421,24 @@ async fn register_provenance_key(
                 Json(serde_json::to_value(rec).unwrap_or_default()),
             )
         })
-        .map_err(|e| {
-            (
+        .map_err(|e| match e {
+            ProvenanceError::Storage(_) => storage_failure(&e),
+            e => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": e.to_string() })),
             )
-                .into_response()
+                .into_response(),
         })
 }
 
 async fn revoke_provenance_key(
     State(state): State<AuthState>,
     Path(agent_id): Path<String>,
-) -> StatusCode {
-    if state.security.provenance().revoke_key(&agent_id).await {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+) -> Result<StatusCode, Response> {
+    match state.security.provenance().revoke_key(&agent_id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Ok(StatusCode::NOT_FOUND),
+        Err(e) => Err(storage_failure(&e)),
     }
 }
 
@@ -388,14 +456,15 @@ async fn get_provenance_policy(State(state): State<AuthState>) -> Json<Value> {
 async fn set_provenance_policy(
     State(state): State<AuthState>,
     Json(body): Json<ProvenancePolicyBody>,
-) -> Json<Value> {
+) -> Result<Json<Value>, Response> {
     state
         .security
         .provenance()
-        .set_require_signed(body.require_signed);
-    Json(json!({
+        .set_require_signed(body.require_signed)
+        .map_err(|e| storage_failure(&e))?;
+    Ok(Json(json!({
         "require_signed": state.security.provenance().is_require_signed()
-    }))
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,11 +506,16 @@ async fn list_privacy_subjects(State(state): State<AuthState>) -> Json<Value> {
 }
 
 async fn shred_privacy_subject(
+    caller: RequestCaller,
     State(state): State<AuthState>,
     Path(id): Path<String>,
-) -> Json<Value> {
-    let status = state.security.shred_subject_key(&id, "admin:privacy").await;
-    Json(serde_json::to_value(status).unwrap_or_default())
+) -> Result<Json<Value>, Response> {
+    state
+        .security
+        .shred_subject_key(&id, &actor(caller.as_ref(), "admin:privacy"))
+        .await
+        .map(|status| Json(serde_json::to_value(status).unwrap_or_default()))
+        .map_err(|e| storage_failure(&e))
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,7 +584,12 @@ async fn upsert_sandbox_policy(
         )
             .into_response());
     }
-    let saved = state.security.sandbox().upsert_policy(policy).await;
+    let saved = state
+        .security
+        .sandbox()
+        .upsert_policy(policy)
+        .await
+        .map_err(|e| storage_failure(&e))?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(saved).unwrap_or_default()),
@@ -520,11 +599,11 @@ async fn upsert_sandbox_policy(
 async fn delete_sandbox_policy(
     State(state): State<AuthState>,
     Path(id): Path<String>,
-) -> StatusCode {
-    if state.security.sandbox().delete_policy(&id).await {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
+) -> Result<StatusCode, Response> {
+    match state.security.sandbox().delete_policy(&id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Ok(StatusCode::NOT_FOUND),
+        Err(e) => Err(storage_failure(&e)),
     }
 }
 
@@ -546,15 +625,6 @@ impl From<AuthError> for AuthHttpError {
 
 impl IntoResponse for AuthHttpError {
     fn into_response(self) -> Response {
-        let status = match &self.0 {
-            AuthError::Unauthenticated(_)
-            | AuthError::InvalidCredential(_)
-            | AuthError::Expired(_) => StatusCode::UNAUTHORIZED,
-            AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
-            AuthError::InvalidPolicy(_) => StatusCode::BAD_REQUEST,
-            AuthError::AuditTampered { .. } => StatusCode::CONFLICT,
-            AuthError::Broker(_) | AuthError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+        auth_error_response(&self.0)
     }
 }
