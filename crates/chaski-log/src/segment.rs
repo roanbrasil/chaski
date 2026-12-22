@@ -397,6 +397,9 @@ impl PartitionLog {
     /// # Errors
     /// Returns [`LogError::Fenced`] if `sync_data` fails now or has failed before.
     pub fn sync_if_dirty(&mut self) -> LogResult<()> {
+        if self.fenced {
+            return Err(LogError::Fenced);
+        }
         if self.dirty_since_sync {
             self.ensure_writable()?;
             self.sync_active()?;
@@ -909,9 +912,20 @@ fn read_next_record(file: &mut File) -> LogResult<Option<(StoredRecord, u64)>> {
 }
 
 /// Checks the header and returns the creation time.
-fn recover_segment_header(file: &mut File, seg_path: &Path, base_sequence: u64) -> LogResult<i64> {
+fn recover_segment_header(
+    file: &mut File,
+    seg_path: &Path,
+    base_sequence: u64,
+    may_be_new: bool,
+) -> LogResult<i64> {
     let mut header_buf = [0u8; SEGMENT_HEADER_LEN];
     if file.metadata()?.len() < SEGMENT_HEADER_LEN as u64 {
+        if !may_be_new {
+            return Err(LogError::Corruption(format!(
+                "{} lost its contents, and later segments exist. Restore it from a copy",
+                seg_path.display()
+            )));
+        }
         // The process stopped while creating the segment, so it holds no records. The file name
         // still carries the base sequence.
         warn!(path = %seg_path.display(), "crash recovery: rewriting partial segment header");
@@ -940,7 +954,12 @@ fn recover_segment(
     let (seg_path, idx_path, tix_path) = segment_paths(dir, base_sequence);
     let mut file = OpenOptions::new().read(true).write(true).open(&seg_path)?;
 
-    let created_at_ns = recover_segment_header(&mut file, &seg_path, base_sequence)?;
+    let created_at_ns = recover_segment_header(
+        &mut file,
+        &seg_path,
+        base_sequence,
+        is_last || options.drop_damaged_records,
+    )?;
     let file_len = file.metadata()?.len();
     let mut offset = SEGMENT_HEADER_LEN as u64;
     let mut last_valid_offset = offset;
@@ -1068,10 +1087,8 @@ fn set_aside(seg_path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<Path
         n += 1;
         copy.set_extension(format!("damaged-{offset}-{n}"));
     }
-    let saved = File::create_new(&copy).and_then(|mut out| {
-        out.write_all(bytes)?;
-        out.sync_all()
-    });
+    let mut out = File::create_new(&copy)?;
+    let saved = out.write_all(bytes).and_then(|()| out.sync_all());
     if saved.is_err() {
         // A partial copy is no use and would hold space on a full disk.
         let _ = fs::remove_file(&copy);
@@ -1081,8 +1098,11 @@ fn set_aside(seg_path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<Path
 
 /// Whether a complete record newer than `after_sequence` starts anywhere past the first byte.
 ///
-/// Scans every byte, because damage can hide where the next record starts.
+/// Scans every byte, because damage can hide where the next record starts. Data made of many
+/// overlapping record headers would take minutes to check, so past a limit it counts as a match,
+/// which leaves the file unchanged.
 fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
+    let mut hashing_left = tail.len().saturating_mul(16);
     for start in 1..tail.len().saturating_sub(8 + RECORD_META_LEN - 1) {
         let frame = &tail[start..];
         let body_len = read_u32_le(&frame[..4])? as usize;
@@ -1093,12 +1113,13 @@ fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
         let fields = [44, 48, 52].iter().try_fold(RECORD_META_LEN, |sum, &at| {
             Ok::<_, LogError>(sum + read_u32_le(&body[at..at + 4])? as usize)
         })?;
-        if fields == body_len
-            && read_u64_le(&body[12..20])? > after_sequence
-            && crc32fast::hash(body) == read_u32_le(&frame[4..8])?
-        {
+        if fields != body_len || read_u64_le(&body[12..20])? <= after_sequence {
+            continue;
+        }
+        if body_len > hashing_left || crc32fast::hash(body) == read_u32_le(&frame[4..8])? {
             return Ok(true);
         }
+        hashing_left -= body_len;
     }
     Ok(false)
 }
@@ -1447,6 +1468,43 @@ mod storage_failure_tests {
             let copy = seg.with_extension(format!("damaged-{second}"));
             assert_eq!(fs::read(copy)?, data[second..], "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_closed_segment_is_not_replaced_by_an_empty_one() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("p");
+        let options = SegmentOptions {
+            max_segment_bytes: 1,
+            ..SegmentOptions::default()
+        };
+        let mut log = PartitionLog::open(path.clone(), options)?;
+        log.append_batch(1, 1, FsyncPolicy::Always, &records(&["a"]))?;
+        log.append_batch(1, 2, FsyncPolicy::Always, &records(&["b"]))?;
+        drop(log);
+        let (seg, _, _) = segment_paths(&path, 1);
+        fs::write(&seg, [7; 10])?;
+        assert!(PartitionLog::open(path, options).is_err());
+        assert_eq!(fs::read(&seg)?, [7; 10]);
+        Ok(())
+    }
+
+    #[test]
+    fn searching_a_hostile_tail_stays_bounded() -> LogResult<()> {
+        // Every 64 bytes, a plausible header of a record that spans half the data.
+        let mut tail = vec![0_u8; 32 << 20];
+        let body = tail.len() / 2;
+        for at in (0..body - 64).step_by(64) {
+            let payload = u32::try_from(body - RECORD_META_LEN).unwrap_or(0);
+            tail[at..at + 4].copy_from_slice(&u32::try_from(body).unwrap_or(0).to_le_bytes());
+            tail[at + 4] = 1;
+            tail[at + 20..at + 28].fill(0xff);
+            tail[at + 60..at + 64].copy_from_slice(&payload.to_le_bytes());
+        }
+        let started = std::time::Instant::now();
+        assert!(has_intact_record(&tail, 1)?);
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
         Ok(())
     }
 }
