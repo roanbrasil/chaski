@@ -238,11 +238,13 @@ sync does not prove remote replication or the completion of a tool call.
   workload, preserve the volume, verify the device and recover on an isolated
   copy. Reconcile event IDs and downstream receipts before retrying.
 - On open, a damaged end of the last segment is truncated when no intact
-  record follows it, which is what a crash or power loss leaves behind. If
+  record follows it, which is what a crash or power loss leaves behind. The
+  removed bytes are kept next to the segment with a damaged-OFFSET extension,
+  because a complete record with a bad checksum may have been acknowledged. If
   intact records may follow, the partition refuses to open and the file stays
   unchanged. Restore it from a verified copy. As a last resort, start once with
-  CHASKI_DROP_DAMAGED_RECORDS=true: the broker saves the file with a
-  damaged-OFFSET extension and drops everything from the damage on.
+  CHASKI_DROP_DAMAGED_RECORDS=true: the broker sets aside everything from the
+  damage on in the same way and continues without it.
 
 ### Design references
 

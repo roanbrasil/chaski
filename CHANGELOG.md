@@ -34,9 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - After a failed disk sync, the partition refuses writes until the broker restarts.
+- A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
 
 ### Added
+- Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
 - The web console has a sign-in page.
 - GitHub Actions are pinned by commit. Releases include an SBOM and build provenance.

@@ -3,6 +3,7 @@
 import argparse
 import json
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 
 from check_closed_broker import Broker, disposable, kek
 
@@ -114,6 +115,62 @@ def check(profile, *, use_grpc):
         )
 
 
+def check_concurrent_quota(profile):
+    """Match receipts to retained records across a restart under concurrent load."""
+    limit = 32768
+    with disposable() as root:
+        broker = Broker(
+            root,
+            CHASKI_VERSION=profile,
+            CHASKI_STORAGE_LIMITS=json.dumps(
+                {"force_sync": True, "streams": {"default/tasks": limit}}
+            ),
+            CHASKI_SEGMENT_WRITERS="2",
+        )
+        url = "/v1/namespaces/default/streams/tasks/events"
+
+        def send(number):
+            return broker.call(
+                "POST",
+                url,
+                {"type": "test", "id": str(number), "payload": {"v": "x" * 1024}},
+            )
+
+        with broker.running():
+            status, _ = broker.call(
+                "POST",
+                "/admin/v1/streams",
+                {"name": "tasks", "schemaless": True, "sync_on_publish": True},
+            )
+            assert status == 201, status
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(send, range(64)))
+            assert {status for status, _ in results} == {202, 507}
+            accepted = {str(i) for i, (code, _) in enumerate(results) if code == 202}
+            for code, body in results:
+                if code == 507:
+                    assert body["error"] == "stream_quota", body
+        with broker.running():
+            status, body = broker.call("GET", url + "?limit=100")
+            assert status == 200, status
+            rows = body["events"]
+            assert (
+                len(rows) == len(accepted) and {row["id"] for row in rows} == accepted
+            )
+            used = sum(
+                file.stat().st_size
+                for file in (root / "data/streams/default/tasks").rglob("*.seg")
+            )
+            assert 0 < used <= limit, used
+            print(
+                profile,
+                len(accepted),
+                "of 64 accepted,",
+                used,
+                "bytes, exact receipt set after restart",
+            )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -122,3 +179,4 @@ if __name__ == "__main__":
     options = parser.parse_args()
     for version in ("default", "lightweight"):
         check(version, use_grpc=options.grpc)
+        check_concurrent_quota(version)

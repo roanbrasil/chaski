@@ -37,7 +37,7 @@ pub struct SegmentOptions {
     /// Bytes written between sparse `.idx`/`.tix` index checkpoints.
     pub index_interval_bytes: u64,
     /// Opens a segment that is damaged before intact records by dropping everything from the
-    /// damage on, after saving a copy. Off by default, because it loses acknowledged events.
+    /// damage on, after saving those bytes. Off by default, because it loses acknowledged events.
     pub drop_damaged_records: bool,
 }
 
@@ -512,6 +512,7 @@ impl PartitionLog {
         max_age_ms: u64,
         max_bytes: u64,
     ) -> LogResult<CompactionStats> {
+        self.ensure_writable()?;
         let mut stats = CompactionStats::default();
         if self.segments.is_empty() {
             return Ok(stats);
@@ -929,6 +930,7 @@ fn recover_segment_header(file: &mut File, seg_path: &Path, base_sequence: u64) 
     Ok(created_at_ns)
 }
 
+#[allow(clippy::too_many_lines)]
 fn recover_segment(
     dir: &Path,
     base_sequence: u64,
@@ -985,19 +987,30 @@ fn recover_segment(
             }
             Ok(None) => break,
             Err(LogError::Corruption(reason)) => {
+                let mut tail = Vec::new();
+                file.seek(SeekFrom::Start(last_valid_offset))?;
+                file.read_to_end(&mut tail)?;
                 // Only the end of the last segment can be an append cut short by a crash.
-                if !is_last || has_intact_record(&mut file, last_valid_offset, last_sequence)? {
-                    if !options.drop_damaged_records {
-                        return Err(LogError::Corruption(format!(
-                            "{} is damaged at byte {last_valid_offset} ({reason}) and events may \
-                             follow. Nothing was changed. Restore it from a copy, or set \
-                             CHASKI_DROP_DAMAGED_RECORDS=true to save a copy and drop the rest",
-                            seg_path.display()
-                        )));
+                if (!is_last || has_intact_record(&tail, last_sequence)?)
+                    && !options.drop_damaged_records
+                {
+                    return Err(LogError::Corruption(format!(
+                        "{} is damaged at byte {last_valid_offset} ({reason}) and events may \
+                         follow. Nothing was changed. Restore it from a copy, or set \
+                         CHASKI_DROP_DAMAGED_RECORDS=true to set the rest aside",
+                        seg_path.display()
+                    )));
+                }
+                // A complete record with a bad checksum may have been acknowledged, so its bytes
+                // are kept. An incomplete one must not stop a broker on a full disk.
+                if tail.iter().any(|&b| b != 0) {
+                    match set_aside(&seg_path, last_valid_offset, &tail) {
+                        Ok(copy) => error!(copy = %copy.display(), "damaged log bytes set aside"),
+                        Err(err) if is_last && reason.starts_with("truncated record ") => {
+                            warn!(%err, "incomplete last record dropped without a copy");
+                        }
+                        Err(err) => return Err(err.into()),
                     }
-                    let copy = seg_path.with_extension(format!("damaged-{last_valid_offset}"));
-                    fs::copy(&seg_path, &copy)?;
-                    error!(copy = %copy.display(), "dropping events after the damaged record");
                 }
                 warn!(
                     path = %seg_path.display(),
@@ -1047,13 +1060,29 @@ fn recover_segment(
     })
 }
 
-/// Whether a complete record newer than `after_sequence` starts anywhere past `from`.
+/// Stores the bytes cut from a segment next to it, without replacing an earlier copy.
+fn set_aside(seg_path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let mut copy = seg_path.with_extension(format!("damaged-{offset}"));
+    let mut n = 1;
+    while copy.exists() {
+        n += 1;
+        copy.set_extension(format!("damaged-{offset}-{n}"));
+    }
+    let saved = File::create_new(&copy).and_then(|mut out| {
+        out.write_all(bytes)?;
+        out.sync_all()
+    });
+    if saved.is_err() {
+        // A partial copy is no use and would hold space on a full disk.
+        let _ = fs::remove_file(&copy);
+    }
+    saved.map(|()| copy)
+}
+
+/// Whether a complete record newer than `after_sequence` starts anywhere past the first byte.
 ///
 /// Scans every byte, because damage can hide where the next record starts.
-fn has_intact_record(file: &mut File, from: u64, after_sequence: u64) -> LogResult<bool> {
-    let mut tail = Vec::new();
-    file.seek(SeekFrom::Start(from))?;
-    file.read_to_end(&mut tail)?;
+fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
     for start in 1..tail.len().saturating_sub(8 + RECORD_META_LEN - 1) {
         let frame = &tail[start..];
         let body_len = read_u32_le(&frame[..4])? as usize;
@@ -1304,6 +1333,8 @@ mod storage_failure_tests {
         log.append_batch(1, 3, FsyncPolicy::Os, &records(&["unsynced"]))?;
         log.fault = Some(Fault::Sync);
         assert!(log.sync_if_dirty().is_err());
+        assert!(log.enforce_retention(i64::MAX, 1, 1).is_err());
+        assert!(log.compact_by_key().is_err());
         log.fault = None;
         assert!(log.sync_if_dirty().is_err());
         assert!(
@@ -1397,6 +1428,13 @@ mod storage_failure_tests {
             let opened = PartitionLog::open(path.clone(), SegmentOptions::default());
             if let Some(expected) = expected {
                 assert_eq!(payloads(&opened?)?, expected, "{name}");
+                let copy = fs::read(seg.with_extension(format!("damaged-{}", second + frame)));
+                let tail = &data[second + frame..];
+                assert_eq!(copy.is_ok(), tail.iter().any(|&b| b != 0), "{name}");
+                assert!(
+                    copy.is_ok_and(|c| c == tail) || name.starts_with("zeros"),
+                    "{name}"
+                );
                 continue;
             }
             assert!(matches!(opened, Err(LogError::Corruption(_))), "{name}");
@@ -1407,7 +1445,7 @@ mod storage_failure_tests {
             };
             assert_eq!(payloads(&PartitionLog::open(path, options)?)?, ["a"]);
             let copy = seg.with_extension(format!("damaged-{second}"));
-            assert_eq!(fs::read(copy)?, data, "{name}");
+            assert_eq!(fs::read(copy)?, data[second..], "{name}");
         }
         Ok(())
     }
