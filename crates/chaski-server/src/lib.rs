@@ -32,6 +32,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
+mod security_profile;
 mod semantic_delivery;
 pub mod snapshot_http;
 mod stream_access;
@@ -187,6 +188,7 @@ async fn launch<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let credential = security_profile::credential(&config)?;
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
@@ -211,7 +213,8 @@ where
     configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access = stream_access::Access::load(&config.data_dir, &broker, &schema_registry)?;
+    let access =
+        stream_access::Access::load(&config.data_dir, &broker, &schema_registry, credential)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
@@ -662,11 +665,12 @@ where
     if std::env::var_os("CHASKI_NATIVE_ROUTING").is_some_and(|v| v != "false") {
         anyhow::bail!("native routing requires the default profile");
     }
+    let credential = security_profile::credential(&config)?;
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas)?;
+    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
     broker.set_schema_validator(validator).await;
     let security = Arc::new(SecurityManager::open(

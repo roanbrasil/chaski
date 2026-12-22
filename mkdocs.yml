@@ -77,12 +77,15 @@ nav:
       - Cache semântico e roteamento (PT-BR): guides/semantic-engine.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md
+      - Production controls and research evidence: guides/enterprise-readiness.md
       - Framework Adapters: guides/framework-adapters.md
       - Embedded Web Console: guides/web-console.md
   - Diagrams Gallery: diagrams.md
   - Architecture & Benchmarks:
       - Análise dos 15 capítulos de EDAA: design/edaa-review.md
       - Latência, armazenamento e compressão: benchmarks/latency.md
+      - Reliable storage and broker comparison: benchmarks/reliability.md
+      - Write queue, replication and vector migration: benchmarks/queue-and-replication.md
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Semantic Event Architecture: design/02-semantic-architecture-roadmap.md

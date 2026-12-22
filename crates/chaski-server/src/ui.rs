@@ -17,8 +17,20 @@ pub fn build_ui_router() -> Router {
         .route("/ui/logo.jpg", get(logo_jpg))
 }
 
-async fn index_html() -> Html<&'static str> {
-    Html(INDEX_HTML)
+async fn index_html() -> impl IntoResponse {
+    (
+        [
+            (
+                "content-security-policy",
+                "frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            ),
+            ("x-frame-options", "DENY"),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+        ],
+        Html(INDEX_HTML),
+    )
 }
 
 async fn logo_jpg() -> impl IntoResponse {
