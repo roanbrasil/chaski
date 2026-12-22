@@ -244,28 +244,54 @@ async fn driver_elects_a_leader_and_fails_over_without_an_operator() {
         }
     }
 
+    // A client retries a timed-out proposal. The key keeps a retry from storing it twice.
+    async fn write(
+        nodes: &[Arc<RaftNode>],
+        skip: Option<NodeId>,
+        stream: &StreamId,
+        id: &str,
+    ) -> AppendReceipt {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let leader = leader_of(nodes, skip).await;
+            let dedup = DedupKey {
+                key: id.to_owned(),
+                digest: id.to_owned(),
+            };
+            match leader
+                .propose_append_outcome(
+                    stream.clone(),
+                    0,
+                    FsyncPolicy::Always,
+                    vec![record(id)],
+                    None,
+                    Some(dedup),
+                )
+                .await
+            {
+                Ok((receipt, _)) => return receipt,
+                Err(LogError::NotLeader { .. } | LogError::NoQuorum { .. }) => {
+                    assert!(Instant::now() < deadline, "write never committed");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+    }
+
     let first = leader_of(&c.nodes, None).await;
-    first
-        .propose_append(stream.clone(), 0, FsyncPolicy::Always, vec![record("a")])
-        .await
-        .unwrap();
+    assert_eq!(write(&c.nodes, None, &stream, "a").await.first_sequence, 1);
+    let first = if first.status().await.role == RaftRole::Leader {
+        first
+    } else {
+        leader_of(&c.nodes, None).await
+    };
 
     // Lose the leader. A new one must appear and accept writes on its own.
     c.network.isolate(first.node_id()).await;
     let second = leader_of(&c.nodes, Some(first.node_id())).await;
     assert_ne!(second.node_id(), first.node_id());
-    let receipt = loop {
-        match second
-            .propose_append(stream.clone(), 0, FsyncPolicy::Always, vec![record("b")])
-            .await
-        {
-            Ok(receipt) => break receipt,
-            Err(LogError::NotLeader { .. } | LogError::NoQuorum { .. }) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("unexpected error: {e}"),
-        }
-    };
+    let receipt = write(&c.nodes, Some(first.node_id()), &stream, "b").await;
     assert_eq!(receipt.first_sequence, 2);
     // The acknowledged record written before the failover is still there.
     let records = second
