@@ -446,6 +446,34 @@ async fn mcp_side_effects_and_listings_follow_the_callers_permissions() {
 }
 
 #[tokio::test]
+async fn a_metrics_key_reads_metrics_and_nothing_else() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("default", "orders");
+    let admin = node.enforce().await;
+    let (key, _) = node
+        .key(Some(&admin), "service:prometheus", "default", "metrics")
+        .await;
+    assert_eq!(node.get("/metrics", Some(&key)).await.0, StatusCode::OK);
+    for path in [
+        "/admin/v1/streams",
+        "/admin/v1/auth/keys",
+        "/v1/namespaces/default/streams/orders/events",
+    ] {
+        let (status, _) = node.get(path, Some(&key)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // The API description states which operations need a credential.
+    let (_, spec) = node.get("/openapi.json", Some(&admin)).await;
+    assert_eq!(spec["security"], json!([{ "bearer": [] }]));
+    assert_eq!(spec["paths"]["/healthz"]["get"]["security"], json!([]));
+    let keys = &spec["paths"]["/admin/v1/auth/keys"]["get"];
+    assert!(keys["security"].is_null() && !keys["responses"]["401"].is_null());
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn a_signed_webhook_needs_no_credential_but_obeys_policy_and_replay_protection() {
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;

@@ -35,6 +35,16 @@ curl -fsS http://127.0.0.1:8080/admin/v1/auth/keys \
 
 The token is shown once. The broker stores only its hash. Revoking a key also closes its open subscriptions at the next delivery or acknowledgement.
 
+Prometheus needs a key of its own. This one can read `/metrics` and nothing else:
+
+```bash
+curl -fsS http://127.0.0.1:8080/admin/v1/auth/keys \
+  -H "Authorization: Bearer $CHASKI_STREAM_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"subject":"service:prometheus","kind":"service","namespaces":["default"],"roles":["metrics"]}'
+```
+
+Save the token to a file that the Prometheus user can read, set `CHASKI_METRICS_KEY_FILE` to its path and run `docker compose up prometheus`.
+
 ### Environment variables
 
 | Variable | Effect |

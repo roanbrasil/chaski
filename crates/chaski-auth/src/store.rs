@@ -9,6 +9,7 @@
 //!
 //! The database holds key material, so the file is readable by its owner only.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -78,26 +79,55 @@ impl SecurityStore {
         })
     }
 
-    /// Writes `key` and deletes `removed` in the same transaction.
+    /// Reads every value whose key starts with `prefix`, keyed by the rest of the key.
+    ///
+    /// # Errors
+    /// Returns an error if the read fails or a stored value cannot be decoded.
+    pub fn load_prefix<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<HashMap<String, T>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = read_txn
+            .open_table(SECURITY_KV)
+            .map_err(|e| e.to_string())?;
+        let mut found = HashMap::new();
+        for entry in table.range(prefix..).map_err(|e| e.to_string())? {
+            let (key, value) = entry.map_err(|e| e.to_string())?;
+            let Some(name) = key.value().strip_prefix(prefix) else {
+                break;
+            };
+            let value = serde_json::from_slice(value.value())
+                .map_err(|e| format!("cannot decode '{}': {e}", key.value()))?;
+            found.insert(name.to_owned(), value);
+        }
+        Ok(found)
+    }
+
+    /// Writes one value per entry under `prefix` and deletes `removed`, in one transaction.
     ///
     /// # Errors
     /// Returns an error if serialization or the `redb` write transaction fails.
-    pub fn put_and_remove<T: Serialize>(
+    pub fn put_prefix_and_remove<T: Serialize>(
         &self,
-        key: &str,
-        value: &T,
-        removed: &str,
+        prefix: &str,
+        values: &HashMap<String, T>,
+        removed: &[&str],
     ) -> Result<(), String> {
-        let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = write_txn
                 .open_table(SECURITY_KV)
                 .map_err(|e| e.to_string())?;
-            table
-                .insert(key, bytes.as_slice())
-                .map_err(|e| e.to_string())?;
-            table.remove(removed).map_err(|e| e.to_string())?;
+            for (name, value) in values {
+                let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+                table
+                    .insert(format!("{prefix}{name}").as_str(), bytes.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+            for key in removed {
+                table.remove(*key).map_err(|e| e.to_string())?;
+            }
         }
         write_txn.commit().map_err(|e| e.to_string())
     }

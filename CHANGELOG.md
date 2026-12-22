@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Audit chains that an earlier version restarted contain a real break, which verification now reports.
 - MCP upstreams on private addresses need `allow_private_urls`.
 - With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
+- Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 
 ### Security
@@ -21,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every external event passes the same authorization, guardrail, provenance and PII checks, whichever protocol carries it.
 - API keys, policies, enforcement and the audit chain survive restarts. Audit verification covers the whole chain.
 - Tool sandbox policies apply to the authenticated agent. MCP and A2A callers stay inside their namespaces.
-- Outbound requests check the address after DNS resolution.
+- Outbound requests check the address after DNS resolution. The egress firewall reads URLs with the parser of the HTTP client, which closes a bypass with a backslash.
+- PII subject IDs are limited to 256 bytes, and a new subject no longer rewrites the keys of all others.
 - Raft peer RPCs need a shared secret outside an open loopback cluster.
 - A replayed inbound webhook is deduplicated.
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.

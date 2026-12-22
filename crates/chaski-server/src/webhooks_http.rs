@@ -93,7 +93,6 @@ struct StoredWebhook {
 /// Engine managing outbound HTTP push subscriptions and delivering events with HMAC-SHA256 signing.
 #[derive(Debug)]
 pub struct OutboundWebhookEngine {
-    client: reqwest::Client,
     egress: Arc<EgressFirewall>,
     rules: RwLock<HashMap<String, StoredWebhook>>,
     durable: Durable,
@@ -115,13 +114,7 @@ impl OutboundWebhookEngine {
     /// Creates a new [`OutboundWebhookEngine`] backed by a shared [`EgressFirewall`].
     #[must_use]
     pub fn with_egress(egress: Arc<EgressFirewall>) -> Self {
-        // Disable automatic HTTP redirects to prevent SSRF bypass via 3xx Location headers.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client,
             egress,
             rules: RwLock::new(HashMap::new()),
             durable: Durable::default(),
@@ -215,27 +208,8 @@ impl OutboundWebhookEngine {
         self.change(|rules| rules.remove(id).is_some()).await
     }
 
-    /// Validates `target_url` via the SSRF egress firewall and returns an HTTP client
-    /// pinned to the validated [`std::net::SocketAddr`]s (no second DNS lookup, no redirects).
-    async fn build_pinned_client(&self, target_url: &str) -> Result<reqwest::Client, String> {
-        let validated = self
-            .egress
-            .validate_url(target_url)
-            .await
-            .map_err(|v| v.to_string())?;
-        let pinned_addrs = validated.socket_addrs();
-        if !pinned_addrs.is_empty() && validated.host.parse::<std::net::IpAddr>().is_err() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve_to_addrs(&validated.host, &pinned_addrs)
-                .build()
-                .map_err(|e| format!("pinned client error: {e}"))
-        } else {
-            Ok(self.client.clone())
-        }
-    }
-
     /// Dispatches a published event to all matching outbound webhook subscriptions.
+    #[allow(clippy::too_many_lines)]
     pub async fn dispatch_event(&self, namespace: &str, stream: &str, env: &CloudEventEnvelope) {
         let ns = normalize_namespace(namespace);
         let matching: Vec<StoredWebhook> = {
@@ -281,13 +255,20 @@ impl OutboundWebhookEngine {
             let mut last_err = None;
             let mut delivered = false;
 
-            let dispatch_client = match self.build_pinned_client(&target.rule.target_url).await {
+            let dispatch_client = match self
+                .egress
+                .client_for(
+                    &target.rule.target_url,
+                    Duration::from_millis(target.rule.timeout_ms),
+                )
+                .await
+            {
                 Ok(c) => c,
-                Err(err_msg) => {
+                Err(violation) => {
                     let mut guard = self.rules.write().await;
                     if let Some(stored) = guard.get_mut(&target.rule.id) {
                         stored.rule.last_status = None;
-                        stored.rule.last_error = Some(err_msg);
+                        stored.rule.last_error = Some(violation.to_string());
                         stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
                     }
                     continue;

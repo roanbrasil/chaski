@@ -428,7 +428,7 @@ fn is_stream_route(path: &str) -> bool {
 }
 
 /// Routes that expose no broker data: probes and the static web console shell.
-fn is_public(path: &str) -> bool {
+pub(crate) fn is_public(path: &str) -> bool {
     matches!(
         path,
         "/healthz" | "/readyz" | "/" | "/ui" | "/ui/" | "/ui/logo.jpg"
@@ -437,7 +437,7 @@ fn is_public(path: &str) -> bool {
 
 /// Routes whose handlers verify a dedicated secret instead of a caller credential: the cluster
 /// secret for peer RPCs, and the HMAC signature of the source for inbound webhooks.
-fn has_own_secret(path: &str) -> bool {
+pub(crate) fn has_own_secret(path: &str) -> bool {
     matches!(
         path,
         "/internal/raft/vote" | "/internal/raft/append" | "/v1/ingest/webhooks/{source}"

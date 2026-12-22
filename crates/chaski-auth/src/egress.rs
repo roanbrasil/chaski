@@ -131,21 +131,6 @@ pub struct ValidatedTarget {
     pub resolved_ips: Vec<IpAddr>,
 }
 
-impl ValidatedTarget {
-    /// Returns pinned [`SocketAddr`]s (`(ip, port)`) validated during DNS resolution.
-    ///
-    /// Outbound HTTP clients MUST pin these addresses (e.g. via
-    /// `reqwest::ClientBuilder::resolve_to_addrs`) and disable automatic redirects
-    /// to prevent DNS rebinding / validate-then-dial TOCTOU SSRF.
-    #[must_use]
-    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
-        self.resolved_ips
-            .iter()
-            .map(|&ip| SocketAddr::new(ip, self.port))
-            .collect()
-    }
-}
-
 /// Thread-safe, hot-reloadable SSRF & egress firewall.
 #[derive(Debug)]
 pub struct EgressFirewall {
@@ -285,6 +270,27 @@ impl EgressFirewall {
             port,
             resolved_ips: resolved,
         })
+    }
+}
+
+impl EgressFirewall {
+    /// Validates `raw_url` and returns the client to call it with.
+    ///
+    /// The client checks the address again when it connects, so a DNS answer that changes after
+    /// the validation cannot lead inside the network. It never follows redirects.
+    ///
+    /// # Errors
+    /// Returns [`EgressViolation`] if the target violates any policy rule.
+    pub async fn client_for(
+        &self,
+        raw_url: &str,
+        timeout: Duration,
+    ) -> Result<reqwest::Client, EgressViolation> {
+        let target = self.validate_url(raw_url).await?;
+        // Without resolved addresses, the policy lets this host be private.
+        let allow_private = target.resolved_ips.is_empty();
+        outbound_client(timeout, allow_private)
+            .map_err(|e| EgressViolation::InvalidUrl(format!("HTTP client error: {e}")))
     }
 }
 
@@ -479,6 +485,9 @@ pub fn host_matches_pattern(host: &str, pattern: &str) -> bool {
 }
 
 /// Parses an `http://` or `https://` URL into `(scheme, lowercase_host, port)`.
+///
+/// Uses the HTTP client's own parser: any difference between what is checked and what is dialed
+/// is a way around the firewall (`http://169.254.169.254\\@example.com/`, `http://0x7f.1/`).
 fn parse_http_url(raw: &str) -> Result<(String, String, u16), EgressViolation> {
     let trimmed = raw.trim();
     if trimmed.chars().any(char::is_control) {
@@ -486,65 +495,59 @@ fn parse_http_url(raw: &str) -> Result<(String, String, u16), EgressViolation> {
             "URL contains control characters".to_owned(),
         ));
     }
-    let (scheme, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https".to_owned(), r, 443_u16)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http".to_owned(), r, 80_u16)
-    } else {
+    let url =
+        reqwest::Url::parse(trimmed).map_err(|e| EgressViolation::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
         return Err(EgressViolation::InvalidUrl(
             "URL must start with http:// or https://".to_owned(),
         ));
-    };
-
-    // Authority ends at '/', '?', or '#'.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() {
-        return Err(EgressViolation::InvalidUrl("missing host".to_owned()));
     }
-
-    // Strip optional userinfo (`user:pass@host`).
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        // Bracketed IPv6 literal: `[::1]` or `[::1]:8080`
-        let Some((ipv6_inner, remainder)) = after_open.split_once(']') else {
-            return Err(EgressViolation::InvalidUrl(
-                "unclosed IPv6 bracket".to_owned(),
-            ));
-        };
-        let port = if remainder.is_empty() {
-            default_port
-        } else if let Some(p_str) = remainder.strip_prefix(':') {
-            p_str
-                .parse::<u16>()
-                .map_err(|_| EgressViolation::InvalidUrl(format!("invalid port '{p_str}'")))?
-        } else {
-            return Err(EgressViolation::InvalidUrl(
-                "unexpected characters after IPv6 host".to_owned(),
-            ));
-        };
-        (ipv6_inner.to_ascii_lowercase(), port)
-    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-        let port = p_str
-            .parse::<u16>()
-            .map_err(|_| EgressViolation::InvalidUrl(format!("invalid port '{p_str}'")))?;
-        (h.to_ascii_lowercase(), port)
-    } else {
-        (host_port.to_ascii_lowercase(), default_port)
-    };
-
-    // Normalize trailing DNS root dot (e.g. `localhost.` / `metadata.google.internal.`).
-    let host = host.trim_end_matches('.').to_owned();
+    // Normalize the trailing DNS root dot (e.g. `localhost.` / `metadata.google.internal.`).
+    let host = url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host.is_empty() {
         return Err(EgressViolation::InvalidUrl("empty host".to_owned()));
     }
-
-    Ok((scheme, host, port))
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| EgressViolation::InvalidUrl("missing port".to_owned()))?;
+    Ok((url.scheme().to_owned(), host, port))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_checked_host_is_the_dialed_host() {
+        let firewall = EgressFirewall::default();
+        for url in [
+            r"http://169.254.169.254\@1.1.1.1/",
+            r"http://127.0.0.1:8080\@example.com/",
+            r"http:\\127.0.0.1/",
+            "http://0x7f.1/",
+            "http://2130706433/",
+            "http://127.0.0.1./",
+            "http://user:secret@127.0.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "HTTP://LOCALHOST./",
+        ] {
+            assert!(firewall.validate_url(url).await.is_err(), "{url}");
+            assert!(
+                firewall
+                    .client_for(url, Duration::from_secs(1))
+                    .await
+                    .is_err(),
+                "{url}"
+            );
+        }
+        let target = firewall.validate_url(r"http://1.1.1.1\@127.0.0.1/").await;
+        assert!(target.is_ok_and(|t| t.host == "1.1.1.1"));
+    }
 
     #[test]
     fn forbidden_ipv4_and_ipv6_ranges_are_detected() {

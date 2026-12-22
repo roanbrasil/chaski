@@ -36,6 +36,10 @@ struct DiscoveryState {
     security: Arc<SecurityManager>,
 }
 
+/// How a client proves its identity, as shown in the discovery documents.
+const AUTHENTICATION: &str = "Send `Authorization: Bearer <credential>` with an API key, a JWT or \
+     a stream grant. Required on every protocol once enforcement is on.";
+
 /// Builds the `AsyncAPI` 3.0, LLMAPI, `llms.txt`, `AGENTS.md`, and `AgBOM` Axum router.
 #[allow(clippy::too_many_arguments)]
 pub fn build_discovery_router(
@@ -116,6 +120,7 @@ fn channel_payload(name: &str, component_schemas: &Map<String, Value>) -> Value 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn get_asyncapi_spec(
     policy: crate::schema_governance::Policy,
     State(state): State<DiscoveryState>,
@@ -203,23 +208,29 @@ async fn get_asyncapi_spec(
             "http": {
                 "host": host,
                 "protocol": "http",
-                "description": "Chaski HTTP / SSE event gateway"
+                "description": "Chaski HTTP / SSE event gateway",
+                "security": [{ "$ref": "#/components/securitySchemes/bearer" }]
             },
             "websocket": {
                 "host": host,
                 "protocol": "ws",
-                "description": "Chaski live WebSocket tail gateway"
+                "description": "Chaski live WebSocket tail gateway",
+                "security": [{ "$ref": "#/components/securitySchemes/bearer" }]
             },
             "grpc": {
                 "host": "127.0.0.1:50051",
                 "protocol": "grpc",
-                "description": "Chaski native tonic gRPC streaming broker"
+                "description": "Chaski native tonic gRPC streaming broker",
+                "security": [{ "$ref": "#/components/securitySchemes/bearer" }]
             }
         },
         "channels": channels,
         "operations": operations,
         "components": {
-            "schemas": component_schemas
+            "schemas": component_schemas,
+            "securitySchemes": {
+                "bearer": { "type": "http", "scheme": "bearer", "description": AUTHENTICATION }
+            }
         }
     }))
 }
@@ -512,6 +523,7 @@ async fn get_llmapi_spec(
         "canary_policies": canaries,
         "security": {
             "auth_enforce_mode": state.security.is_enforcing(),
+            "authentication": AUTHENTICATION,
             "egress_firewall": egress,
             "dataplane_guardrails": guardrails,
         },
@@ -660,6 +672,7 @@ async fn get_agents_md(
         md,
         "- **LLMAPI 1.0**: `GET {base}/llmapi.json` (`llms.txt`: `{base}/llms.txt`)"
     );
+    let _ = writeln!(md, "- **Authentication**: {AUTHENTICATION}");
     let _ = writeln!(
         md,
         "- **Agent Bill of Materials (`AgBOM`)**: `GET {base}/agbom.json`"

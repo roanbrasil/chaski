@@ -24,7 +24,12 @@ use tokio::sync::RwLock;
 use crate::store::SecurityStore;
 
 const STORE_KEY_KEK: &str = "privacy.kek_b64";
-const STORE_KEY_SUBJECTS: &str = "privacy.subjects";
+/// One map with every subject, as written up to 1.3.0.
+const STORE_KEY_ALL_SUBJECTS: &str = "privacy.subjects";
+/// Prefix of the keys that hold one subject each.
+const STORE_PREFIX_SUBJECT: &str = "privacy.subject/";
+/// Longest subject ID that can get an encryption key, in bytes.
+pub const MAX_SUBJECT_ID_BYTES: usize = 256;
 
 /// Ciphertext envelope marker key embedded in encrypted non-string JSON fields.
 pub const ENVELOPE_MARKER: &str = "$chaski_enc";
@@ -78,6 +83,9 @@ pub enum PrivacyError {
     /// Subject ID was empty.
     #[error("privacy subject_id must not be empty")]
     EmptySubject,
+    /// Subject ID was longer than [`MAX_SUBJECT_ID_BYTES`].
+    #[error("privacy subject_id must be at most {MAX_SUBJECT_ID_BYTES} bytes")]
+    SubjectTooLong,
     /// Subject was already crypto-shredded and cannot accept new encrypted PII.
     #[error("subject '{0}' has been crypto-shredded; new PII encryption is blocked")]
     SubjectShredded(String),
@@ -147,10 +155,16 @@ impl PrivacyEngine {
             .map_err(PrivacyError::Storage)?
             .map(|raw| parse_kek(&raw))
             .transpose()?;
-        let mut subjects: HashMap<String, StoredSubjectDek> = store
-            .load(STORE_KEY_SUBJECTS)
-            .map_err(PrivacyError::Storage)?
-            .unwrap_or_default();
+        let earlier: Option<HashMap<String, StoredSubjectDek>> = store
+            .load(STORE_KEY_ALL_SUBJECTS)
+            .map_err(PrivacyError::Storage)?;
+        let migrates = earlier.is_some();
+        let mut subjects = earlier.unwrap_or_default();
+        subjects.extend(
+            store
+                .load_prefix::<StoredSubjectDek>(STORE_PREFIX_SUBJECT)
+                .map_err(PrivacyError::Storage)?,
+        );
 
         let kek = match (configured_kek()?, saved) {
             (Some(kek), Some(old)) => {
@@ -162,7 +176,11 @@ impl PrivacyEngine {
                     }
                 }
                 store
-                    .put_and_remove(STORE_KEY_SUBJECTS, &subjects, STORE_KEY_KEK)
+                    .put_prefix_and_remove(
+                        STORE_PREFIX_SUBJECT,
+                        &subjects,
+                        &[STORE_KEY_ALL_SUBJECTS, STORE_KEY_KEK],
+                    )
                     .map_err(PrivacyError::Storage)?;
                 Some(kek)
             }
@@ -201,6 +219,13 @@ impl PrivacyEngine {
             }
         };
 
+        // Runs after the KEK check. Does nothing if the rewrap above already moved the map.
+        if migrates {
+            store
+                .put_prefix_and_remove(STORE_PREFIX_SUBJECT, &subjects, &[STORE_KEY_ALL_SUBJECTS])
+                .map_err(PrivacyError::Storage)?;
+        }
+
         Ok(Self {
             kek,
             subjects: Arc::new(RwLock::new(subjects)),
@@ -218,10 +243,10 @@ impl PrivacyEngine {
         }
     }
 
-    fn save(&self, subjects: &HashMap<String, StoredSubjectDek>) -> Result<(), PrivacyError> {
+    fn save(&self, subject_id: &str, entry: &StoredSubjectDek) -> Result<(), PrivacyError> {
         self.store.as_ref().map_or(Ok(()), |store| {
             store
-                .put_json(STORE_KEY_SUBJECTS, subjects)
+                .put_json(&format!("{STORE_PREFIX_SUBJECT}{subject_id}"), entry)
                 .map_err(PrivacyError::Storage)
         })
     }
@@ -260,6 +285,10 @@ impl PrivacyEngine {
     ) -> Result<SubjectKeyStatus, PrivacyError> {
         let now = now_ns();
         let mut guard = self.subjects.write().await;
+        // Subjects from earlier versions may be longer and must stay erasable.
+        if subject_id.len() > MAX_SUBJECT_ID_BYTES && !guard.contains_key(subject_id) {
+            return Err(PrivacyError::SubjectTooLong);
+        }
         let created_at_ns = guard
             .get(subject_id)
             .map_or(now, |entry| entry.status.created_at_ns);
@@ -270,17 +299,13 @@ impl PrivacyEngine {
             shredded: true,
             shredded_at_ns: Some(now),
         };
-        let mut next = guard.clone();
-        next.insert(
-            subject_id.to_owned(),
-            StoredSubjectDek {
-                status: status.clone(),
-                wrapped_dek: Vec::new(),
-                wrap_nonce: [0u8; 12],
-            },
-        );
-        self.save(&next)?;
-        *guard = next;
+        let entry = StoredSubjectDek {
+            status: status.clone(),
+            wrapped_dek: Vec::new(),
+            wrap_nonce: [0u8; 12],
+        };
+        self.save(subject_id, &entry)?;
+        guard.insert(subject_id.to_owned(), entry);
         drop(guard);
         Ok(status)
     }
@@ -473,6 +498,10 @@ impl PrivacyEngine {
             }
         }
 
+        // Any publisher can name a subject, and each one costs memory and disk.
+        if subject_id.len() > MAX_SUBJECT_ID_BYTES {
+            return Err(PrivacyError::SubjectTooLong);
+        }
         let dek = random_key();
         let (wrapped_dek, wrap_nonce) = wrap_dek(self.master_key()?, subject_id, &dek)?;
         let entry = StoredSubjectDek {
@@ -495,10 +524,8 @@ impl PrivacyEngine {
             return self.unwrap_dek_bytes(subject_id, existing);
         }
         // Persist before use: data encrypted under a key that never reached disk is lost.
-        let mut next = guard.clone();
-        next.insert(subject_id.to_owned(), entry);
-        self.save(&next)?;
-        *guard = next;
+        self.save(subject_id, &entry)?;
+        guard.insert(subject_id.to_owned(), entry);
         drop(guard);
         Ok(dek)
     }
@@ -643,6 +670,58 @@ fn get_json_path_mut<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Valu
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subject_keys_are_stored_one_by_one_and_the_old_map_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SecurityStore::open(&dir.path().join("security.redb")).unwrap());
+        let kek = [7u8; 32];
+        let dek = random_key();
+        let (wrapped_dek, wrap_nonce) = wrap_dek(&kek, "old", &dek).unwrap();
+        let entry = |shredded| StoredSubjectDek {
+            status: SubjectKeyStatus {
+                subject_id: "old".to_owned(),
+                algorithm: "AES-256-GCM".to_owned(),
+                created_at_ns: 1,
+                shredded,
+                shredded_at_ns: None,
+            },
+            wrapped_dek: wrapped_dek.clone(),
+            wrap_nonce,
+        };
+        let map = HashMap::from([
+            ("old".to_owned(), entry(false)),
+            ("erased".to_owned(), entry(true)),
+        ]);
+        store.put_json(STORE_KEY_ALL_SUBJECTS, &map).unwrap();
+        store.put_json(STORE_KEY_KEK, &B64.encode(kek)).unwrap();
+
+        let engine = PrivacyEngine::with_store(Arc::clone(&store), false).unwrap();
+        assert_eq!(engine.get_or_create_dek("old").await.unwrap(), dek);
+        let new = engine.get_or_create_dek("new").await.unwrap();
+        engine.shred_subject_key("old").await.unwrap();
+        assert!(matches!(
+            engine.get_or_create_dek(&"x".repeat(257)).await,
+            Err(PrivacyError::SubjectTooLong)
+        ));
+        drop(engine);
+
+        assert!(
+            !store
+                .keys()
+                .unwrap()
+                .contains(&"privacy.subjects".to_owned())
+        );
+        let engine = PrivacyEngine::with_store(store, false).unwrap();
+        assert_eq!(engine.get_or_create_dek("new").await.unwrap(), new);
+        for erased in ["old", "erased"] {
+            assert!(matches!(
+                engine.get_or_create_dek(erased).await,
+                Err(PrivacyError::SubjectShredded(_))
+            ));
+        }
+        assert_eq!(engine.list_subjects().await.len(), 3);
+    }
 
     #[tokio::test]
     async fn envelope_encrypt_decrypt_and_crypto_shred() {
