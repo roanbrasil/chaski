@@ -430,3 +430,83 @@ async fn a2a_delegation_identity_and_mcp_ai_auth_enforced() {
     let _ = tx.send(());
     running.handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn lgpd_crypto_shredding_surfaces_storage_write_failure() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (tx, rx) = oneshot::channel::<()>();
+    let running = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+
+    let mut sc = StreamConfig::new("default", "customers");
+    sc.schemaless = true;
+    running.broker.create_stream(sc).unwrap();
+
+    let base = format!("http://{}", running.http_addr);
+    let client = reqwest::Client::new();
+
+    // Register PII schema and publish a record so a DEK is generated for `subj-fault-1`
+    let schema_str = json!({
+        "type": "object",
+        "properties": {
+            "email": { "type": "string", "pii": true }
+        }
+    })
+    .to_string();
+    assert_eq!(
+        client
+            .post(format!("{base}/subjects/customers-value/versions"))
+            .json(&json!({ "schemaType": "JSON", "schema": schema_str }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "{base}/v1/namespaces/default/streams/customers/events"
+            ))
+            .json(&json!({
+                "event_type": "customer.created",
+                "partition_key": "subj-fault-1",
+                "payload": { "email": "alice@example.com" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+
+    // Inject physical storage write failure -> LGPD erasure MUST return 500, NOT false 200!
+    let store = running.security.store().unwrap();
+    store.set_fail_writes(true);
+    let failed_shred = client
+        .delete(format!("{base}/v1/privacy/subjects/subj-fault-1/keys"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_shred.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Once storage recovers, LGPD erasure succeeds and persists the tombstone
+    store.set_fail_writes(false);
+    let ok_shred = client
+        .delete(format!("{base}/v1/privacy/subjects/subj-fault-1/keys"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_shred.status(), StatusCode::OK);
+
+    let _ = tx.send(());
+    running.handle.await.unwrap().unwrap();
+}

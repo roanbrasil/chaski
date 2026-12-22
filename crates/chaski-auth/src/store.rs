@@ -8,6 +8,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
@@ -18,6 +19,7 @@ const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("secu
 /// Durable key-value store for security control-plane state (`security.redb`).
 pub struct SecurityStore {
     db: Arc<Database>,
+    fail_writes: AtomicBool,
 }
 
 impl std::fmt::Debug for SecurityStore {
@@ -43,7 +45,16 @@ impl SecurityStore {
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            fail_writes: AtomicBool::new(false),
+        })
+    }
+
+    /// Injects simulated storage write failures for chaos/fault-injection testing.
+    #[doc(hidden)]
+    pub fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::Release);
     }
 
     /// Reads a JSON-encoded value by `key`.
@@ -60,6 +71,9 @@ impl SecurityStore {
     /// # Errors
     /// Returns an error if serialization or the `redb` write transaction fails.
     pub fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err("simulated storage write failure".to_owned());
+        }
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
         {
