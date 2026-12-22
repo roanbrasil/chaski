@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chaski_auth::SecurityManager;
 use chaski_log::{
     AppendEntriesRequest, AppendEntriesResponse, LogError, LogResult, NodeId, RaftNode,
     RaftTransport, RequestVoteRequest, RequestVoteResponse,
@@ -51,6 +52,10 @@ pub struct ClusterConfig {
     pub peers: BTreeMap<NodeId, String>,
     /// If `true` and `peers` is empty, immediately self-elect on startup.
     pub auto_elect_standalone: bool,
+    /// Optional shared secret required on `/internal/raft/{vote,append}` (`X-Chaski-Raft-Token`).
+    /// Falls back to `CHASKI_RAFT_SHARED_SECRET` when `None`.
+    #[serde(default)]
+    pub shared_secret: Option<String>,
 }
 
 impl ClusterConfig {
@@ -61,7 +66,52 @@ impl ClusterConfig {
             node_id: 1,
             peers: BTreeMap::new(),
             auto_elect_standalone: true,
+            shared_secret: None,
         }
+    }
+
+    /// Loads cluster configuration from environment variables:
+    /// - `CHASKI_CLUSTER_NODE_ID` (default `1`)
+    /// - `CHASKI_CLUSTER_PEERS` (comma-separated `id=http://host:port` pairs)
+    /// - `CHASKI_RAFT_SHARED_SECRET` (optional internal Raft token)
+    ///
+    /// # Errors
+    /// Returns an error if `CHASKI_CLUSTER_NODE_ID` or `CHASKI_CLUSTER_PEERS` is malformed.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let node_id = match std::env::var("CHASKI_CLUSTER_NODE_ID") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<NodeId>()
+                .map_err(|_| anyhow::anyhow!("invalid CHASKI_CLUSTER_NODE_ID '{raw}'"))?,
+            _ => 1,
+        };
+        let mut peers = BTreeMap::new();
+        if let Ok(raw) = std::env::var("CHASKI_CLUSTER_PEERS") {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((id_str, url)) = item.split_once('=') else {
+                    anyhow::bail!(
+                        "invalid CHASKI_CLUSTER_PEERS entry '{item}' (expected '<node_id>=<http_url>')"
+                    );
+                };
+                let peer_id = id_str.trim().parse::<NodeId>().map_err(|_| {
+                    anyhow::anyhow!("invalid peer node ID '{id_str}' in CHASKI_CLUSTER_PEERS")
+                })?;
+                let url = url.trim().trim_end_matches('/').to_owned();
+                if url.is_empty() {
+                    anyhow::bail!("empty peer URL for node {peer_id} in CHASKI_CLUSTER_PEERS");
+                }
+                if peer_id != node_id {
+                    peers.insert(peer_id, url);
+                }
+            }
+        }
+        let auto_elect_standalone = peers.is_empty();
+        Ok(Self {
+            node_id,
+            peers,
+            auto_elect_standalone,
+            shared_secret: raft_shared_secret_from_env(),
+        })
     }
 }
 
@@ -77,12 +127,24 @@ pub struct HttpRaftTransport {
     peers: RwLock<HashMap<NodeId, String>>,
     client: reqwest::Client,
     shared_secret: Option<String>,
+    bearer_token: Option<String>,
 }
 
 impl HttpRaftTransport {
     /// Creates an [`HttpRaftTransport`] initialized with `peers` (`NodeId -> base_url`).
     #[must_use]
     pub fn new(peers: BTreeMap<NodeId, String>) -> Self {
+        Self::new_with_auth(peers, raft_shared_secret_from_env(), None)
+    }
+
+    /// Creates an [`HttpRaftTransport`] with explicit Raft shared secret and optional
+    /// HTTP `Authorization: Bearer` token (for `CHASKI_STREAM_ADMIN_TOKEN` clusters).
+    #[must_use]
+    pub fn new_with_auth(
+        peers: BTreeMap<NodeId, String>,
+        shared_secret: Option<String>,
+        bearer_token: Option<String>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
@@ -91,7 +153,8 @@ impl HttpRaftTransport {
         Self {
             peers: RwLock::new(peers.into_iter().collect()),
             client,
-            shared_secret: raft_shared_secret_from_env(),
+            shared_secret: shared_secret.or_else(raft_shared_secret_from_env),
+            bearer_token,
         }
     }
 
@@ -130,6 +193,9 @@ impl RaftTransport for HttpRaftTransport {
         if let Some(secret) = self.shared_secret.as_deref() {
             builder = builder.header(RAFT_TOKEN_HEADER, secret);
         }
+        if let Some(token) = self.bearer_token.as_deref() {
+            builder = builder.bearer_auth(token);
+        }
         let resp = builder.json(&req).send().await.map_err(|e| {
             LogError::Raft(format!("HTTP RequestVote to peer {target} failed: {e}"))
         })?;
@@ -154,6 +220,9 @@ impl RaftTransport for HttpRaftTransport {
         if let Some(secret) = self.shared_secret.as_deref() {
             builder = builder.header(RAFT_TOKEN_HEADER, secret);
         }
+        if let Some(token) = self.bearer_token.as_deref() {
+            builder = builder.bearer_auth(token);
+        }
         let resp = builder.json(&req).send().await.map_err(|e| {
             LogError::Raft(format!("HTTP AppendEntries to peer {target} failed: {e}"))
         })?;
@@ -175,6 +244,7 @@ struct ClusterState {
     transport: Option<Arc<HttpRaftTransport>>,
     local_http_url: String,
     client: reqwest::Client,
+    security: Arc<SecurityManager>,
     shared_secret: Option<String>,
 }
 
@@ -183,6 +253,8 @@ pub fn build_cluster_router(
     raft: Arc<RaftNode>,
     transport: Option<Arc<HttpRaftTransport>>,
     local_http_url: String,
+    security: Arc<SecurityManager>,
+    shared_secret: Option<String>,
 ) -> Router {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -194,12 +266,20 @@ pub fn build_cluster_router(
         transport,
         local_http_url,
         client,
-        shared_secret: raft_shared_secret_from_env(),
+        security,
+        shared_secret: shared_secret.or_else(raft_shared_secret_from_env),
     };
 
-    Router::new()
+    let admin_routes = Router::new()
         .route("/admin/v1/cluster/status", get(cluster_status))
         .route("/admin/v1/cluster/elect", post(trigger_election))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_cluster_admin_when_enforcing,
+        ));
+
+    Router::new()
+        .merge(admin_routes)
         .route(
             "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
             post(forward_publish_to_leader),
@@ -209,11 +289,63 @@ pub fn build_cluster_router(
         .with_state(state)
 }
 
+async fn require_cluster_admin_when_enforcing(
+    State(state): State<ClusterState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !state.security.is_enforcing() {
+        return next.run(req).await;
+    }
+    let auth_hdr = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let mtls_hdr = req
+        .headers()
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    match state.security.authenticate(auth_hdr, mtls_hdr).await {
+        Ok(principal) if principal.is_admin() => next.run(req).await,
+        Ok(principal) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("admin role required for cluster admin endpoints (caller: {})", principal.subject),
+                "code": "forbidden"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": err.to_string(),
+                "code": "unauthorized"
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn forward_publish_to_leader(
     State(state): State<ClusterState>,
     Path((ns, stream)): Path<(String, String)>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let mtls_hdr = headers
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    if state.security.is_enforcing()
+        && let Err(err) = state.security.authenticate(auth_hdr, mtls_hdr).await
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": err.to_string(), "code": "unauthorized" })),
+        )
+            .into_response();
+    }
+
     let status = state.raft.status().await;
     let Some(leader_id) = status.leader_id else {
         return (
@@ -238,7 +370,11 @@ async fn forward_publish_to_leader(
     };
 
     let target_url = format!("{target_base}/v1/namespaces/{ns}/streams/{stream}/events");
-    match state.client.post(&target_url).json(&body).send().await {
+    let mut req_builder = state.client.post(&target_url).json(&body);
+    if let Some(auth) = auth_hdr {
+        req_builder = req_builder.header("authorization", auth);
+    }
+    match req_builder.send().await {
         Ok(resp) => {
             let code = StatusCode::from_u16(resp.status().as_u16())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -288,7 +424,9 @@ async fn handle_vote(
     headers: HeaderMap,
     Json(req): Json<RequestVoteRequest>,
 ) -> Response {
-    if !verify_raft_token(state.shared_secret.as_deref(), &headers) {
+    if (state.security.is_enforcing() && state.shared_secret.is_none())
+        || !verify_raft_token(state.shared_secret.as_deref(), &headers)
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized internal Raft RPC" })),
@@ -304,7 +442,9 @@ async fn handle_append(
     headers: HeaderMap,
     Json(req): Json<AppendEntriesRequest>,
 ) -> Response {
-    if !verify_raft_token(state.shared_secret.as_deref(), &headers) {
+    if (state.security.is_enforcing() && state.shared_secret.is_none())
+        || !verify_raft_token(state.shared_secret.as_deref(), &headers)
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized internal Raft RPC" })),
