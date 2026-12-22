@@ -82,6 +82,7 @@ jobs:
           CHASKI_BIN: target/debug/chaski-server
         run: |
           python3 tools/check_partial_write.py
+          python3 tools/check_offline_restore.py
 
   msrv:
     name: MSRV Check (1.90)
