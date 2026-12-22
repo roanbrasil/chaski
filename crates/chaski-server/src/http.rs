@@ -862,6 +862,19 @@ impl From<BrokerError> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
+        if let BrokerError::Log(ref error) = self.0 {
+            if let Some(reason) = error.capacity() {
+                return (StatusCode::INSUFFICIENT_STORAGE, [("retry-after","5")],
+                    Json(serde_json::json!({"code":"STORAGE_CAPACITY_EXHAUSTED","error":reason,"retry_after_ms":5000}))).into_response();
+            }
+            if matches!(error, chaski_log::LogError::Fenced) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error":"storage fenced","outcome":"unknown"})),
+                )
+                    .into_response();
+            }
+        }
         let status = match self.0 {
             BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
                 StatusCode::NOT_FOUND

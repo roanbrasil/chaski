@@ -1,5 +1,6 @@
 //! Durable append-only event log, storage traits, and crash recovery for Chaski.
 
+mod capacity;
 pub mod embedded;
 pub mod error;
 pub mod meta;

@@ -729,6 +729,14 @@ fn summary_to_proto(summary: StreamSummary) -> StreamInfo {
 
 #[allow(clippy::needless_pass_by_value)]
 fn map_broker_err(err: BrokerError) -> Status {
+    if let BrokerError::Log(ref e) = err {
+        if let Some(reason) = e.capacity() {
+            return Status::resource_exhausted(reason);
+        }
+        if matches!(e, chaski_log::LogError::Fenced) {
+            return Status::unavailable("storage fenced, outcome unknown");
+        }
+    }
     match err {
         BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
             Status::not_found(err.to_string())

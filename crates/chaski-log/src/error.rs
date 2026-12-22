@@ -8,6 +8,12 @@ pub type LogResult<T> = Result<T, LogError>;
 /// Errors returned by [`crate::LogStore`] and [`crate::MetaStore`].
 #[derive(Debug, Error)]
 pub enum LogError {
+    /// Failed rollback or uncertain durability. Requires operator verification.
+    #[error("partition fenced after storage error")]
+    Fenced,
+    /// Admission rejected due to a storage limit.
+    #[error("storage unavailable: {0}")]
+    Capacity(&'static str),
     /// Underlying filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -83,4 +89,24 @@ pub enum LogError {
     /// Raft transport or replication error.
     #[error("raft error: {0}")]
     Raft(String),
+}
+
+impl LogError {
+    /// Stable capacity signal across the segment and writer boundaries.
+    #[must_use]
+    pub fn capacity(&self) -> Option<&'static str> {
+        match self {
+            Self::Capacity(reason) => Some(reason),
+            Self::Io(e) if e.kind() == std::io::ErrorKind::FileTooLarge => Some("file_limit"),
+            Self::Io(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                Some("disk_full")
+            }
+            _ => None,
+        }
+    }
 }

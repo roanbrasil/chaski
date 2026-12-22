@@ -662,6 +662,7 @@ dependencies = [
  "criterion",
  "proptest",
  "redb",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

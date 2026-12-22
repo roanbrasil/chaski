@@ -36,6 +36,9 @@ pub struct SegmentOptions {
     pub max_segment_bytes: u64,
     /// Bytes written between sparse `.idx`/`.tix` index checkpoints.
     pub index_interval_bytes: u64,
+    /// Opens a segment that is damaged before intact records by dropping everything from the
+    /// damage on, after saving a copy. Off by default, because it loses acknowledged events.
+    pub drop_damaged_records: bool,
 }
 
 impl Default for SegmentOptions {
@@ -43,6 +46,7 @@ impl Default for SegmentOptions {
         Self {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             index_interval_bytes: DEFAULT_INDEX_INTERVAL_BYTES,
+            drop_damaged_records: false,
         }
     }
 }
@@ -87,7 +91,7 @@ pub struct PartitionLog {
     torn: bool,
     /// Set when a sync failed. The kernel may have dropped the unsynced pages, so a later sync
     /// that succeeds proves nothing. Writes stay refused until the partition is reopened.
-    sync_failure: Option<String>,
+    fenced: bool,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -133,8 +137,9 @@ impl PartitionLog {
         let mut segments = Vec::with_capacity(base_sequences.len());
         let mut max_seq = 0u64;
 
+        let last_base = base_sequences.last().copied();
         for base_seq in base_sequences {
-            let seg = recover_segment(&dir, base_seq, options.index_interval_bytes)?;
+            let seg = recover_segment(&dir, base_seq, options, Some(base_seq) == last_base)?;
             if seg.last_sequence > max_seq {
                 max_seq = seg.last_sequence;
             }
@@ -160,7 +165,7 @@ impl PartitionLog {
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
             torn: false,
-            sync_failure: None,
+            fenced: false,
             #[cfg(test)]
             fault: None,
         })
@@ -308,11 +313,8 @@ impl PartitionLog {
 
     /// Refuses writes after a failed sync and finishes undoing an earlier partial append.
     fn ensure_writable(&mut self) -> LogResult<()> {
-        if let Some(reason) = &self.sync_failure {
-            return Err(LogError::Io(std::io::Error::other(format!(
-                "partition is read-only after a failed sync ({reason}); \
-                 check the disk and restart the broker"
-            ))));
+        if self.fenced {
+            return Err(LogError::Fenced);
         }
         if self.torn {
             self.rollback()?;
@@ -363,8 +365,8 @@ impl PartitionLog {
             }
             Err(err) => {
                 error!(dir = %self.dir.display(), %err, "sync failed; partition is now read-only");
-                self.sync_failure = Some(err.to_string());
-                Err(err.into())
+                self.fenced = true;
+                Err(LogError::Fenced)
             }
         }
     }
@@ -393,7 +395,7 @@ impl PartitionLog {
     /// Flushes any dirty writes to disk via `sync_data()`.
     ///
     /// # Errors
-    /// Returns [`LogError::Io`] if `sync_data` fails now or has failed before.
+    /// Returns [`LogError::Fenced`] if `sync_data` fails now or has failed before.
     pub fn sync_if_dirty(&mut self) -> LogResult<()> {
         if self.dirty_since_sync {
             self.ensure_writable()?;
@@ -651,14 +653,23 @@ impl PartitionLog {
         self.sync_if_dirty()?;
 
         let (seg_path, idx_path, tix_path) = segment_paths(&self.dir, base_sequence);
-        let file = match create_segment_file(&seg_path, base_sequence, created_at_ns) {
+        // Written aside and renamed, so a full disk or a crash cannot leave a partial header.
+        let staging = seg_path.with_extension("pending");
+        let file = match create_segment_file(&staging, base_sequence, created_at_ns)
+            .and_then(|file| Ok(fs::rename(&staging, &seg_path).map(|()| file)?))
+        {
             Ok(file) => file,
             Err(err) => {
-                // Without this, a full disk would leave a segment with a partial header.
-                let _ = fs::remove_file(&seg_path);
+                let _ = fs::remove_file(&staging);
                 return Err(err);
             }
         };
+        #[cfg(unix)]
+        if let Err(err) = File::open(&self.dir).and_then(|dir| dir.sync_all()) {
+            error!(dir = %self.dir.display(), %err, "directory sync failed; partition is now read-only");
+            self.fenced = true;
+            return Err(LogError::Fenced);
+        }
 
         // Start from empty index files; they are rebuilt from the segment at open.
         for path in [&idx_path, &tix_path] {
@@ -921,7 +932,8 @@ fn recover_segment_header(file: &mut File, seg_path: &Path, base_sequence: u64) 
 fn recover_segment(
     dir: &Path,
     base_sequence: u64,
-    index_interval_bytes: u64,
+    options: SegmentOptions,
+    is_last: bool,
 ) -> LogResult<Segment> {
     let (seg_path, idx_path, tix_path) = segment_paths(dir, base_sequence);
     let mut file = OpenOptions::new().read(true).write(true).open(&seg_path)?;
@@ -941,7 +953,7 @@ fn recover_segment(
     while offset < file_len {
         match read_next_record(&mut file) {
             Ok(Some((rec, consumed))) => {
-                if offset_index.is_empty() || bytes_since_index >= index_interval_bytes {
+                if offset_index.is_empty() || bytes_since_index >= options.index_interval_bytes {
                     offset_index.push(OffsetIndexEntry {
                         sequence: rec.sequence,
                         offset,
@@ -973,6 +985,20 @@ fn recover_segment(
             }
             Ok(None) => break,
             Err(LogError::Corruption(reason)) => {
+                // Only the end of the last segment can be an append cut short by a crash.
+                if !is_last || has_intact_record(&mut file, last_valid_offset, last_sequence)? {
+                    if !options.drop_damaged_records {
+                        return Err(LogError::Corruption(format!(
+                            "{} is damaged at byte {last_valid_offset} ({reason}) and events may \
+                             follow. Nothing was changed. Restore it from a copy, or set \
+                             CHASKI_DROP_DAMAGED_RECORDS=true to save a copy and drop the rest",
+                            seg_path.display()
+                        )));
+                    }
+                    let copy = seg_path.with_extension(format!("damaged-{last_valid_offset}"));
+                    fs::copy(&seg_path, &copy)?;
+                    error!(copy = %copy.display(), "dropping events after the damaged record");
+                }
                 warn!(
                     path = %seg_path.display(),
                     truncate_to = last_valid_offset,
@@ -1019,6 +1045,33 @@ fn recover_segment(
         offset_index,
         time_index,
     })
+}
+
+/// Whether a complete record newer than `after_sequence` starts anywhere past `from`.
+///
+/// Scans every byte, because damage can hide where the next record starts.
+fn has_intact_record(file: &mut File, from: u64, after_sequence: u64) -> LogResult<bool> {
+    let mut tail = Vec::new();
+    file.seek(SeekFrom::Start(from))?;
+    file.read_to_end(&mut tail)?;
+    for start in 1..tail.len().saturating_sub(8 + RECORD_META_LEN - 1) {
+        let frame = &tail[start..];
+        let body_len = read_u32_le(&frame[..4])? as usize;
+        if !(RECORD_META_LEN..=MAX_RECORD_BYTES).contains(&body_len) || frame.len() < 8 + body_len {
+            continue;
+        }
+        let body = &frame[8..8 + body_len];
+        let fields = [44, 48, 52].iter().try_fold(RECORD_META_LEN, |sum, &at| {
+            Ok::<_, LogError>(sum + read_u32_le(&body[at..at + 4])? as usize)
+        })?;
+        if fields == body_len
+            && read_u64_le(&body[12..20])? > after_sequence
+            && crc32fast::hash(body) == read_u32_le(&frame[4..8])?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn lookup_offset(index: &[OffsetIndexEntry], target_sequence: u64) -> u64 {
@@ -1293,6 +1346,68 @@ mod storage_failure_tests {
                 assert_eq!(log.next_sequence(), expected);
                 log.append_batch(1, expected, FsyncPolicy::Always, &records(&["b"]))?;
             }
+        }
+        Ok(())
+    }
+
+    type Damage = fn(&mut Vec<u8>, usize);
+
+    #[test]
+    fn only_a_tail_without_intact_records_is_truncated() -> LogResult<()> {
+        let frame = 64 + 1;
+        let header = SEGMENT_HEADER_LEN;
+        let second = header + frame;
+        // (name, change to the file, whether it opens and with which records)
+        let cases: [(&str, Damage, Option<&[&str]>); 5] = [
+            ("cut", |d, _| d.truncate(d.len() - 3), Some(&["a", "b"])),
+            (
+                "zeros after power loss",
+                |d, _| {
+                    let len = d.len();
+                    d[len - 65..].fill(0);
+                    d.extend([0; 200]);
+                },
+                Some(&["a", "b"]),
+            ),
+            (
+                "bad CRC at the end",
+                |d, _| *d.last_mut().unwrap_or(&mut 0) ^= 1,
+                Some(&["a", "b"]),
+            ),
+            ("bad CRC in the middle", |d, at| d[at + 64] ^= 1, None),
+            (
+                "partial append followed by events",
+                |d, at| {
+                    let garbage = d[at..at + 40].to_vec();
+                    d.splice(at..at, garbage);
+                },
+                None,
+            ),
+        ];
+        for (name, damage, expected) in cases {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("p");
+            let mut log = PartitionLog::open(path.clone(), SegmentOptions::default())?;
+            log.append_batch(1, 1, FsyncPolicy::Always, &records(&["a", "b", "c"]))?;
+            drop(log);
+            let (seg, _, _) = segment_paths(&path, 1);
+            let mut data = fs::read(&seg)?;
+            damage(&mut data, second);
+            fs::write(&seg, &data)?;
+            let opened = PartitionLog::open(path.clone(), SegmentOptions::default());
+            if let Some(expected) = expected {
+                assert_eq!(payloads(&opened?)?, expected, "{name}");
+                continue;
+            }
+            assert!(matches!(opened, Err(LogError::Corruption(_))), "{name}");
+            assert_eq!(fs::read(&seg)?, data, "{name}");
+            let options = SegmentOptions {
+                drop_damaged_records: true,
+                ..SegmentOptions::default()
+            };
+            assert_eq!(payloads(&PartitionLog::open(path, options)?)?, ["a"]);
+            let copy = seg.with_extension(format!("damaged-{second}"));
+            assert_eq!(fs::read(copy)?, data, "{name}");
         }
         Ok(())
     }

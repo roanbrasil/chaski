@@ -79,13 +79,17 @@ impl Writers {
                                         ..*receipt
                                     }
                                 })
-                                .map_err(|e| LogError::Io(std::io::Error::other(e.to_string())));
+                                .map_err(|e| match e {
+                                    LogError::Fenced => LogError::Fenced,
+                                    _ => e.capacity().map_or_else(
+                                        || LogError::Io(std::io::Error::other(e.to_string())),
+                                        LogError::Capacity,
+                                    ),
+                                });
                             let _ = reply.send(outcome);
                         }
-                        // An uncertain sync outcome fences the lane until restart.
-                        if result.is_err() {
-                            break;
-                        }
+                        // The log owns partition fencing. Other partitions on the
+                        // same lane must keep working after a failed batch.
                     }
                 })?;
             lanes.push(tx);

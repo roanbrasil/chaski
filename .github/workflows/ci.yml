@@ -70,11 +70,18 @@ jobs:
           python3 -m grpc_tools.protoc -I "$proto" --python_out="$bindings" --grpc_python_out="$bindings" "$proto/broker.proto"
           PYTHONPATH="$bindings" CHASKI_BIN=target/debug/chaski-server python3 tools/check_semantic_ack.py
           PYTHONPATH="$bindings" CHASKI_BIN=target/debug/chaski-server python3 tools/check_security_profile.py
+          PYTHONPATH="$bindings" CHASKI_BIN=target/debug/chaski-server python3 tools/check_storage_limits.py --grpc
           python3 tools/test_write_slo.py
       - name: Verify startup policy, enforcement lock and keys at rest
         run: CHASKI_BIN=target/debug/chaski-server python3 tools/check_closed_broker.py
       - name: Verify full-volume writes and restarts
         run: sudo CHASKI_BIN="$PWD/target/debug/chaski-server" unshare -m python3 tools/check_full_disk.py
+      - name: Check storage admission and partial-write recovery
+        if: runner.os == 'Linux'
+        env:
+          CHASKI_BIN: target/debug/chaski-server
+        run: |
+          python3 tools/check_partial_write.py
 
   msrv:
     name: MSRV Check (1.90)

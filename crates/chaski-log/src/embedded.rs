@@ -19,6 +19,7 @@ type PartitionKey = (StreamId, u32);
 /// Embedded Rust [`LogStore`] storing append-only segments under `<data_dir>/streams/`.
 pub struct EmbeddedLogStore {
     root_dir: PathBuf,
+    capacity: crate::capacity::Capacity,
     options: SegmentOptions,
     sequencer: Arc<dyn Sequencer>,
     partitions: RwLock<HashMap<PartitionKey, Arc<Mutex<PartitionLog>>>>,
@@ -42,7 +43,11 @@ impl EmbeddedLogStore {
     pub fn open(data_dir: impl AsRef<Path>) -> LogResult<Self> {
         Self::open_with_options(
             data_dir,
-            SegmentOptions::default(),
+            SegmentOptions {
+                drop_damaged_records: std::env::var("CHASKI_DROP_DAMAGED_RECORDS")
+                    .is_ok_and(|v| v == "true" || v == "1"),
+                ..SegmentOptions::default()
+            },
             Arc::new(LocalSequencer::new()),
         )
     }
@@ -60,6 +65,7 @@ impl EmbeddedLogStore {
         std::fs::create_dir_all(&root_dir)?;
         Ok(Self {
             root_dir,
+            capacity: crate::capacity::Capacity::load()?,
             options,
             sequencer,
             partitions: RwLock::new(HashMap::new()),
@@ -135,10 +141,23 @@ impl LogStore for EmbeddedLogStore {
         let handle = self.get_or_open_partition(stream, partition).await?;
         let mut log = handle.lock().await;
 
+        let _ticket = self.capacity.admit(&self.root_dir, stream, &batch)?;
+        let fsync = if self.capacity.force_sync() {
+            FsyncPolicy::Always
+        } else {
+            fsync
+        };
         let count = batch.len() as u64;
         let (raft_term, first_sequence) = self.sequencer.reserve(stream, partition, count);
         let last_ts = batch.last().map_or(0, |r| r.timestamp_ns);
-        let last_sequence = log.append_batch(raft_term, first_sequence, fsync, &batch)?;
+        let last_sequence = log
+            .append_batch(raft_term, first_sequence, fsync, &batch)
+            .inspect_err(|err| {
+                if !matches!(err, crate::LogError::Fenced) {
+                    self.sequencer
+                        .cancel(stream, partition, first_sequence, count);
+                }
+            })?;
 
         Ok(AppendReceipt {
             partition,

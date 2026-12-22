@@ -60,14 +60,15 @@ def exercise_full_disk(container, api):
         try:
             api(path, event)
         except urllib.error.HTTPError as exc:
-            if exc.code not in (500, 503, 507):
+            if exc.code != 507 or exc.headers.get("Retry-After") != "5":
                 raise
             print("Full volume refused publish with HTTP", exc.code, flush=True)
         else:
             raise RuntimeError("Unexpected successful publish on exhausted storage")
     finally:
         docker("exec", container, "rm", "-f", filler)
-    api(path, event)
+    if api(path, event)["sequence"] != 2:
+        raise RuntimeError("Rejected append consumed a sequence")
     try:
         rows = api(path)["events"]
     except urllib.error.HTTPError as exc:
