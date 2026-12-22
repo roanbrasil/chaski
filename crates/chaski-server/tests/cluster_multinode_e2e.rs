@@ -37,18 +37,21 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
         node_id: 1,
         peers: BTreeMap::from([(2, String::new()), (3, String::new())]),
         auto_elect_standalone: false,
+        auto_elect: false,
         shared_secret: None,
     };
     let c2 = ClusterConfig {
         node_id: 2,
         peers: BTreeMap::from([(1, String::new()), (3, String::new())]),
         auto_elect_standalone: false,
+        auto_elect: false,
         shared_secret: None,
     };
     let c3 = ClusterConfig {
         node_id: 3,
         peers: BTreeMap::from([(1, String::new()), (2, String::new())]),
         auto_elect_standalone: false,
+        auto_elect: false,
         shared_secret: None,
     };
 
@@ -426,6 +429,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
         node_id,
         peers: BTreeMap::from([(peers[0], String::new()), (peers[1], String::new())]),
         auto_elect_standalone: false,
+        auto_elect: false,
         shared_secret: Some(raft_secret.clone()),
     };
 

@@ -56,6 +56,14 @@ pub struct ClusterConfig {
     /// Falls back to `CHASKI_RAFT_SHARED_SECRET` when `None`.
     #[serde(default)]
     pub shared_secret: Option<String>,
+    /// Quorum mode only: run the background driver that heartbeats and elects a leader after a
+    /// silence. Set to `false` to elect by hand through `/admin/v1/cluster/elect`.
+    #[serde(default = "default_auto_elect")]
+    pub auto_elect: bool,
+}
+
+const fn default_auto_elect() -> bool {
+    true
 }
 
 impl ClusterConfig {
@@ -67,6 +75,7 @@ impl ClusterConfig {
             peers: BTreeMap::new(),
             auto_elect_standalone: true,
             shared_secret: None,
+            auto_elect: true,
         }
     }
 
@@ -74,6 +83,7 @@ impl ClusterConfig {
     /// - `CHASKI_CLUSTER_NODE_ID` (default `1`)
     /// - `CHASKI_CLUSTER_PEERS` (comma-separated `id=http://host:port` pairs)
     /// - `CHASKI_RAFT_SHARED_SECRET` (optional internal Raft token)
+    /// - `CHASKI_CLUSTER_AUTO_ELECT` (quorum mode; `false`, `0` or `no` disables the election driver)
     ///
     /// # Errors
     /// Returns an error if `CHASKI_CLUSTER_NODE_ID` or `CHASKI_CLUSTER_PEERS` is malformed.
@@ -111,6 +121,9 @@ impl ClusterConfig {
             peers,
             auto_elect_standalone,
             shared_secret: raft_shared_secret_from_env(),
+            auto_elect: !std::env::var("CHASKI_CLUSTER_AUTO_ELECT").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no")
+            }),
         })
     }
 }

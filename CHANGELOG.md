@@ -5,6 +5,21 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Raft quorum engine (`chaski-log`, `chaski-core`, `chaski-server`)**
+  - Parallel fan-out with commit at quorum, group commit of proposals, apply-time deduplication (`DedupKey`), a leader no-op that commits inherited entries, and `RaftNode::resign()`.
+  - `Broker::open_quorum` replicates stream definitions (with their original `stream_id`) and idempotency receipts through an `ApplyHook`. `Broker::create_stream_replicated` returns after a majority holds the stream.
+  - The quorum server now elects a leader and heartbeats on its own. Set `CHASKI_CLUSTER_AUTO_ELECT=false` (or `ClusterConfig::auto_elect = false`) to elect by hand through `/admin/v1/cluster/elect`.
+
+### Changed
+- A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
+- Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
+
+### Not yet replicated
+- Offsets, ACKs, permissions, schemas and audit state; snapshots are not transferable between nodes.
+
 ## [1.3.0] - 2026-12-15
 
 ### Added

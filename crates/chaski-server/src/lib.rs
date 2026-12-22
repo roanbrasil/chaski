@@ -287,6 +287,11 @@ where
         false,
         &config.data_dir.join("security.redb"),
     )?);
+    // In quorum mode no operator calls an election: the node elects and heartbeats on its own.
+    let quorum_driver = replicated
+        .as_ref()
+        .filter(|_| cluster.auto_elect)
+        .map(|(node, _)| node.spawn_driver());
     let (raft_node, raft_transport) = if let Some(pair) = replicated {
         pair
     } else {
@@ -546,6 +551,9 @@ where
         };
 
         let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
+        if let Some(driver) = quorum_driver {
+            driver.abort();
+        }
         let _ = chaskidb.checkpoint_hnsw().await;
         broker_for_task.flush().await?;
         grpc_res?;
