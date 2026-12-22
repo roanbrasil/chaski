@@ -129,7 +129,14 @@ pub async fn run_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let running = spawn_server(config, shutdown).await?;
+    let cluster = ClusterConfig::from_env()?;
+    let quorum = std::env::var("CHASKI_CLUSTER_QUORUM")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let running = if quorum {
+        spawn_quorum_server(config, cluster, shutdown).await?
+    } else {
+        spawn_server_with_cluster(config, cluster, shutdown).await?
+    };
     running.handle.await?
 }
 
@@ -189,13 +196,18 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let credential = security_profile::credential(&config)?;
+    let cluster_shared_secret = cluster.shared_secret.clone();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
             "quorum requires dedicated storage and remote peers only"
         );
-        let transport = Arc::new(HttpRaftTransport::new(cluster.peers.clone()));
+        let transport = Arc::new(HttpRaftTransport::new_with_auth(
+            cluster.peers.clone(),
+            cluster_shared_secret.clone(),
+            credential.clone(),
+        ));
         let (broker, node) = Broker::open_quorum(
             &config.data_dir,
             cluster.node_id,
@@ -213,8 +225,12 @@ where
     configure_ingress(&broker)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access =
-        stream_access::Access::load(&config.data_dir, &broker, &schema_registry, credential)?;
+    let access = stream_access::Access::load(
+        &config.data_dir,
+        &broker,
+        &schema_registry,
+        credential.clone(),
+    )?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
@@ -292,7 +308,11 @@ where
             (node, None)
         } else {
             let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
-            let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
+            let transport = Arc::new(HttpRaftTransport::new_with_auth(
+                cluster.peers,
+                cluster_shared_secret.clone(),
+                credential,
+            ));
             let node = Arc::new(
                 RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
                     .recover(&config.data_dir.join("raft"))
@@ -462,11 +482,13 @@ where
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
         ))
-        .merge(auth_http::build_auth_router(sec_for_task))
+        .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
         .merge(cluster_http::build_cluster_router(
             raft_for_task,
             raft_transport_for_task,
             local_http_url,
+            sec_for_task,
+            cluster_shared_secret,
         ))
         .merge(scheduler_http::build_scheduler_router(sched_for_task))
         .merge(memory_http::build_memory_router(

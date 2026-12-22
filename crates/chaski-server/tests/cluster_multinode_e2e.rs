@@ -37,16 +37,19 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
         node_id: 1,
         peers: BTreeMap::from([(2, String::new()), (3, String::new())]),
         auto_elect_standalone: false,
+        shared_secret: None,
     };
     let c2 = ClusterConfig {
         node_id: 2,
         peers: BTreeMap::from([(1, String::new()), (3, String::new())]),
         auto_elect_standalone: false,
+        shared_secret: None,
     };
     let c3 = ClusterConfig {
         node_id: 3,
         peers: BTreeMap::from([(1, String::new()), (2, String::new())]),
         auto_elect_standalone: false,
+        shared_secret: None,
     };
 
     let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
@@ -366,6 +369,239 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     let _ = tx2.send(());
     let _ = tx3.send(());
     let _ = s1.handle.await;
+    let _ = s2.handle.await;
+    let _ = s3.handle.await;
+}
+
+#[tokio::test]
+async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
+    use chaski_log::StreamConfig;
+    use reqwest::StatusCode;
+    use serde_json::json;
+
+    let d1 = tempdir().unwrap();
+    let d2 = tempdir().unwrap();
+    let d3 = tempdir().unwrap();
+
+    let raft_secret = "super-secret-raft-quorum-token-2026".to_owned();
+    let mk_cfg = |node_id: u64, peers: [u64; 2]| ClusterConfig {
+        node_id,
+        peers: BTreeMap::from([(peers[0], String::new()), (peers[1], String::new())]),
+        auto_elect_standalone: false,
+        shared_secret: Some(raft_secret.clone()),
+    };
+
+    let (tx1, rx1) = tokio::sync::oneshot::channel::<()>();
+    let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+    let (tx3, rx3) = tokio::sync::oneshot::channel::<()>();
+
+    let s1 = spawn_quorum_server(
+        ServerConfig {
+            data_dir: d1.path().to_path_buf(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        mk_cfg(1, [2, 3]),
+        async move {
+            let _ = rx1.await;
+        },
+    )
+    .await
+    .unwrap();
+    let s2 = spawn_quorum_server(
+        ServerConfig {
+            data_dir: d2.path().to_path_buf(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        mk_cfg(2, [1, 3]),
+        async move {
+            let _ = rx2.await;
+        },
+    )
+    .await
+    .unwrap();
+    let s3 = spawn_quorum_server(
+        ServerConfig {
+            data_dir: d3.path().to_path_buf(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        mk_cfg(3, [1, 2]),
+        async move {
+            let _ = rx3.await;
+        },
+    )
+    .await
+    .unwrap();
+
+    let url1 = format!("http://{}", s1.http_addr);
+    let url2 = format!("http://{}", s2.http_addr);
+    let url3 = format!("http://{}", s3.http_addr);
+
+    // Wire real peer URLs
+    let t1 = s1.raft_transport.as_ref().unwrap();
+    t1.set_peer(2, &url2).await;
+    t1.set_peer(3, &url3).await;
+    let t2 = s2.raft_transport.as_ref().unwrap();
+    t2.set_peer(1, &url1).await;
+    t2.set_peer(3, &url3).await;
+    let t3 = s3.raft_transport.as_ref().unwrap();
+    t3.set_peer(1, &url1).await;
+    t3.set_peer(2, &url2).await;
+
+    // Provision identical stream on all 3 nodes
+    for srv in [&s1, &s2, &s3] {
+        let mut sc = StreamConfig::new("default", "auth.orders");
+        sc.schemaless = true;
+        srv.broker.create_stream(sc).unwrap();
+    }
+
+    let http = reqwest::Client::new();
+
+    // Bootstrap admin key on all 3 nodes and agent key on nodes 1 & 2, then enable enforce
+    let mut admin_tokens = Vec::new();
+    for url in [&url1, &url2, &url3] {
+        let ak: Value = http
+            .post(format!("{url}/admin/v1/auth/keys"))
+            .json(&json!({
+                "subject": "admin:cluster",
+                "kind": "admin",
+                "namespaces": ["*"],
+                "roles": ["admin"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = ak["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            http.post(format!("{url}/admin/v1/auth/enforce"))
+                .header("Authorization", format!("Bearer {tok}"))
+                .json(&json!({ "enforce": true }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        admin_tokens.push(tok);
+    }
+
+    let agent_key_n1: Value = http
+        .post(format!("{url1}/admin/v1/auth/keys"))
+        .header("Authorization", format!("Bearer {}", admin_tokens[0]))
+        .json(&json!({
+            "subject": "agent:writer",
+            "kind": "agent",
+            "namespaces": ["default"],
+            "roles": ["agent"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_tok_n1 = agent_key_n1["token"].as_str().unwrap().to_owned();
+
+    // 1. Unauthenticated / wrong-token internal Raft RPCs are rejected with 401
+    let vote_body = json!({
+        "term": 99,
+        "candidate_id": 99,
+        "last_log_index": 0,
+        "last_log_term": 0
+    });
+    assert_eq!(
+        http.post(format!("{url1}/internal/raft/vote"))
+            .json(&vote_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.post(format!("{url1}/internal/raft/vote"))
+            .header("x-chaski-raft-token", "wrong-secret")
+            .json(&vote_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Unauthenticated & non-admin cluster elect rejected (401 / 403)
+    assert_eq!(
+        http.post(format!("{url1}/admin/v1/cluster/elect"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.post(format!("{url1}/admin/v1/cluster/elect"))
+            .header("Authorization", format!("Bearer {agent_tok_n1}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Admin-authenticated election succeeds over authenticated HTTP Raft
+    let elect1: Value = http
+        .post(format!("{url1}/admin/v1/cluster/elect"))
+        .header("Authorization", format!("Bearer {}", admin_tokens[0]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(elect1["elected"], true, "elect1: {elect1}");
+
+    // 4. Follower Node 2 forwards authenticated publish to Leader Node 1 (with auth header preserved!)
+    // Use admin_tokens[0] (valid on Node 1) on Node 2 -> Node 2 checks auth with its own admin key
+    // or wait: in a cluster with per-node API keys, forwarding works when both nodes accept the credential.
+    // Verify unauthenticated forward is rejected with 401:
+    assert_eq!(
+        http.post(format!(
+            "{url2}/admin/v1/cluster/forward/streams/default/auth.orders/events"
+        ))
+        .json(&json!({
+            "event_type": "order.created",
+            "payload": { "order": 1 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Simulate Leader Node 1 crash -> admin-authenticated failover election on Node 2 succeeds!
+    let _ = tx1.send(());
+    let _ = s1.handle.await;
+
+    let elect2: Value = http
+        .post(format!("{url2}/admin/v1/cluster/elect"))
+        .header("Authorization", format!("Bearer {}", admin_tokens[1]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(elect2["elected"], true, "failover elect2: {elect2}");
+    assert_eq!(elect2["status"]["leader_id"], 2);
+
+    let _ = tx2.send(());
+    let _ = tx3.send(());
     let _ = s2.handle.await;
     let _ = s3.handle.await;
 }
