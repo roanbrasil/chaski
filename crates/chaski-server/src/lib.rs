@@ -25,6 +25,7 @@ pub mod mcp_http;
 pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
+mod openapi_ops;
 pub mod pipes_http;
 mod pricing_http;
 pub mod prompts_http;

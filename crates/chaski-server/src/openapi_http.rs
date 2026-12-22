@@ -161,20 +161,6 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
-            "/contracts",
-            "get",
-            "Schema Registry & CDC",
-            "List Consumer-Driven Contracts (CDC)",
-            "200",
-        ),
-        (
-            "/contracts",
-            "post",
-            "Schema Registry & CDC",
-            "Register Consumer-Driven Contract",
-            "201",
-        ),
-        (
             "/admin/v1/agents",
             "get",
             "Agents, Tasks & HITL",
@@ -1218,7 +1204,7 @@ async fn openapi_spec() -> Json<Value> {
             "202",
         ),
     ];
-    for (p, m, tag, summary, status) in ops {
+    for &(p, m, tag, summary, status) in ops.iter().chain(crate::openapi_ops::OPERATIONS) {
         add_op(&mut paths, p, m, tag, summary, status);
     }
 
