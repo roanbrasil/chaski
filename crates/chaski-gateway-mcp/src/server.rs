@@ -1296,7 +1296,8 @@ impl McpGateway {
             .and_then(|v| usize::try_from(v).ok())
             .map_or(50, |v| v.clamp(1, 200));
         let event_type_filter = obj
-            .get("event_type_filter")
+            .get("eventTypeFilter")
+            .or_else(|| obj.get("event_type_filter"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
