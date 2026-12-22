@@ -68,6 +68,8 @@ jobs:
           proto=crates/chaski-proto/proto/chaski/v1
           python3 -m grpc_tools.protoc -I "$proto" --python_out="$bindings" --grpc_python_out="$bindings" "$proto/broker.proto"
           PYTHONPATH="$bindings" CHASKI_BIN=target/debug/chaski-server python3 tools/check_semantic_ack.py
+          PYTHONPATH="$bindings" CHASKI_BIN=target/debug/chaski-server python3 tools/check_security_profile.py
+          python3 tools/test_write_slo.py
 
   msrv:
     name: MSRV Check (1.90)
@@ -123,4 +125,5 @@ jobs:
       - name: Build Web Console & type-check TypeScript SDK
         run: |
           cd web && npm ci && npm run build
+          npm audit --audit-level=high
           ./node_modules/.bin/tsc -p ../sdks/typescript/tsconfig.json --noEmit

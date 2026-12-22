@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env,
     sync::{Arc, RwLock},
 };
 use subtle::ConstantTimeEq;
@@ -122,14 +121,15 @@ impl Access {
         dir: &std::path::Path,
         broker: &Arc<Broker>,
         schemas: &Arc<SchemaRegistry>,
+        credential: Option<String>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
         let path = dir.join("stream-access.redb");
-        let token = match env::var("CHASKI_STREAM_ADMIN_TOKEN") {
-            Err(env::VarError::NotPresent) if !path.try_exists()? => return Ok(None),
-            Ok(token) if token.len() >= 32 && token.bytes().all(|x| x.is_ascii_graphic()) => token,
-            _ => anyhow::bail!(
-                "protected deployment requires CHASKI_STREAM_ADMIN_TOKEN (at least 32 visible ASCII characters)"
-            ),
+        let Some(token) = credential else {
+            anyhow::ensure!(
+                !path.try_exists()?,
+                "protected deployment requires an administrator credential"
+            );
+            return Ok(None);
         };
         let existed = path.try_exists()?;
         let store = SecurityStore::open(&path).map_err(anyhow::Error::msg)?;
@@ -195,8 +195,12 @@ impl Access {
     }
 }
 fn grpc_token<T>(req: &tonic::Request<T>) -> Result<&str, Status> {
-    req.metadata()
-        .get("authorization")
+    let mut values = req.metadata().get_all("authorization").iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Status::unauthenticated("single bearer credential required"));
+    }
+    first
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .ok_or_else(|| Status::unauthenticated("bearer token required"))
@@ -227,9 +231,10 @@ pub(crate) async fn authorize(
     if matches!(path, "/healthz" | "/readyz") {
         return next.run(request).await;
     }
-    let Some(token) = request
-        .headers()
-        .get("authorization")
+    let mut values = request.headers().get_all("authorization").iter();
+    let Some(token) = values
+        .next()
+        .filter(|_| values.next().is_none())
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
     else {
@@ -252,7 +257,12 @@ pub(crate) async fn authorize(
     } else if !access.admin(token) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 async fn issue(

@@ -77,6 +77,7 @@ nav:
       - Cache semântico e roteamento (PT-BR): guides/semantic-engine.md
       - Agentic & EIP Patterns: guides/agentic-patterns.md
       - Zero-Trust Security & Privacy: guides/security.md
+      - Production controls and research evidence: guides/enterprise-readiness.md
       - Framework Adapters: guides/framework-adapters.md
       - Embedded Web Console: guides/web-console.md
   - Diagrams Gallery: diagrams.md

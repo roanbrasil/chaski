@@ -20,6 +20,8 @@
 
 [Architecture diagrams and integration boundaries](AGENT_ARCHITECTURE.md) · [Live Docs & Diagrams Gallery](https://chaski.daath.ai/)
 
+[Security and deployment controls](SECURITY.md) · [Production acceptance criteria and research evidence](docs/guides/enterprise-readiness.md)
+
 ## Why Chaski?
 
 Traditional message brokers (Kafka, NATS, RabbitMQ) were built for deterministic microservices — not for autonomous, probabilistic AI agents. Building production multi-agent systems usually forces teams to stitch together **7+ separate services**: a broker, a schema registry, a vector database, a knowledge graph, a semantic cache, an MCP proxy, and custom guardrails.

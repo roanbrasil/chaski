@@ -1,0 +1,75 @@
+"""Score scheduled publication attempts, including refused and failed requests."""
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+
+
+def score(rows, expected, deadline_ms, required):
+    if (
+        expected < 1
+        or not 0 < required <= 1
+        or not (math.isfinite(deadline_ms) and deadline_ms > 0)
+    ):
+        raise ValueError("invalid SLO parameters")
+    arrivals = set()
+    sequences = set()
+    timely = refused = 0
+    times = []
+    for row in rows:
+        i, status, seq = (int(row[k]) for k in ("arrival", "status", "sequence"))
+        elapsed = float(row["total_ms"])
+        lag = float(row["dispatch_lag_ms"])
+        if (
+            i in arrivals
+            or not 0 <= i < expected
+            or not math.isfinite(elapsed)
+            or not 0 <= lag <= elapsed
+        ):
+            raise ValueError("invalid arrival or timing")
+        arrivals.add(i)
+        if status == 202:
+            if seq in sequences or seq < 1:
+                raise ValueError("invalid producer sequence")
+            sequences.add(seq)
+            times.append(elapsed)
+            timely += int(elapsed <= deadline_ms)
+        elif seq != 0:
+            raise ValueError("failed request with success sequence")
+        elif status == 429:
+            refused += 1
+    if len(arrivals) != expected or max(sequences, default=0) != len(sequences):
+        raise ValueError("incomplete trace or gap in accepted sequences")
+    times.sort()
+    return {
+        "offered": expected,
+        "accepted": len(times),
+        "refused": refused,
+        "errors": expected - len(times) - refused,
+        "timely": timely,
+        "fraction": timely / expected,
+        "deadline_ms": deadline_ms,
+        "required": required,
+        "p99_accepted_ms": times[math.ceil(0.99 * len(times)) - 1] if times else None,
+        "pass": timely / expected >= required,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("traces", type=Path, nargs="+")
+    parser.add_argument("--expected", type=int, required=True)
+    parser.add_argument("--deadline-ms", type=float, required=True)
+    parser.add_argument("--required", type=float, required=True)
+    args = parser.parse_args()
+    passed = True
+    for path in args.traces:
+        with path.open(newline="") as f:
+            result = score(
+                csv.DictReader(f), args.expected, args.deadline_ms, args.required
+            )
+        print(json.dumps({"trace": path.name, **result}))
+        passed &= result["pass"]
+    raise SystemExit(0 if passed else 1)
