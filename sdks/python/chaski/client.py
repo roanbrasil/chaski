@@ -1401,3 +1401,62 @@ class ChaskiClient:
 
     def evaluate_sandbox_tool(self, req: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/admin/v1/auth/sandbox/evaluate", req)
+
+    # --- Agentic Commerce Broker (Mandates, Co-Signed Agreements & Evidence Bundles) ---
+
+    def verify_commerce_mandate(self, mandate: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/commerce/mandates/verify", {"mandate": mandate})
+
+    def verify_commerce_agreement(
+        self,
+        mandate: dict[str, Any],
+        agreement: dict[str, Any],
+        buyer_public_key_b64: str,
+        seller_public_key_b64: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/commerce/agreements/verify",
+            {
+                "mandate": mandate,
+                "agreement": agreement,
+                "buyer_public_key_b64": buyer_public_key_b64,
+                "seller_public_key_b64": seller_public_key_b64,
+            },
+        )
+
+    def build_commerce_evidence(
+        self,
+        mandate: dict[str, Any],
+        agreement: dict[str, Any],
+        buyer_public_key_b64: str,
+        seller_public_key_b64: str,
+        rail_receipt: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/commerce/evidence/build",
+            {
+                "mandate": mandate,
+                "agreement": agreement,
+                "buyer_public_key_b64": buyer_public_key_b64,
+                "seller_public_key_b64": seller_public_key_b64,
+                "rail_receipt": rail_receipt,
+            },
+        )
+
+    def verify_commerce_evidence(
+        self,
+        bundle: dict[str, Any],
+        buyer_public_key_b64: str,
+        seller_public_key_b64: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/commerce/evidence/verify",
+            {
+                "bundle": bundle,
+                "buyer_public_key_b64": buyer_public_key_b64,
+                "seller_public_key_b64": seller_public_key_b64,
+            },
+        )
