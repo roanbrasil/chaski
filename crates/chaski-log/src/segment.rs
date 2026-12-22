@@ -85,6 +85,8 @@ pub struct PartitionLog {
     options: SegmentOptions,
     segments: Vec<Segment>,
     active_file: Option<File>,
+    /// Open handles of the active segment's index files, `None` if one could not be opened.
+    active_index: Option<(File, File)>,
     next_sequence: u64,
     dirty_since_sync: bool,
     /// The active file may hold bytes past `size_bytes` left by a failed append.
@@ -157,11 +159,14 @@ impl PartitionLog {
             None
         };
 
+        let active_index = segments.last().and_then(open_index_files);
+
         Ok(Self {
             dir,
             options,
             segments,
             active_file,
+            active_index,
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
             torn: false,
@@ -297,8 +302,9 @@ impl PartitionLog {
         // The records are stored. Index files are rebuilt from the segment at open, so failing to
         // extend them must not report the append as failed.
         if !new_offset_entries.is_empty()
-            && let Err(err) = append_offset_index(&seg.idx_path, &new_offset_entries)
-                .and_then(|()| append_time_index(&seg.tix_path, &new_time_entries))
+            && let Some((offsets, times)) = self.active_index.as_mut()
+            && let Err(err) = append_offset_index(offsets, &new_offset_entries)
+                .and_then(|()| append_time_index(times, &new_time_entries))
         {
             warn!(path = %seg.idx_path.display(), %err, "could not extend segment index files");
         }
@@ -696,6 +702,7 @@ impl PartitionLog {
             time_index: Vec::new(),
         };
 
+        self.active_index = open_index_files(&seg);
         self.segments.push(seg);
         self.active_file = Some(file);
         Ok(())
@@ -722,6 +729,18 @@ fn segment_paths(dir: &Path, base_sequence: u64) -> (PathBuf, PathBuf, PathBuf) 
         dir.join(format!("{stem}.idx")),
         dir.join(format!("{stem}.tix")),
     )
+}
+
+/// Opens both index files for appending, so that extending them costs no open and close.
+fn open_index_files(seg: &Segment) -> Option<(File, File)> {
+    let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
+    match open(&seg.idx_path).and_then(|offsets| Ok((offsets, open(&seg.tix_path)?))) {
+        Ok(files) => Some(files),
+        Err(err) => {
+            warn!(path = %seg.idx_path.display(), %err, "could not open segment index files");
+            None
+        }
+    }
 }
 
 fn remove_segment_files(seg: &Segment) -> LogResult<()> {
@@ -1148,8 +1167,7 @@ fn lookup_sequence_by_time(index: &[TimeIndexEntry], target_ts_ns: i64) -> u64 {
     }
 }
 
-fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn append_offset_index(file: &mut File, entries: &[OffsetIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.sequence.to_le_bytes());
@@ -1159,8 +1177,7 @@ fn append_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<(
     Ok(())
 }
 
-fn append_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn append_time_index(file: &mut File, entries: &[TimeIndexEntry]) -> LogResult<()> {
     let mut buf = Vec::with_capacity(entries.len() * 16);
     for e in entries {
         buf.extend_from_slice(&e.timestamp_ns.to_le_bytes());

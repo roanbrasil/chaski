@@ -51,7 +51,7 @@ pub(crate) fn check_exposure(
     protected: bool,
     http_addr: SocketAddr,
 ) -> anyhow::Result<()> {
-    let secret = raft_shared_secret_from_env();
+    let secret = cluster.secret();
     anyhow::ensure!(
         secret.as_ref().is_none_or(|s| s.len() >= 32),
         "CHASKI_RAFT_SHARED_SECRET requires at least 32 characters"
@@ -71,7 +71,7 @@ pub(crate) fn check_exposure(
 }
 
 /// Cluster topology configuration for multi-node HTTP Raft deployments.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClusterConfig {
     /// Local Raft node ID (default `1`).
     pub node_id: NodeId,
@@ -79,6 +79,23 @@ pub struct ClusterConfig {
     pub peers: BTreeMap<NodeId, String>,
     /// If `true` and `peers` is empty, immediately self-elect on startup.
     pub auto_elect_standalone: bool,
+    /// Secret peers must present on `/internal/raft/*`. Defaults to `CHASKI_RAFT_SHARED_SECRET`.
+    #[serde(default, skip_serializing)]
+    pub shared_secret: Option<String>,
+}
+
+impl std::fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterConfig")
+            .field("node_id", &self.node_id)
+            .field("peers", &self.peers)
+            .field("auto_elect_standalone", &self.auto_elect_standalone)
+            .field(
+                "shared_secret",
+                &self.shared_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 impl ClusterConfig {
@@ -89,7 +106,63 @@ impl ClusterConfig {
             node_id: 1,
             peers: BTreeMap::new(),
             auto_elect_standalone: true,
+            shared_secret: None,
         }
+    }
+
+    /// Reads `CHASKI_CLUSTER_NODE_ID` (default `1`) and `CHASKI_CLUSTER_PEERS`
+    /// (`2=http://host:port,3=...`). Without peers the node runs standalone.
+    ///
+    /// # Errors
+    /// Returns an error if either variable is malformed.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let read = |name: &str| std::env::var(name).unwrap_or_default();
+        Self::parse(
+            &read("CHASKI_CLUSTER_NODE_ID"),
+            &read("CHASKI_CLUSTER_PEERS"),
+        )
+    }
+
+    fn parse(node_id: &str, peers: &str) -> anyhow::Result<Self> {
+        let node_id = match node_id.trim() {
+            "" => 1,
+            id => id
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid CHASKI_CLUSTER_NODE_ID '{id}'"))?,
+        };
+        let mut urls = BTreeMap::new();
+        for entry in peers.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let peer = entry.split_once('=').and_then(|(id, url)| {
+                let url = reqwest::Url::parse(url.trim()).ok()?;
+                let usable = matches!(url.scheme(), "http" | "https") && url.has_host();
+                let id: NodeId = id.trim().parse().ok()?;
+                usable.then(|| (id, url.as_str().trim_end_matches('/').to_owned()))
+            });
+            // The entry may carry credentials, so the message leaves it out.
+            let (id, url) = peer.ok_or_else(|| {
+                anyhow::anyhow!("CHASKI_CLUSTER_PEERS needs entries like 2=http://host:port")
+            })?;
+            // Every node may be given the same list, itself included.
+            if id != node_id {
+                anyhow::ensure!(
+                    urls.insert(id, url).is_none(),
+                    "CHASKI_CLUSTER_PEERS lists node {id} twice"
+                );
+            }
+        }
+        Ok(Self {
+            node_id,
+            auto_elect_standalone: urls.is_empty(),
+            peers: urls,
+            shared_secret: None,
+        })
+    }
+
+    /// The configured peer secret, or the one from the environment.
+    pub(crate) fn secret(&self) -> Option<String> {
+        self.shared_secret
+            .clone()
+            .or_else(raft_shared_secret_from_env)
     }
 }
 
@@ -111,6 +184,12 @@ impl HttpRaftTransport {
     /// Creates an [`HttpRaftTransport`] initialized with `peers` (`NodeId -> base_url`).
     #[must_use]
     pub fn new(peers: BTreeMap<NodeId, String>) -> Self {
+        Self::with_secret(peers, raft_shared_secret_from_env())
+    }
+
+    /// As [`Self::new`], with an explicit peer secret.
+    #[must_use]
+    pub fn with_secret(peers: BTreeMap<NodeId, String>, shared_secret: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
@@ -120,7 +199,7 @@ impl HttpRaftTransport {
         Self {
             peers: RwLock::new(peers.into_iter().collect()),
             client,
-            shared_secret: raft_shared_secret_from_env(),
+            shared_secret,
         }
     }
 
@@ -213,6 +292,7 @@ pub fn build_cluster_router(
     raft: Arc<RaftNode>,
     transport: Option<Arc<HttpRaftTransport>>,
     local_http_url: String,
+    shared_secret: Option<String>,
 ) -> Router {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -226,7 +306,7 @@ pub fn build_cluster_router(
         transport,
         local_http_url,
         client,
-        shared_secret: raft_shared_secret_from_env(),
+        shared_secret,
     };
 
     Router::new()
@@ -376,4 +456,40 @@ async fn handle_append(
     }
     let resp = state.raft.handle_append_entries(req).await;
     Json(serde_json::to_value(resp).unwrap_or_default()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_settings_come_from_the_environment_values() {
+        let alone = ClusterConfig::parse("", "").unwrap();
+        assert!(alone.node_id == 1 && alone.peers.is_empty() && alone.auto_elect_standalone);
+
+        let list = "1=http://a:1, 2=http://b:2/ ,3=https://c";
+        let node = ClusterConfig::parse("2", list).unwrap();
+        assert!(!node.auto_elect_standalone);
+        let peers: Vec<_> = node.peers.into_iter().collect();
+        assert_eq!(peers, [(1, "http://a:1".into()), (3, "https://c".into())]);
+
+        for (id, peers) in [
+            ("x", ""),
+            ("1", "2"),
+            ("1", "2="),
+            ("1", "2=b:2"),
+            ("1", "y=http://b"),
+            ("1", "2=http://b,2=http://c"),
+        ] {
+            assert!(ClusterConfig::parse(id, peers).is_err(), "{id} {peers}");
+        }
+    }
+
+    #[test]
+    fn the_peer_secret_is_never_printed() {
+        let mut config = ClusterConfig::standalone();
+        config.shared_secret = Some("hidden-value".into());
+        let shown = format!("{config:?}{}", serde_json::to_string(&config).unwrap());
+        assert!(!shown.contains("hidden-value"), "{shown}");
+    }
 }

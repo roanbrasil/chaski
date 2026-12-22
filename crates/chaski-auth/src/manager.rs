@@ -186,6 +186,13 @@ impl SecurityManager {
         })
     }
 
+    /// Durable store behind this manager, so tests can make its writes fail.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<SecurityStore>> {
+        self.store.clone()
+    }
+
     /// Returns the shared Policy-as-Code Least-Privilege Tool Sandbox engine.
     #[must_use]
     pub fn sandbox(&self) -> Arc<ToolSandboxEngine> {

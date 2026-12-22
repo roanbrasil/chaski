@@ -796,8 +796,18 @@ impl McpGateway {
     ) -> McpResult<Value> {
         let params = params
             .ok_or_else(|| McpError::InvalidParams("missing tools/call params".to_owned()))?;
-        let mut call: ToolCallParams = serde_json::from_value(params)
-            .map_err(|e| McpError::InvalidParams(format!("invalid tools/call params: {e}")))?;
+        let obj = params
+            .as_object()
+            .ok_or_else(|| McpError::InvalidParams("tools/call params must be an object".into()))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(|| McpError::InvalidParams("invalid or missing tool name".to_owned()))?
+            .to_owned();
+        let arguments = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let mut call = ToolCallParams { name, arguments };
 
         let started = Instant::now();
         self.total_tool_calls.fetch_add(1, Ordering::Relaxed);

@@ -131,7 +131,17 @@ pub async fn run_server<F>(config: ServerConfig, shutdown: F) -> anyhow::Result<
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let running = spawn_server(config, shutdown).await?;
+    let cluster = ClusterConfig::from_env()?;
+    let quorum = match std::env::var("CHASKI_CLUSTER_QUORUM").as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("CHASKI_CLUSTER_QUORUM must be true or false"),
+    };
+    let running = if quorum {
+        spawn_quorum_server(config, cluster, shutdown).await?
+    } else {
+        spawn_server_with_cluster(config, cluster, shutdown).await?
+    };
     running.handle.await?
 }
 
@@ -191,13 +201,17 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let credential = security_profile::credential(&config)?;
+    let raft_secret = cluster.secret();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
             "quorum requires dedicated storage and remote peers only"
         );
-        let transport = Arc::new(HttpRaftTransport::new(cluster.peers.clone()));
+        let transport = Arc::new(HttpRaftTransport::with_secret(
+            cluster.peers.clone(),
+            raft_secret.clone(),
+        ));
         let (broker, node) = Broker::open_quorum(
             &config.data_dir,
             cluster.node_id,
@@ -212,7 +226,7 @@ where
             None,
         )
     };
-    configure_ingress(&broker)?;
+    configure_ingress(&broker, replicate)?;
     let governance = schema_governance::Governance::load(&broker)?;
     let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access =
@@ -307,7 +321,10 @@ where
             (node, None)
         } else {
             let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
-            let transport = Arc::new(HttpRaftTransport::new(cluster.peers));
+            let transport = Arc::new(HttpRaftTransport::with_secret(
+                cluster.peers,
+                raft_secret.clone(),
+            ));
             let node = Arc::new(
                 RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
                     .recover(&config.data_dir.join("raft"))
@@ -485,6 +502,7 @@ where
             raft_for_task,
             raft_transport_for_task,
             local_http_url,
+            raft_secret,
         ))
         .merge(scheduler_http::build_scheduler_router(sched_for_task))
         .merge(memory_http::build_memory_router(
@@ -713,7 +731,7 @@ where
     let credential = security_profile::credential(&config)?;
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
-    configure_ingress(&broker)?;
+    configure_ingress(&broker, false)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
@@ -767,9 +785,18 @@ pub async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn configure_ingress(broker: &Broker) -> anyhow::Result<()> {
+fn configure_ingress(broker: &Broker, replicated: bool) -> anyhow::Result<()> {
     if let Some(value) = std::env::var_os("CHASKI_SEGMENT_WRITERS") {
-        broker.segment_writers(value.to_string_lossy().parse()?)?;
+        let lanes: usize = value
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid CHASKI_SEGMENT_WRITERS"))?;
+        if lanes > 0 {
+            broker.segment_writers(lanes)?;
+        }
+    } else if !replicated {
+        // Concurrent durable writes to a partition share one sync. `0` turns the lanes off.
+        broker.segment_writers(2)?;
     }
     match std::env::var("CHASKI_AUDIT_ACKS").as_deref() {
         Ok("true") => broker.enable_ack_audit()?,

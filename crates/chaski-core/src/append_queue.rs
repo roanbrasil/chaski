@@ -5,7 +5,11 @@ use chaski_log::{
 };
 use std::{
     hash::{BuildHasher, RandomState},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,16 +28,19 @@ impl Request {
 pub(crate) struct Writers {
     lanes: Vec<mpsc::Sender<Request>>,
     hash: RandomState,
+    linger_us: Arc<AtomicU64>,
 }
 
 impl Writers {
     pub(crate) fn start(store: &Arc<EmbeddedLogStore>, count: usize) -> LogResult<Self> {
         let mut lanes = Vec::new();
         let runtime = tokio::runtime::Handle::current();
+        let linger_us = Arc::new(AtomicU64::new(0));
         for _ in 0..count {
-            let (tx, mut rx) = mpsc::channel::<Request>(128);
+            let (tx, mut rx) = mpsc::channel::<Request>(256);
             let weak = Arc::downgrade(store);
             let handle = runtime.clone();
+            let lane_linger = Arc::clone(&linger_us);
             std::thread::Builder::new()
                 .name("chaski-segment".into())
                 .spawn(move || {
@@ -49,7 +56,11 @@ impl Writers {
                         } = first;
                         let mut batch = vec![record];
                         let mut replies = vec![response];
-                        while batch.len() < 64 {
+                        let linger = lane_linger.load(Ordering::Relaxed);
+                        if linger > 0 && rx.is_empty() {
+                            std::thread::sleep(Duration::from_micros(linger));
+                        }
+                        while batch.len() < 128 {
                             let Ok(next) = rx.try_recv() else { break };
                             bytes = bytes.saturating_add(next.size());
                             if bytes > 4 * 1024 * 1024
@@ -97,7 +108,12 @@ impl Writers {
         Ok(Self {
             lanes,
             hash: RandomState::new(),
+            linger_us,
         })
+    }
+
+    pub(crate) fn set_linger_us(&self, us: u64) {
+        self.linger_us.store(us, Ordering::Relaxed);
     }
 
     pub(crate) async fn append(

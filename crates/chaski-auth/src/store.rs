@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
@@ -22,6 +23,7 @@ const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("secu
 /// Durable key-value store for security control-plane state (`security.redb`).
 pub struct SecurityStore {
     db: Arc<Database>,
+    fail_writes: AtomicBool,
 }
 
 impl std::fmt::Debug for SecurityStore {
@@ -48,7 +50,23 @@ impl SecurityStore {
                 .map_err(|e| e.to_string())?;
         }
         write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(Self { db: Arc::new(db) })
+        Ok(Self {
+            db: Arc::new(db),
+            fail_writes: AtomicBool::new(false),
+        })
+    }
+
+    /// Makes every write fail, so tests can check what callers do when storage is broken.
+    #[doc(hidden)]
+    pub fn set_fail_writes(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::Release);
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction, String> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err("simulated storage write failure".to_owned());
+        }
+        self.db.begin_write().map_err(|e| e.to_string())
     }
 
     pub(crate) fn keys(&self) -> Result<Vec<String>, String> {
@@ -114,7 +132,7 @@ impl SecurityStore {
         values: &HashMap<String, T>,
         removed: &[&str],
     ) -> Result<(), String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = write_txn
                 .open_table(SECURITY_KV)
@@ -162,7 +180,7 @@ impl chaski_core::RegistryStore for SecurityStore {
     }
 
     fn write(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        let write_txn = self.begin_write()?;
         {
             let mut table = write_txn
                 .open_table(SECURITY_KV)
