@@ -322,6 +322,130 @@ async fn an_agent_key_stays_inside_its_namespace_on_mcp() {
 }
 
 #[tokio::test]
+async fn mcp_side_effects_and_listings_follow_the_callers_permissions() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    for (ns, name) in [("red", "orders"), ("red", "secret"), ("blue", "orders")] {
+        node.stream(ns, name);
+    }
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let mcp = async |token: &str, headers: &[(&str, &str)], method: &str, params: Value| {
+        let mut request = node
+            .http
+            .post(format!("http://{}/mcp", node.running.http_addr))
+            .bearer_auth(token)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = request.send().await.unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+    let call = |name: &str, arguments: Value| json!({ "name": name, "arguments": arguments });
+
+    // A schedule outlives the credential of its author.
+    let schedule = |id: &str| {
+        call(
+            "chaski_schedule_create",
+            json!({ "id": id, "namespace": "red", "stream": "secret", "event_type": "tick",
+                    "interval_ms": 3_600_000, "payload": { "n": 1 } }),
+        )
+    };
+    let (_, body) = mcp(&red, &[], "tools/call", schedule("agent")).await;
+    assert!(!body["error"].is_null(), "{body}");
+    let (_, body) = mcp(&admin, &[], "tools/call", schedule("admin")).await;
+    assert!(body["error"].is_null(), "{body}");
+
+    // Listings leave out what a deny rule hides.
+    let (status, body) = node
+        .post(
+            "/admin/v1/auth/policies",
+            Some(&admin),
+            json!({ "rule": {
+                "id": "hide-secret", "effect": "deny", "subjects": ["agent:*"],
+                "actions": ["subscribe"], "namespaces": ["red"],
+                "streams": ["secret"], "event_types": ["*"]
+            }}),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    for (method, params) in [
+        ("tools/call", call("chaski_list_streams", json!({}))),
+        ("tools/call", call("chaski_schedule_list", json!({}))),
+        ("resources/read", json!({ "uri": "chaski://streams" })),
+    ] {
+        let (_, body) = mcp(&red, &[], method, params.clone()).await;
+        assert!(body["error"].is_null(), "{body}");
+        assert!(!body.to_string().contains("secret"), "{body}");
+        let (_, body) = mcp(&admin, &[], method, params).await;
+        assert!(body.to_string().contains("secret"), "{body}");
+    }
+
+    // Comparing streams must not let an agent write to a system stream.
+    let publish = call(
+        "chaski_publish",
+        json!({ "namespace": "red", "stream": "orders", "event_type": "t",
+                "partition_key": "k", "payload": { "ok": true } }),
+    );
+    let (_, body) = mcp(&red, &[], "tools/call", publish).await;
+    assert!(body["error"].is_null(), "{body}");
+    let compare = call(
+        "chaski_eval_compare",
+        json!({ "namespace": "red", "baseline_stream": "orders", "candidate_stream": "orders" }),
+    );
+    let archived = async || {
+        node.running
+            .broker
+            .get_stream("red", "_sys.evals")
+            .await
+            .is_ok()
+    };
+    let (_, body) = mcp(&red, &[], "tools/call", compare.clone()).await;
+    assert!(body["error"].is_null(), "{body}");
+    assert!(!archived().await);
+    let (_, body) = mcp(&admin, &[], "tools/call", compare).await;
+    assert!(body["error"].is_null(), "{body}");
+    assert!(archived().await);
+
+    // Escalating to a person writes to the task registry before the tool runs.
+    let tasks = &node.running.task_manager;
+    let foreign = tasks
+        .submit_task("blue", "work", None, None, json!({}), i64::MAX)
+        .await;
+    let (status, body) = node
+        .post(
+            "/admin/v1/auth/sandbox/policies",
+            Some(&admin),
+            json!({ "id": "ask", "agent_pattern": "*", "hitl_risk_tools": ["chaski_publish"] }),
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let before = tasks.list_tasks("blue").await;
+    let risky = || call("chaski_publish", json!({ "stream": "orders" }));
+    let (status, body) = mcp(
+        &red,
+        &[("x-chaski-namespace", "blue")],
+        "tools/call",
+        risky(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = mcp(
+        &red,
+        &[("x-chaski-task-id", &foreign.task_id)],
+        "tools/call",
+        risky(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_ne!(body["result"]["task_id"], json!(foreign.task_id));
+    let after = tasks.list_tasks("blue").await;
+    assert_eq!(json!(before), json!(after));
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn a_signed_webhook_needs_no_credential_but_obeys_policy_and_replay_protection() {
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;

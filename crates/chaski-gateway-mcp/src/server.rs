@@ -14,8 +14,9 @@ use chaski_auth::{
     ToolEvaluationRequest,
 };
 use chaski_core::{
-    Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EvalCompareRequest, EventPipeEngine,
-    EventScheduler, StreamQuery, normalize_namespace, now_ns, query_stream, run_eval_compare,
+    Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EVALS_AUDIT_STREAM,
+    EvalCompareRequest, EventPipeEngine, EventScheduler, StreamQuery, StreamSummary,
+    compare_streams, normalize_namespace, now_ns, query_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -670,6 +671,53 @@ impl McpGateway {
                 .is_some_and(|p| p.allows_namespace(&normalize_namespace(ns)))
     }
 
+    /// Whether listings may mention `stream` or objects that carry its events.
+    async fn can_see_stream(&self, ctx: &RequestContext, ns: &str, stream: &str) -> bool {
+        self.is_allowed(ctx, Action::Subscribe, ns, stream).await
+    }
+
+    /// Checks a permission without recording a refusal: the caller asked for a list, not for
+    /// each object in it.
+    async fn is_allowed(
+        &self,
+        ctx: &RequestContext,
+        action: Action,
+        ns: &str,
+        stream: &str,
+    ) -> bool {
+        let Some(security) = self.enforcing() else {
+            return true;
+        };
+        let Some(principal) = &ctx.principal else {
+            return false;
+        };
+        let req = AuthzRequest {
+            action,
+            namespace: &normalize_namespace(ns),
+            stream,
+            event_type: "",
+        };
+        security.is_permitted(principal, &req).await
+    }
+
+    async fn visible_streams(
+        &self,
+        ctx: &RequestContext,
+        ns: &str,
+    ) -> McpResult<Vec<StreamSummary>> {
+        let mut visible = Vec::new();
+        for info in self.broker.list_streams(ns).await? {
+            let config = &info.meta.config;
+            if self
+                .can_see_stream(ctx, &config.namespace, &config.name)
+                .await
+            {
+                visible.push(info);
+            }
+        }
+        Ok(visible)
+    }
+
     /// Schema subjects are `<namespace>/<stream>-value`, or have no namespace when shared.
     fn can_see_subject(&self, ctx: &RequestContext, subject: &str) -> bool {
         subject
@@ -1071,10 +1119,9 @@ impl McpGateway {
         args: &Value,
     ) -> McpResult<ToolCallResult> {
         let ns = args.get("namespace").and_then(Value::as_str).unwrap_or("");
-        let streams = self.broker.list_streams(ns).await?;
+        let streams = self.visible_streams(ctx, ns).await?;
         let items: Vec<Value> = streams
             .into_iter()
-            .filter(|s| self.can_see(ctx, &s.meta.config.namespace))
             .map(|s| {
                 json!({
                     "namespace": s.meta.config.namespace,
@@ -1199,6 +1246,10 @@ impl McpGateway {
         if req.namespace.is_empty() {
             req.namespace = normalize_namespace(&ctx.namespace);
         }
+        // A schedule keeps publishing after its author's credential is gone, so creating one is an
+        // administrative act in the namespace, as with pipes.
+        self.authorize(ctx, Action::Admin, &req.namespace, &req.stream)
+            .await?;
         // The scheduler publishes this payload later without a caller, so it must be admissible now.
         let payload = serde_json::to_vec(&req.payload)?;
         let mut probe = CloudEventEnvelope {
@@ -1227,8 +1278,15 @@ impl McpGateway {
             .get("namespace")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let mut schedules = self.scheduler.list(ns).await;
-        schedules.retain(|s| self.can_see(ctx, &s.namespace));
+        let mut schedules = Vec::new();
+        for schedule in self.scheduler.list(ns).await {
+            if self
+                .can_see_stream(ctx, &schedule.namespace, &schedule.stream)
+                .await
+            {
+                schedules.push(schedule);
+            }
+        }
         Ok(ToolCallResult::ok_json(json!({ "schedules": schedules })))
     }
 
@@ -1259,8 +1317,15 @@ impl McpGateway {
             .get("namespace")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        let mut pipes = self.pipes.list(ns).await;
-        pipes.retain(|p| self.can_see(ctx, &p.namespace));
+        let mut pipes = Vec::new();
+        for pipe in self.pipes.list(ns).await {
+            if self
+                .can_see_stream(ctx, &pipe.namespace, &pipe.source_stream)
+                .await
+            {
+                pipes.push(pipe);
+            }
+        }
         Ok(ToolCallResult::ok_json(json!({ "pipes": pipes })))
     }
 
@@ -1279,7 +1344,15 @@ impl McpGateway {
             .await?;
         self.authorize_read(ctx, &req.namespace, &req.candidate_stream)
             .await?;
-        let report = run_eval_compare(&self.broker, &req).await?;
+        // The archive is a system stream: a caller that may only read gets the report alone.
+        let report = if self
+            .is_allowed(ctx, Action::Publish, &req.namespace, EVALS_AUDIT_STREAM)
+            .await
+        {
+            run_eval_compare(&self.broker, &req).await?
+        } else {
+            compare_streams(&self.broker, &req).await?
+        };
         Ok(ToolCallResult::ok_json(serde_json::to_value(report)?))
     }
 
@@ -1411,10 +1484,9 @@ impl McpGateway {
             .ok_or_else(|| McpError::InvalidParams("missing 'uri'".to_owned()))?;
 
         let content = if uri == "chaski://streams" {
-            let streams = self.broker.list_streams("").await?;
+            let streams = self.visible_streams(ctx, "").await?;
             let list: Vec<Value> = streams
                 .into_iter()
-                .filter(|s| self.can_see(ctx, &s.meta.config.namespace))
                 .map(|s| {
                     json!({
                         "namespace": s.meta.config.namespace,
@@ -1462,8 +1534,15 @@ impl McpGateway {
             let schema = self.schema_registry.get_latest(subject)?;
             serde_json::to_string(&schema)?
         } else if uri == "chaski://agents" {
-            let mut agents = self.agent_registry.list("").await;
-            agents.retain(|a| self.can_see(ctx, &a.namespace));
+            let mut agents = Vec::new();
+            for agent in self.agent_registry.list("").await {
+                if self
+                    .is_allowed(ctx, Action::ManageAgents, &agent.namespace, "agents")
+                    .await
+                {
+                    agents.push(agent);
+                }
+            }
             serde_json::to_string(&agents)?
         } else {
             return Err(McpError::NotFound(format!("unknown resource URI '{uri}'")));

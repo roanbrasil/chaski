@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once enforcement is on, every route needs a credential, including metrics and API descriptions. Give Prometheus a key with the `metrics` role.
 - Audit chains that an earlier version restarted contain a real break, which verification now reports.
 - MCP upstreams on private addresses need `allow_private_urls`.
+- With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 
 ### Security
@@ -23,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Outbound requests check the address after DNS resolution.
 - Raft peer RPCs need a shared secret outside an open loopback cluster.
 - A replayed inbound webhook is deduplicated.
+- MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
+
+### Fixed
+- A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
+- After a failed disk sync, the partition refuses writes until the broker restarts.
+- A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
 
 ### Added
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.

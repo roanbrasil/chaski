@@ -686,6 +686,12 @@ impl SecurityManager {
         res
     }
 
+    /// Whether `principal` holds a permission, without recording the answer. For filtering lists;
+    /// use [`Self::authorize_quietly`] to guard an operation.
+    pub async fn is_permitted(&self, principal: &Principal, req: &AuthzRequest<'_>) -> bool {
+        self.rbac.authorize(principal, req).await.is_ok()
+    }
+
     async fn audit_decision(
         &self,
         principal: &Principal,

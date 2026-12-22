@@ -38,7 +38,7 @@ pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, n
 pub use error::{BrokerError, BrokerResult};
 pub use eval::{
     CaseDrift, EVAL_COMPLETED_EVENT_TYPE, EVALS_AUDIT_STREAM, EvalCompareRequest, EvalReport,
-    FieldDiff, list_eval_history, run_eval_compare,
+    FieldDiff, compare_streams, list_eval_history, run_eval_compare,
 };
 pub use inbox::{InboxClaimRequest, InboxClaimResponse, InboxStats, InboxStore};
 pub use journal::{ExecutionJournal, JournalStep};

@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chaski_agents::{TaskManager, TaskState};
-use chaski_auth::{SecurityManager, ToolDecision};
-use chaski_core::now_ns;
+use chaski_auth::{Action, SecurityManager, ToolDecision};
+use chaski_core::{normalize_namespace, now_ns};
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
     WebhookTriggerConfig,
@@ -182,16 +182,39 @@ async fn handle_mcp_post(
                 reason,
                 risk_level,
             } => {
-                let deadline = now_ns().saturating_add(300_000_000_000);
-                let task_id = if !ctx.task_id.is_empty()
-                    && state.tasks.get_task(&ctx.task_id).await.is_some()
+                // This runs before the tool's own checks, and it writes to the task registry.
+                let ns = normalize_namespace(&ctx.namespace);
+                if caller
+                    .check(Action::ManageAgents, &ns, "agents")
+                    .await
+                    .is_err()
                 {
-                    ctx.task_id.clone()
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "error": {
+                                "code": -32003,
+                                "message": format!("cannot request an approval in namespace '{ns}'")
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                let own_task = state
+                    .tasks
+                    .get_task(&ctx.task_id)
+                    .await
+                    .filter(|task| normalize_namespace(&task.namespace) == ns);
+                let deadline = now_ns().saturating_add(300_000_000_000);
+                let task_id = if let Some(task) = own_task {
+                    task.task_id
                 } else {
                     let created = state
                         .tasks
                         .submit_task(
-                            &ctx.namespace,
+                            &ns,
                             format!("mcp.{tool_name}"),
                             Some(ctx.agent_id.clone()),
                             None,
