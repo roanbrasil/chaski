@@ -8,7 +8,9 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 StateDirectory=chaski
-ExecStart=/usr/local/bin/chaski server --data-dir /var/lib/chaski --grpc-addr 0.0.0.0:50051 --http-addr 0.0.0.0:8080
+EnvironmentFile=/etc/chaski/credentials.env
+Environment=CHASKI_SECURITY_PROFILE=restricted
+ExecStart=/usr/local/bin/chaski server --data-dir /var/lib/chaski --grpc-addr 127.0.0.1:50051 --http-addr 127.0.0.1:8080
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536

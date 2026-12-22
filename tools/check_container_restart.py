@@ -16,7 +16,7 @@ def check(image, profile):
     container = docker(
         "create", "--pull=never", "--cap-drop=ALL",
         "-e", "CHASKI_DATA_DIR=/var/lib/chaski", "-e", "CHASKI_HTTP_ADDR=0.0.0.0:8080",
-        "-p", "127.0.0.1::8080", "-e", "CHASKI_VERSION=" + profile, image,
+        "-p", "127.0.0.1::8080", "-e", "CHASKI_ALLOW_INSECURE_LISTEN=true", "-e", "CHASKI_VERSION=" + profile, image,
     )
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

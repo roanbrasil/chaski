@@ -7,6 +7,8 @@ services:
     volumes:
       - chaski_data:/var/lib/chaski
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       RUST_LOG: info
       CHASKI_VERSION: ${CHASKI_VERSION:-default}
     restart: unless-stopped

@@ -28,6 +28,7 @@ spec:
         prometheus.io/port: "{{ .Values.service.httpPort }}"
         prometheus.io/path: "/metrics"
     spec:
+      automountServiceAccountToken: false
       securityContext:
         fsGroup: 10001
         runAsUser: 10001
@@ -42,13 +43,22 @@ spec:
       {{- end }}
       containers:
         - name: chaski
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           env:
+            {{- range $key := list "CHASKI_STREAM_ADMIN_TOKEN" "CHASKI_MASTER_KEK_B64" }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "existingSecret is required" $.Values.existingSecret | quote }}
+                  key: {{ $key }}
+                  optional: false
+            {{- end }}
             - name: CHASKI_VERSION
               value: {{ .Values.version | quote }}
           args: ["server", "--data-dir", "/var/lib/chaski", "--grpc-addr", "0.0.0.0:{{ .Values.service.grpcPort }}", "--http-addr", "0.0.0.0:{{ .Values.service.httpPort }}"]

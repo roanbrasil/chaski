@@ -21,7 +21,7 @@ jobs:
           - { runner: ubuntu-24.04-arm, arch: arm64 }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Build and check both profiles on native hardware
@@ -33,13 +33,13 @@ jobs:
           docker build -t "$tag" .
           test "$(docker image inspect "$tag" --format '{{.Architecture}}')" = "$ARCH"
           for profile in default lightweight; do
-            docker run -d --name check -e CHASKI_VERSION="$profile" -p 127.0.0.1:8090:8080 "$tag"
+            docker run -d --name check -e CHASKI_VERSION="$profile" -e CHASKI_ALLOW_INSECURE_LISTEN=true -p 127.0.0.1:8090:8080 "$tag"
             curl --retry 15 --retry-delay 1 --retry-all-errors --max-time 3 -fsS http://127.0.0.1:8090/healthz
             curl -fsS http://127.0.0.1:8090/admin/v1/overview | jq -e --arg p "$profile" '.profile == $p'
             docker rm -fv check
           done
           python3 tools/check_container_restart.py "$tag"
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -49,7 +49,7 @@ jobs:
     needs: smoke
     runs-on: ubuntu-24.04
     steps:
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
