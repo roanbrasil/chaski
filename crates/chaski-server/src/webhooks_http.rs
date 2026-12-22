@@ -192,6 +192,26 @@ impl OutboundWebhookEngine {
         self.rules.write().await.remove(id).is_some()
     }
 
+    /// Validates `target_url` via the SSRF egress firewall and returns an HTTP client
+    /// pinned to the validated [`std::net::SocketAddr`]s (no second DNS lookup, no redirects).
+    async fn build_pinned_client(&self, target_url: &str) -> Result<reqwest::Client, String> {
+        let validated = self
+            .egress
+            .validate_url(target_url)
+            .await
+            .map_err(|v| v.to_string())?;
+        let pinned_addrs = validated.socket_addrs();
+        if !pinned_addrs.is_empty() && validated.host.parse::<std::net::IpAddr>().is_err() {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&validated.host, &pinned_addrs)
+                .build()
+                .map_err(|e| format!("pinned client error: {e}"))
+        } else {
+            Ok(self.client.clone())
+        }
+    }
+
     /// Dispatches a published event to all matching outbound webhook subscriptions.
     pub async fn dispatch_event(&self, namespace: &str, stream: &str, env: &CloudEventEnvelope) {
         let ns = normalize_namespace(namespace);
@@ -238,19 +258,21 @@ impl OutboundWebhookEngine {
             let mut last_err = None;
             let mut delivered = false;
 
-            if let Err(violation) = self.egress.validate_url(&target.rule.target_url).await {
-                let mut guard = self.rules.write().await;
-                if let Some(stored) = guard.get_mut(&target.rule.id) {
-                    stored.rule.last_status = None;
-                    stored.rule.last_error = Some(violation.to_string());
-                    stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
+            let dispatch_client = match self.build_pinned_client(&target.rule.target_url).await {
+                Ok(c) => c,
+                Err(err_msg) => {
+                    let mut guard = self.rules.write().await;
+                    if let Some(stored) = guard.get_mut(&target.rule.id) {
+                        stored.rule.last_status = None;
+                        stored.rule.last_error = Some(err_msg);
+                        stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
+                    }
+                    continue;
                 }
-                continue;
-            }
+            };
 
             for attempt in 1..=target.rule.max_retries {
-                let mut req = self
-                    .client
+                let mut req = dispatch_client
                     .post(&target.rule.target_url)
                     .timeout(Duration::from_millis(target.rule.timeout_ms))
                     .header("content-type", "application/json")

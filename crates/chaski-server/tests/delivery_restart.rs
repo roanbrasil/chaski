@@ -19,6 +19,10 @@ impl Drop for Server {
     }
 }
 async fn start_with(dir: &Path, options: &[(&str, &str)]) -> (Server, String, ChaskiClient) {
+    // Serialize port selection through readiness so sibling launches cannot
+    // reuse either address between dropping the listeners and child bind.
+    static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _startup = STARTUP.lock().await;
     let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
     let (h, g) = (listen(), listen());
     let http = h.local_addr().unwrap();

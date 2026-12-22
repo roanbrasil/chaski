@@ -301,6 +301,7 @@ impl WebhookTriggerManager {
     pub fn new(broker: Arc<Broker>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

@@ -365,6 +365,7 @@ where
     let gathers_for_task = Arc::clone(&gathers);
     let reflection_for_task = Arc::clone(&reflection);
     let budgets_for_task = Arc::clone(&budgets);
+    let egress_for_obs = security.egress();
     let handle = tokio::spawn(async move {
         let grpc_future = serve_grpc(
             grpc_listener,
@@ -470,6 +471,7 @@ where
             mcp_for_task,
             a2a_for_task,
             Arc::clone(&chaskidb),
+            egress_for_obs,
         ))
         .merge(openapi_http::build_openapi_router())
         .merge(ui::build_ui_router());

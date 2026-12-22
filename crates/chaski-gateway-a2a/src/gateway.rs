@@ -68,6 +68,7 @@ impl A2aGateway {
         let (events, _) = broadcast::channel(512);
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

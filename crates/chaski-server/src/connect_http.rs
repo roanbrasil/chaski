@@ -424,7 +424,8 @@ impl ConnectorEngine {
             )
         };
 
-        let table_dir = self.lakehouse_root.join(&ns).join(&table_name);
+        let safe_ns = sanitize_table_name(&ns);
+        let table_dir = self.lakehouse_root.join(&safe_ns).join(&table_name);
         let data_dir = table_dir.join("data");
         let meta_dir = table_dir.join("metadata");
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
@@ -699,9 +700,16 @@ fn matches_filter(filter: Option<&str>, event_type: &str) -> bool {
 }
 
 fn sanitize_table_name(raw: &str) -> String {
-    raw.chars()
+    let cleaned: String = raw
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .collect()
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[derive(Clone)]

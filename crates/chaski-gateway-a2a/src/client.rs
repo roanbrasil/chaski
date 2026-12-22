@@ -90,6 +90,7 @@ impl HttpA2aTransport {
     pub fn new(config: &RemoteA2aConfig) -> A2aResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| A2aError::Remote {
                 agent: config.name.clone(),
