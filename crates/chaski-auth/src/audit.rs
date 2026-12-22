@@ -8,12 +8,12 @@ use std::time::Instant;
 
 use chaski_core::{Broker, BrokerError, now_ns};
 use chaski_log::StreamConfig;
-use chaski_proto::v1::CloudEventEnvelope;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use std::sync::OnceLock;
+use tokio::sync::{mpsc, oneshot};
 use tracing::error;
-use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
 
@@ -174,10 +174,20 @@ struct ChainState {
 #[derive(Debug)]
 pub struct AuditChain {
     broker: Arc<Broker>,
-    /// `None` until the tip has been read back from the stream.
-    state: Mutex<Option<ChainState>>,
+    sender: OnceLock<mpsc::Sender<Pending>>,
 }
 
+#[derive(Debug)]
+struct Pending {
+    entry: AuditEntry,
+    queued: Instant,
+    done: oneshot::Sender<AuditEntry>,
+}
+
+const QUEUE: usize = 256;
+const BATCH: usize = 64;
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 const PAGE: usize = 500;
 
 static LOCKS: AtomicU64 = AtomicU64::new(0);
@@ -188,11 +198,15 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// Process-wide security audit counters, independent of tenant and transport.
 #[derive(Clone, Copy, Debug)]
 pub struct AuditTiming {
-    /// Number of times an append acquired the chain lock.
+    /// Number of attempted batches.
+    pub batches: u64,
+    /// Requests refused before saturation.
+    pub refused: u64,
+    /// Entries dequeued by the writer (legacy lock counter).
     pub locks: u64,
-    /// Elapsed microseconds waiting to acquire the lock.
+    /// Elapsed microseconds waiting for the writer.
     pub wait_us: u64,
-    /// Elapsed microseconds in completed attempts, including lock wait.
+    /// Elapsed microseconds in completed attempts, including queue wait.
     pub append_us: u64,
     /// Failed attempts to link or persist an audit record.
     pub failures: u64,
@@ -202,6 +216,8 @@ pub struct AuditTiming {
 #[must_use]
 pub fn audit_timing() -> AuditTiming {
     AuditTiming {
+        batches: BATCHES.load(Relaxed),
+        refused: REFUSED.load(Relaxed),
         locks: LOCKS.load(Relaxed),
         wait_us: WAIT_US.load(Relaxed),
         append_us: APPEND_US.load(Relaxed),
@@ -220,7 +236,7 @@ impl AuditChain {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            state: Mutex::new(None),
+            sender: OnceLock::new(),
         }
     }
 
@@ -237,10 +253,14 @@ impl AuditChain {
     }
 
     async fn read_page(&self, from: u64, limit: usize) -> AuthResult<Vec<(u64, AuditEntry)>> {
-        self.broker
+        let mut page = self
+            .broker
             .read_events("default", SECURITY_AUDIT_STREAM, from, limit)
-            .await?
-            .into_iter()
+            .await?;
+        // History is timestamp ordered. The single audit partition is ordered by offset,
+        // even when the host clock steps backwards.
+        page.sort_unstable_by_key(|d| d.sequence);
+        page.into_iter()
             .filter_map(|d| d.event.map(|env| (d.sequence, env)))
             .map(|(seq, env)| Ok((seq, serde_json::from_slice(&env.payload)?)))
             .collect()
@@ -252,6 +272,9 @@ impl AuditChain {
             let last = self.read_page(end, 1).await?.pop().ok_or_else(|| {
                 AuthError::Storage(format!("audit entry at offset {end} is unreadable"))
             })?;
+            if last.1.seq != end || last.1.compute_hash() != last.1.entry_hash {
+                return Err(AuthError::Storage("invalid audit tip".into()));
+            }
             return Ok(ChainState {
                 next_seq: last.1.seq + 1,
                 last_hash: last.1.entry_hash,
@@ -271,7 +294,7 @@ impl AuditChain {
 
     /// Appends a new hash-chained entry to `_sys.audit.security`.
     ///
-    /// The chain only advances once the entry is stored. Entries are written in chain order.
+    /// Sequence zero indicates a failed or refused attempt. The chain only advances once the entry is stored. Entries are written in chain order.
     #[allow(clippy::too_many_arguments)]
     pub async fn append(
         &self,
@@ -283,7 +306,7 @@ impl AuditChain {
         outcome: &str,
         reason: &str,
     ) -> AuditEntry {
-        let mut entry = AuditEntry {
+        let entry = AuditEntry {
             seq: 0,
             timestamp_ns: now_ns(),
             actor: actor.to_owned(),
@@ -297,48 +320,86 @@ impl AuditChain {
             entry_hash: String::new(),
         };
         let started = Instant::now();
-        let result = self.link_and_store(&mut entry).await;
-        APPEND_US.fetch_add(micros(started), Relaxed);
-        if let Err(err) = result {
-            ERRORS.fetch_add(1, Relaxed);
-            error!(error = %err, actor, action, outcome, "security audit entry was not stored");
+        let sender = self.sender.get_or_init(|| {
+            let (tx, rx) = mpsc::channel(QUEUE);
+            tokio::spawn(Self::write_loop(Arc::downgrade(&self.broker), rx));
+            tx
+        });
+        let (done, rx) = oneshot::channel();
+        let size = actor.len()
+            + action.len()
+            + namespace.len()
+            + resource.len()
+            + event_type.len()
+            + outcome.len()
+            + reason.len();
+        // Reserve headroom for simultaneous producers. Never park a second queue of senders.
+        if size > 65_536
+            || sender.capacity() <= QUEUE / 8
+            || sender
+                .try_send(Pending {
+                    entry: entry.clone(),
+                    queued: started,
+                    done,
+                })
+                .is_err()
+        {
+            REFUSED.fetch_add(1, Relaxed);
+        } else if let Ok(stored) = rx.await {
+            return stored;
         }
+        ERRORS.fetch_add(1, Relaxed);
+        APPEND_US.fetch_add(micros(started), Relaxed);
         entry
     }
 
-    async fn link_and_store(&self, entry: &mut AuditEntry) -> AuthResult<()> {
-        let queued = Instant::now();
-        let mut guard = self.state.lock().await;
-        WAIT_US.fetch_add(micros(queued), Relaxed);
-        LOCKS.fetch_add(1, Relaxed);
-        let mut tip = match guard.take() {
+    async fn write_loop(broker: std::sync::Weak<Broker>, mut rx: mpsc::Receiver<Pending>) {
+        let mut state = None;
+        let mut batch = Vec::with_capacity(BATCH);
+        while rx.recv_many(&mut batch, BATCH).await > 0 {
+            let Some(node) = broker.upgrade() else { break };
+            for request in &batch {
+                WAIT_US.fetch_add(micros(request.queued), Relaxed);
+            }
+            LOCKS.fetch_add(batch.len() as u64, Relaxed);
+            BATCHES.fetch_add(1, Relaxed);
+            // Forget the speculative tip on every error, including ambiguous disk outcomes.
+            match Self::new(node).store_batch(state.take(), &mut batch).await {
+                Ok(tip) => state = Some(tip),
+                Err(err) => {
+                    error!(error=%err,"security audit batch failed");
+                    batch.clear();
+                    continue;
+                }
+            }
+            for request in batch.drain(..) {
+                APPEND_US.fetch_add(micros(request.queued), Relaxed);
+                let _ = request.done.send(request.entry);
+            }
+        }
+    }
+
+    async fn store_batch(
+        &self,
+        state: Option<ChainState>,
+        batch: &mut [Pending],
+    ) -> AuthResult<ChainState> {
+        let mut tip = match state {
             Some(tip) => tip,
             None => self.recover_tip().await?,
         };
-        entry.seq = tip.next_seq;
-        entry.prev_hash.clone_from(&tip.last_hash);
-        entry.entry_hash = entry.compute_hash();
-        let env = CloudEventEnvelope {
-            id: Uuid::now_v7().to_string(),
-            source: "chaski://auth/audit".to_owned(),
-            specversion: "1.0".to_owned(),
-            event_type: "chaski.audit.security".to_owned(),
-            datacontenttype: "application/json".to_owned(),
-            payload: serde_json::to_vec(entry)?.into(),
-            partition_key: "audit-chain".to_owned(),
-            sender: entry.actor.clone(),
-            ..CloudEventEnvelope::default()
-        };
-        // On failure the tip stays unset and is read back from the stream next time, because the
-        // write may or may not have reached the log.
-        self.broker
-            .publish("default", SECURITY_AUDIT_STREAM, env)
-            .await?;
-        tip.next_seq += 1;
-        tip.last_hash.clone_from(&entry.entry_hash);
-        *guard = Some(tip);
-        drop(guard);
-        Ok(())
+        let mut records = Vec::with_capacity(batch.len());
+        for request in batch {
+            let entry = &mut request.entry;
+            entry.seq = tip.next_seq;
+            entry.prev_hash.clone_from(&tip.last_hash);
+            entry.entry_hash = entry.compute_hash();
+            records.push((entry.actor.clone(), serde_json::to_vec(entry)?));
+            tip.next_seq += 1;
+            tip.last_hash.clone_from(&entry.entry_hash);
+        }
+        self.broker.append_security_audit(records).await?;
+        Ok(tip)
     }
 
     /// Reads the most recent `limit` audit entries (at most 500), oldest first.

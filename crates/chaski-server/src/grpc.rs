@@ -63,7 +63,7 @@ async fn admit(
             &normalize_namespace(ns),
             stream,
             event,
-            false,
+            true,
         )
         .await
         .map_err(|err| match err {

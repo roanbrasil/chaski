@@ -688,7 +688,7 @@ impl SecurityManager {
         }
         let res = self.rbac.authorize(principal, req).await;
         if res.is_err() {
-            self.audit_decision(principal, req, &res).await;
+            let _ = self.audit_decision(principal, req, &res).await;
         }
         res
     }
@@ -704,7 +704,7 @@ impl SecurityManager {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         res: &AuthResult<()>,
-    ) {
+    ) -> bool {
         let (outcome, reason) = match res {
             Ok(()) => ("allow", String::new()),
             Err(e) => ("deny", e.to_string()),
@@ -719,7 +719,9 @@ impl SecurityManager {
                 outcome,
                 &reason,
             )
-            .await;
+            .await
+            .seq
+            != 0
     }
 
     /// Authorizes `principal` for `req` and appends a tamper-evident entry to `_sys.audit.security`.
@@ -731,7 +733,9 @@ impl SecurityManager {
             return Ok(());
         }
         let res = self.rbac.authorize(principal, req).await;
-        self.audit_decision(principal, req, &res).await;
+        if !self.audit_decision(principal, req, &res).await && res.is_ok() {
+            return Err(AuthError::Storage("security audit unavailable".into()));
+        }
         res
     }
 

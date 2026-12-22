@@ -255,3 +255,78 @@ async fn enforcement_and_rules_saved_by_an_earlier_build_stay_active() {
     let system = rules.iter().find(|r| r.id == "deny-agent-sys-streams");
     assert!(system.unwrap().actions.contains(&Action::Subscribe));
 }
+
+#[tokio::test]
+async fn audit_fifo_survives_cancelled_waiters_and_sheds_before_full() {
+    use chaski_auth::audit::AuditChain;
+    use std::task::{Context, Poll, Waker};
+    let dir = tempdir().unwrap();
+    let audit = AuditChain::new(Broker::open(dir.path()).unwrap());
+    let mut waiters = Vec::new();
+    // Poll exactly once on a single-thread runtime before the writer can drain.
+    for i in 0..256 {
+        let mut request = Box::pin(audit.append(
+            "agent", "publish", "default", "events", "event", "allow", "",
+        ));
+        let poll = request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        if i < 224 {
+            assert!(poll.is_pending());
+            if i % 3 != 0 {
+                waiters.push((i + 1, request));
+            }
+        } else {
+            assert!(matches!(poll,Poll::Ready(entry) if entry.seq==0));
+        }
+    }
+    for (seq, request) in waiters {
+        assert_eq!(request.await.seq, seq);
+    }
+    let report = audit.verify_stored_chain().await.unwrap();
+    assert!(report.valid);
+    assert_eq!(report.entries_checked, 224);
+    assert_eq!(
+        audit
+            .append(
+                "agent", "publish", "default", "events", "event", "allow", ""
+            )
+            .await
+            .seq,
+        225
+    );
+}
+
+#[tokio::test]
+async fn authorization_requires_audit_storage_and_recovers_after_repair() {
+    use chaski_auth::audit::SECURITY_AUDIT_STREAM;
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let mut cfg = chaski_log::StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+    cfg.partitions = 2;
+    cfg.schemaless = true;
+    broker.create_stream(cfg).unwrap();
+    let sec = SecurityManager::new(broker.clone(), true);
+    let agent = Principal {
+        subject: "agent:invoice-bot".into(),
+        kind: PrincipalKind::Agent,
+        namespaces: vec!["default".into()],
+        roles: vec!["agent".into()],
+        auth_method: "api_key".into(),
+    };
+    assert!(matches!(
+        sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+            .await,
+        Err(AuthError::Storage(_))
+    ));
+    assert!(
+        broker
+            .delete_stream("default", SECURITY_AUDIT_STREAM)
+            .await
+            .unwrap()
+    );
+    sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+        .await
+        .unwrap();
+    assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 1);
+}

@@ -844,6 +844,56 @@ impl Broker {
         })
     }
 
+    /// Write internal audit payloads in chain order with one durability barrier.
+    /// IDs are generated here and never submitted by clients or retried by ID.
+    ///
+    /// # Errors
+    /// Rejects incompatible streams and propagates capacity, disk and consensus errors.
+    pub async fn append_security_audit(&self, entries: Vec<(String, Vec<u8>)>) -> BrokerResult<()> {
+        let id = StreamId::new("default", "_sys.audit.security");
+        let meta = self
+            .meta
+            .get_stream(&id)?
+            .ok_or_else(|| BrokerError::StreamNotFound {
+                namespace: "default".into(),
+                name: "_sys.audit.security".into(),
+            })?;
+        if !meta.config.schemaless
+            || meta.config.encrypted
+            || meta.config.partitions != 1
+            || entries.is_empty()
+            || entries.len() > 64
+        {
+            return Err(BrokerError::InvalidArgument(
+                "incompatible security audit stream or batch".into(),
+            ));
+        }
+        let records = entries
+            .into_iter()
+            .map(|(sender, payload)| {
+                let mut event = CloudEventEnvelope {
+                    source: "chaski://auth/audit".into(),
+                    event_type: "chaski.audit.security".into(),
+                    datacontenttype: "application/json".into(),
+                    payload: payload.into(),
+                    partition_key: "audit-chain".into(),
+                    sender,
+                    ..CloudEventEnvelope::default()
+                };
+                normalize_envelope(&mut event);
+                envelope_to_log_record(&event)
+            })
+            .collect();
+        let policy = chaski_log::FsyncPolicy::Always;
+        if let Some(node) = &self.quorum {
+            node.propose_append(id.clone(), 0, policy, records).await?;
+        } else {
+            self.log.append(&id, 0, policy, records).await?;
+        }
+        self.notify_stream(&id).await;
+        Ok(())
+    }
+
     /// Enable bounded durable segment lanes at startup.
     ///
     /// # Errors

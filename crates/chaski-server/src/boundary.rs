@@ -607,6 +607,7 @@ pub(crate) fn auth_error_status(err: &AuthError) -> Status {
         AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => {
             Status::permission_denied(err.to_string())
         }
+        AuthError::Storage(_) => Status::unavailable("authorization storage unavailable"),
         _ => Status::internal(err.to_string()),
     }
 }

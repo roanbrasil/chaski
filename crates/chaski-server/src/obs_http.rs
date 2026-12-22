@@ -99,6 +99,8 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     crate::publish_timing::render(&mut out);
     let audit = chaski_auth::audit::audit_timing();
     for (metric, value) in [
+        ("batches", audit.batches),
+        ("refused", audit.refused),
         ("lock_acquisitions", audit.locks),
         ("lock_wait_microseconds", audit.wait_us),
         ("append_microseconds", audit.append_us),

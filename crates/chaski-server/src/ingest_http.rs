@@ -228,7 +228,7 @@ async fn ingest_webhook(
     };
     if let Err(err) = state
         .security
-        .admit_event(&principal, &cfg.namespace, &cfg.stream, &mut env, false)
+        .admit_event(&principal, &cfg.namespace, &cfg.stream, &mut env, true)
         .await
     {
         return crate::http::ingest_error_response(&err);
