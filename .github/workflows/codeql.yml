@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - language: rust
-            build-mode: autobuild
+            build-mode: none
           - language: python
             build-mode: none
           - language: javascript-typescript
