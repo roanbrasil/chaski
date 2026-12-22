@@ -181,7 +181,7 @@ pub struct AuditChain {
 struct Pending {
     entry: AuditEntry,
     queued: Instant,
-    done: oneshot::Sender<AuditEntry>,
+    done: oneshot::Sender<AuthResult<AuditEntry>>,
 }
 
 const QUEUE: usize = 256;
@@ -306,6 +306,24 @@ impl AuditChain {
         outcome: &str,
         reason: &str,
     ) -> AuditEntry {
+        self.append_checked(
+            actor, action, namespace, resource, event_type, outcome, reason,
+        )
+        .await
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_checked(
+        &self,
+        actor: &str,
+        action: &str,
+        namespace: &str,
+        resource: &str,
+        event_type: &str,
+        outcome: &str,
+        reason: &str,
+    ) -> (AuditEntry, AuthResult<()>) {
         let entry = AuditEntry {
             seq: 0,
             timestamp_ns: now_ns(),
@@ -334,7 +352,7 @@ impl AuditChain {
             + outcome.len()
             + reason.len();
         // Reserve headroom for simultaneous producers. Never park a second queue of senders.
-        if size > 65_536
+        let failure = if size > 65_536
             || sender.capacity() <= QUEUE / 8
             || sender
                 .try_send(Pending {
@@ -345,12 +363,20 @@ impl AuditChain {
                 .is_err()
         {
             REFUSED.fetch_add(1, Relaxed);
-        } else if let Ok(stored) = rx.await {
-            return stored;
-        }
+            None
+        } else {
+            match rx.await {
+                Ok(Ok(stored)) => return (stored, Ok(())),
+                Ok(Err(error)) => Some(error),
+                Err(_) => None,
+            }
+        };
         ERRORS.fetch_add(1, Relaxed);
         APPEND_US.fetch_add(micros(started), Relaxed);
-        entry
+        (
+            entry,
+            Err(failure.unwrap_or_else(|| AuthError::Storage("security audit unavailable".into()))),
+        )
     }
 
     async fn write_loop(broker: std::sync::Weak<Broker>, mut rx: mpsc::Receiver<Pending>) {
@@ -368,13 +394,25 @@ impl AuditChain {
                 Ok(tip) => state = Some(tip),
                 Err(err) => {
                     error!(error=%err,"security audit batch failed");
-                    batch.clear();
+                    let capacity = match &err {
+                        AuthError::Broker(chaski_core::BrokerError::Log(source)) => {
+                            source.capacity()
+                        }
+                        _ => None,
+                    };
+                    for request in batch.drain(..) {
+                        let cause = capacity.map_or_else(
+                            || AuthError::Storage("security audit unavailable".into()),
+                            AuthError::AuditCapacity,
+                        );
+                        let _ = request.done.send(Err(cause));
+                    }
                     continue;
                 }
             }
             for request in batch.drain(..) {
                 APPEND_US.fetch_add(micros(request.queued), Relaxed);
-                let _ = request.done.send(request.entry);
+                let _ = request.done.send(Ok(request.entry));
             }
         }
     }

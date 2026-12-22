@@ -46,6 +46,10 @@ pub enum AuthError {
     #[error("invalid policy: {0}")]
     InvalidPolicy(String),
 
+    /// Required audit persistence failed because the underlying store is full.
+    #[error("audit storage capacity exhausted: {0}")]
+    AuditCapacity(&'static str),
+
     /// Security state could not be read from or written to durable storage.
     #[error("security storage error: {0}")]
     Storage(String),

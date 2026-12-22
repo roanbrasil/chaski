@@ -589,6 +589,7 @@ pub(crate) fn auth_error_response(err: &AuthError) -> Response {
         AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
         AuthError::InvalidPolicy(_) => StatusCode::BAD_REQUEST,
         AuthError::AuditTampered { .. } | AuthError::LockedOut(_) => StatusCode::CONFLICT,
+        AuthError::AuditCapacity(reason) => return (StatusCode::INSUFFICIENT_STORAGE,[("retry-after","5")],Json(serde_json::json!({"code":"STORAGE_CAPACITY_EXHAUSTED","error":reason,"retry_after_ms":5000}))).into_response(),
         AuthError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
         AuthError::Broker(_) | AuthError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -606,6 +607,9 @@ pub(crate) fn auth_error_status(err: &AuthError) -> Status {
         }
         AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => {
             Status::permission_denied(err.to_string())
+        }
+        AuthError::AuditCapacity(_) => {
+            Status::resource_exhausted("audit storage capacity exhausted")
         }
         AuthError::Storage(_) => Status::unavailable("authorization storage unavailable"),
         _ => Status::internal(err.to_string()),

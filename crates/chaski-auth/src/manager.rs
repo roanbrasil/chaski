@@ -704,13 +704,13 @@ impl SecurityManager {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         res: &AuthResult<()>,
-    ) -> bool {
+    ) -> AuthResult<()> {
         let (outcome, reason) = match res {
             Ok(()) => ("allow", String::new()),
             Err(e) => ("deny", e.to_string()),
         };
         self.audit
-            .append(
+            .append_checked(
                 &principal.subject,
                 &format!("{:?}", req.action).to_ascii_lowercase(),
                 req.namespace,
@@ -720,8 +720,7 @@ impl SecurityManager {
                 &reason,
             )
             .await
-            .seq
-            != 0
+            .1
     }
 
     /// Authorizes `principal` for `req` and appends a tamper-evident entry to `_sys.audit.security`.
@@ -733,10 +732,8 @@ impl SecurityManager {
             return Ok(());
         }
         let res = self.rbac.authorize(principal, req).await;
-        if !self.audit_decision(principal, req, &res).await && res.is_ok() {
-            return Err(AuthError::Storage("security audit unavailable".into()));
-        }
-        res
+        let audit = self.audit_decision(principal, req, &res).await;
+        res.and(audit)
     }
 
     /// Live Policy-as-Events: upserts an [`AclRule`] in-place (zero restart), publishes to
