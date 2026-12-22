@@ -14,8 +14,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{
-    AuthError, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER, SecurityManager,
-    extract_pii_fields_from_json_schema, stamp_verified_sender,
+    Action, AuthError, AuthzRequest, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER,
+    SecurityManager, extract_pii_fields_from_json_schema, stamp_verified_sender,
 };
 use chaski_core::{
     Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, MessageSplitterEngine,
@@ -705,7 +705,11 @@ fn resolve_expected_schema(
         .or(Some(serde_json::Value::String(registered.schema)))
 }
 
-fn resolve_schema_pii_fields(registry: &SchemaRegistry, ns: &str, stream: &str) -> Vec<String> {
+pub(crate) fn resolve_schema_pii_fields(
+    registry: &SchemaRegistry,
+    ns: &str,
+    stream: &str,
+) -> Vec<String> {
     let ns_subject = format!("{ns}/{stream}-value");
     let plain_subject = format!("{stream}-value");
     let Ok(registered) = registry
@@ -795,6 +799,7 @@ const fn default_limit() -> usize {
 async fn list_events(
     permit: AccessPermit,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<ListEventsQuery>,
 ) -> Result<Json<serde_json::Value>, Response> {
@@ -803,6 +808,42 @@ async fn list_events(
         .is_some_and(|p| !p.history(&ns, &stream) || q.decrypt_pii)
     {
         return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    if state.security.is_enforcing() {
+        let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
+        let mtls_subject = headers
+            .get("x-client-cert-subject")
+            .and_then(|v| v.to_str().ok());
+        let principal = state
+            .security
+            .authenticate(auth_header, mtls_subject)
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response()
+            })?;
+        state
+            .security
+            .authorize(
+                &principal,
+                &AuthzRequest {
+                    action: Action::Subscribe,
+                    namespace: &ns,
+                    stream: &stream,
+                    event_type: "*",
+                },
+            )
+            .await
+            .map_err(|err| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response()
+            })?;
     }
     let deliveries = state
         .broker

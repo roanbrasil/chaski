@@ -30,6 +30,12 @@ use crate::store::SecurityStore;
 
 const STORE_KEY_EGRESS: &str = "egress.policy";
 const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
+const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
+
+fn trust_mtls_header_from_env() -> bool {
+    std::env::var("CHASKI_TRUST_MTLS_PROXY_HEADER")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
 
 /// Central security & governance controller for a Chaski broker node.
 #[derive(Debug)]
@@ -46,6 +52,7 @@ pub struct SecurityManager {
     sandbox: Arc<ToolSandboxEngine>,
     store: Option<Arc<SecurityStore>>,
     enforce_mode: AtomicBool,
+    trust_mtls_header: AtomicBool,
 }
 
 impl SecurityManager {
@@ -71,15 +78,18 @@ impl SecurityManager {
             sandbox: Arc::new(ToolSandboxEngine::new()),
             store: None,
             enforce_mode: AtomicBool::new(enforce_mode),
+            trust_mtls_header: AtomicBool::new(trust_mtls_header_from_env()),
         }
     }
 
     /// Opens a durable [`SecurityManager`] backed by `redb` at `db_path`, ensuring full
-    /// restart safety for Ed25519 keys, PII Master KEK & wrapped DEKs / crypto-shredded
-    /// tombstones, Tool Sandbox policies, SSRF Egress policy, and Data-Plane Guardrails.
+    /// restart safety for `enforce_mode`, API keys, RBAC rules, Ed25519 keys, PII Master
+    /// KEK & wrapped DEKs / crypto-shredded tombstones, Tool Sandbox policies, SSRF Egress
+    /// policy, and Data-Plane Guardrails.
     ///
     /// # Errors
-    /// Returns [`AuthError::InvalidPolicy`] if the `redb` file cannot be opened.
+    /// Returns [`AuthError::InvalidPolicy`] if the `redb` file cannot be opened or if
+    /// `CHASKI_MASTER_KEK_B64` is explicitly set to an invalid value.
     pub fn open(broker: Arc<Broker>, enforce_mode: bool, db_path: &Path) -> AuthResult<Self> {
         let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::InvalidPolicy)?);
         let audit = AuditChain::new(Arc::clone(&broker));
@@ -89,20 +99,26 @@ impl SecurityManager {
         let guardrail_policy = store
             .get_json::<DataPlaneGuardrailPolicy>(STORE_KEY_GUARDRAILS)
             .unwrap_or_else(DataPlaneGuardrailPolicy::from_env);
+        let restored_enforce = store
+            .get_json::<bool>(STORE_KEY_ENFORCE)
+            .unwrap_or(enforce_mode);
+        let privacy = PrivacyEngine::try_with_store(Arc::clone(&store))
+            .map_err(|e| AuthError::InvalidPolicy(e.to_string()))?;
 
         Ok(Self {
             broker,
-            api_keys: ApiKeyStore::new(),
+            api_keys: ApiKeyStore::with_store(Arc::clone(&store)),
             jwt_verifier: RwLock::new(None),
-            rbac: RbacEngine::with_default_rules(),
+            rbac: RbacEngine::with_store(Arc::clone(&store)),
             audit,
             egress: Arc::new(EgressFirewall::new(egress_policy)),
             guardrails: Arc::new(DataPlaneGuardrails::new(guardrail_policy)),
             provenance: Arc::new(ProvenanceEngine::with_store(Arc::clone(&store))),
-            privacy: Arc::new(PrivacyEngine::with_store(Arc::clone(&store))),
+            privacy: Arc::new(privacy),
             sandbox: Arc::new(ToolSandboxEngine::with_store(Arc::clone(&store))),
             store: Some(store),
-            enforce_mode: AtomicBool::new(enforce_mode),
+            enforce_mode: AtomicBool::new(restored_enforce),
+            trust_mtls_header: AtomicBool::new(trust_mtls_header_from_env()),
         })
     }
 
@@ -152,6 +168,31 @@ impl SecurityManager {
     #[must_use]
     pub fn privacy(&self) -> Arc<PrivacyEngine> {
         Arc::clone(&self.privacy)
+    }
+
+    /// Permanently crypto-shreds `subject_id`'s DEK, returning an error if persisting the
+    /// erasure tombstone fails, and records a tamper-evident audit entry on success.
+    ///
+    /// # Errors
+    /// Returns [`crate::privacy::PrivacyError`] if durable persistence fails.
+    pub async fn try_shred_subject_key(
+        &self,
+        subject_id: &str,
+        actor: &str,
+    ) -> Result<SubjectKeyStatus, crate::privacy::PrivacyError> {
+        let status = self.privacy.try_shred_subject_key(subject_id).await?;
+        self.audit
+            .append(
+                actor,
+                "privacy.crypto_shred",
+                "default",
+                subject_id,
+                "",
+                "shredded",
+                "DEK permanently destroyed (LGPD/GDPR right to erasure)",
+            )
+            .await;
+        Ok(status)
     }
 
     /// Permanently crypto-shreds `subject_id`'s DEK and records a tamper-evident audit entry.
@@ -322,9 +363,18 @@ impl SecurityManager {
         self.enforce_mode.load(Ordering::Relaxed)
     }
 
-    /// Enables or disables strict enforcement mode.
+    /// Enables or disables strict enforcement mode and persists the setting to `security.redb`.
     pub fn set_enforce_mode(&self, enforce: bool) {
         self.enforce_mode.store(enforce, Ordering::Relaxed);
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_ENFORCE, &enforce);
+        }
+    }
+
+    /// Configures whether the reverse-proxy `X-Client-Cert-Subject` header is trusted for mTLS
+    /// authentication (defaults to `false` to prevent header spoofing).
+    pub fn set_trust_mtls_header(&self, trust: bool) {
+        self.trust_mtls_header.store(trust, Ordering::Relaxed);
     }
 
     /// Configures the HS256 JWT verifier.
@@ -421,7 +471,8 @@ impl SecurityManager {
             ));
         }
 
-        if let Some(subj) = mtls_subject
+        if self.trust_mtls_header.load(Ordering::Relaxed)
+            && let Some(subj) = mtls_subject
             && let Some(p) = principal_from_mtls_subject(subj)
         {
             return Ok(p);

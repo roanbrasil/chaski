@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -82,7 +83,47 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
             "/admin/v1/auth/sandbox/evaluate",
             post(evaluate_sandbox_tool),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_admin_when_enforcing,
+        ))
         .with_state(state)
+}
+
+async fn require_admin_when_enforcing(
+    State(state): State<AuthState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !state.security.is_enforcing() {
+        return next.run(req).await;
+    }
+    let auth_header = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok());
+    let mtls_subject = req
+        .headers()
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    let principal = match state.security.authenticate(auth_header, mtls_subject).await {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if !principal.has_role("admin") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "admin role required when enforce mode is active" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,12 +477,19 @@ async fn list_privacy_subjects(State(state): State<AuthState>) -> Json<Value> {
     Json(json!({ "subjects": subjects }))
 }
 
-async fn shred_privacy_subject(
-    State(state): State<AuthState>,
-    Path(id): Path<String>,
-) -> Json<Value> {
-    let status = state.security.shred_subject_key(&id, "admin:privacy").await;
-    Json(serde_json::to_value(status).unwrap_or_default())
+async fn shred_privacy_subject(State(state): State<AuthState>, Path(id): Path<String>) -> Response {
+    match state
+        .security
+        .try_shred_subject_key(&id, "admin:privacy")
+        .await
+    {
+        Ok(status) => Json(serde_json::to_value(status).unwrap_or_default()).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

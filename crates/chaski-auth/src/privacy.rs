@@ -119,6 +119,53 @@ impl PrivacyEngine {
         Self::with_kek(kek)
     }
 
+    /// Creates a durable [`PrivacyEngine`] backed by `store`, returning an error if
+    /// `CHASKI_MASTER_KEK_B64` is explicitly set to an invalid value (never silently ignored).
+    ///
+    /// # Errors
+    /// Returns [`PrivacyError::Crypto`] if `CHASKI_MASTER_KEK_B64` is set but invalid,
+    /// or if persisting a freshly generated KEK fails.
+    pub fn try_with_store(store: Arc<SecurityStore>) -> Result<Self, PrivacyError> {
+        let kek = match std::env::var("CHASKI_MASTER_KEK_B64") {
+            Ok(raw_b64) if !raw_b64.trim().is_empty() => {
+                let bytes = B64.decode(raw_b64.trim()).map_err(|e| {
+                    PrivacyError::Crypto(format!("invalid CHASKI_MASTER_KEK_B64 base64: {e}"))
+                })?;
+                <[u8; 32]>::try_from(bytes).map_err(|_| {
+                    PrivacyError::Crypto(
+                        "invalid CHASKI_MASTER_KEK_B64: decoded key must be exactly 32 bytes"
+                            .to_owned(),
+                    )
+                })?
+            }
+            _ => {
+                if let Some(saved_b64) = store.get_json::<String>(STORE_KEY_KEK)
+                    && let Ok(bytes) = B64.decode(saved_b64.trim())
+                    && let Ok(saved_kek) = <[u8; 32]>::try_from(bytes)
+                {
+                    saved_kek
+                } else {
+                    let mut fresh = [0u8; 32];
+                    OsRng.fill_bytes(&mut fresh);
+                    store
+                        .put_json(STORE_KEY_KEK, &B64.encode(fresh))
+                        .map_err(|e| {
+                            PrivacyError::Crypto(format!("failed to persist master KEK: {e}"))
+                        })?;
+                    fresh
+                }
+            }
+        };
+        let subjects = store
+            .get_json::<HashMap<String, StoredSubjectDek>>(STORE_KEY_SUBJECTS)
+            .unwrap_or_default();
+        Ok(Self {
+            kek,
+            subjects: Arc::new(RwLock::new(subjects)),
+            store: Some(store),
+        })
+    }
+
     /// Creates a durable [`PrivacyEngine`] backed by `store`.
     ///
     /// Restores the Master KEK (or persists a newly generated one when `CHASKI_MASTER_KEK_B64`
@@ -210,10 +257,58 @@ impl PrivacyEngine {
             };
             (status, self.store.is_some().then(|| guard.clone()))
         };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_SUBJECTS, &snap);
+        if let (Some(store), Some(snap)) = (&self.store, snapshot)
+            && let Err(e) = store.put_json(STORE_KEY_SUBJECTS, &snap)
+        {
+            tracing::error!(subject_id, error = %e, "failed to persist LGPD crypto-shredding tombstone");
         }
         status
+    }
+
+    /// Durable variant of [`Self::shred_subject_key`] that returns an error if the
+    /// crypto-shredding tombstone fails to persist to [`SecurityStore`].
+    ///
+    /// # Errors
+    /// Returns [`PrivacyError::Crypto`] if persisting the erasure tombstone fails.
+    pub async fn try_shred_subject_key(
+        &self,
+        subject_id: &str,
+    ) -> Result<SubjectKeyStatus, PrivacyError> {
+        let now = now_ns();
+        let (status, snapshot) = {
+            let mut guard = self.subjects.write().await;
+            let status = if let Some(entry) = guard.get_mut(subject_id) {
+                entry.wrapped_dek.clear();
+                entry.wrap_nonce = [0u8; 12];
+                entry.status.shredded = true;
+                entry.status.shredded_at_ns = Some(now);
+                entry.status.clone()
+            } else {
+                let status = SubjectKeyStatus {
+                    subject_id: subject_id.to_owned(),
+                    algorithm: "AES-256-GCM".to_owned(),
+                    created_at_ns: now,
+                    shredded: true,
+                    shredded_at_ns: Some(now),
+                };
+                guard.insert(
+                    subject_id.to_owned(),
+                    StoredSubjectDek {
+                        status: status.clone(),
+                        wrapped_dek: Vec::new(),
+                        wrap_nonce: [0u8; 12],
+                    },
+                );
+                status
+            };
+            (status, self.store.is_some().then(|| guard.clone()))
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            store
+                .put_json(STORE_KEY_SUBJECTS, &snap)
+                .map_err(|e| PrivacyError::Crypto(format!("failed to persist erasure: {e}")))?;
+        }
+        Ok(status)
     }
 
     /// Envelope-encrypts the specified dot-separated `pii_fields` in `payload` using

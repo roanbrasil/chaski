@@ -124,10 +124,41 @@ async fn handle_mcp_post(
             .into_response();
     }
 
-    let ctx = extract_context(&headers);
+    let mut ctx = extract_context(&headers);
+
+    // Derive verified agent identity from Authorization credentials when present,
+    // and NEVER skip ToolSandbox evaluation when `X-Chaski-Agent-Id` is omitted.
+    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+    let mtls_hdr = headers
+        .get("x-client-cert-subject")
+        .and_then(|v| v.to_str().ok());
+    if auth_hdr.is_some() || state.security.is_enforcing() {
+        match state.security.authenticate(auth_hdr, mtls_hdr).await {
+            Ok(principal) if principal.auth_method != "anonymous" => {
+                ctx.agent_id = principal.subject;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": req.id,
+                        "error": { "code": -32001, "message": err.to_string() }
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
 
     // Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation (#151)
-    if req.method == "tools/call" && !ctx.agent_id.is_empty() {
+    if req.method == "tools/call" {
+        let effective_agent = if ctx.agent_id.trim().is_empty() {
+            "anonymous".to_owned()
+        } else {
+            ctx.agent_id.clone()
+        };
         let params_ref = req.params.as_ref();
         let tool_name = params_ref
             .and_then(|p| p.get("name"))
@@ -139,7 +170,7 @@ async fn handle_mcp_post(
             .cloned()
             .unwrap_or_else(|| json!({}));
         let eval_req = ToolEvaluationRequest {
-            agent_id: ctx.agent_id.clone(),
+            agent_id: effective_agent,
             tool_name: tool_name.clone(),
             arguments: arguments.clone(),
             stream: arguments

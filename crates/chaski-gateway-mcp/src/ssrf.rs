@@ -1,8 +1,96 @@
 //! SSRF protection for upstream MCP proxy endpoints.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use crate::error::{McpError, McpResult};
+
+/// Parses `(normalized_host, port)` from an `http://` or `https://` URL.
+fn extract_host_port(endpoint: &str) -> McpResult<(String, u16)> {
+    let trimmed = endpoint.trim();
+    let (rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (r, 443u16)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (r, 80u16)
+    } else {
+        return Err(McpError::SsrfBlocked(format!(
+            "unsupported scheme in '{trimmed}' (only http:// and https:// allowed)"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
+        let Some((inner, rem)) = after.split_once(']') else {
+            return Err(McpError::SsrfBlocked("unclosed IPv6 bracket".to_owned()));
+        };
+        let port = rem
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port);
+        (inner.to_ascii_lowercase(), port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().unwrap_or(default_port);
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (host_port.to_ascii_lowercase(), default_port)
+    };
+    let host = host.trim_end_matches('.').to_owned();
+    if host.is_empty() {
+        return Err(McpError::SsrfBlocked(format!(
+            "empty host in upstream URL '{trimmed}'"
+        )));
+    }
+    Ok((host, port))
+}
+
+/// Validates `endpoint`, resolves DNS when `!allow_private_urls`, rejects any
+/// forbidden/private resolved IP (blocking DNS-based SSRF such as `*.nip.io`),
+/// and returns a `reqwest::Client` pinned to the validated [`SocketAddr`]s with
+/// automatic HTTP redirects disabled.
+///
+/// # Errors
+/// Returns [`McpError::SsrfBlocked`] if validation, DNS resolution, or IP checks fail.
+pub async fn build_pinned_http_client(
+    endpoint: &str,
+    allow_private_urls: bool,
+    timeout: Duration,
+) -> McpResult<reqwest::Client> {
+    validate_upstream_url(endpoint, allow_private_urls)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+
+    if !allow_private_urls {
+        let (host, port) = extract_host_port(endpoint)?;
+        if host.parse::<IpAddr>().is_err() {
+            let addrs = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| {
+                    McpError::SsrfBlocked(format!("DNS resolution failed for '{host}': {e}"))
+                })?;
+            let mut pinned: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                if is_forbidden_ip(addr.ip()) {
+                    return Err(McpError::SsrfBlocked(format!(
+                        "SSRF blocked: host '{host}' resolved to forbidden IP {}",
+                        addr.ip()
+                    )));
+                }
+                pinned.push(addr);
+            }
+            if pinned.is_empty() {
+                return Err(McpError::SsrfBlocked(format!(
+                    "DNS lookup returned no addresses for '{host}'"
+                )));
+            }
+            builder = builder.resolve_to_addrs(&host, &pinned);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|e| McpError::SsrfBlocked(format!("failed to build pinned HTTP client: {e}")))
+}
 
 /// Validates an upstream MCP endpoint URL against SSRF rules.
 ///
