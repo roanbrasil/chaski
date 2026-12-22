@@ -34,6 +34,7 @@ pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
 mod security_profile;
+pub mod semantic_cache_http;
 mod semantic_delivery;
 pub mod snapshot_http;
 mod stream_access;
