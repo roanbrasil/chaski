@@ -19,7 +19,6 @@ use tracing::warn;
 use twox_hash::XxHash3_64;
 
 use super::Broker;
-use crate::envelope::now_ns;
 use crate::error::{BrokerError, BrokerResult};
 
 const ENSURE_STREAM: &str = "stream.ensure";
@@ -98,18 +97,8 @@ impl ApplyHook for BrokerHook {
                 None
             }
             (RaftCommand::Control { kind, body }, _) if kind == ENSURE_STREAM => {
-                let config: StreamConfig = serde_json::from_str(body)?;
-                let id = StreamId::new(&config.namespace, &config.name);
-                match broker.meta.get_stream(&id)? {
-                    None => match broker.meta.create_stream(config, now_ns()) {
-                        Ok(_) | Err(LogError::StreamAlreadyExists { .. }) => {}
-                        Err(e) => return Err(e),
-                    },
-                    Some(existing) if existing.config.partitions < config.partitions => {
-                        broker.meta.expand(&id, config.partitions)?;
-                    }
-                    Some(_) => {}
-                }
+                let adopted: StreamMetadata = serde_json::from_str(body)?;
+                broker.meta.adopt_stream(&adopted)?;
                 None
             }
             (RaftCommand::Control { .. }, _) => None,
@@ -249,6 +238,62 @@ impl Broker {
             .cloned()
     }
 
+    /// Proposes the stream definition, with its original `stream_id`, once per term and definition.
+    async fn announce_stream(
+        &self,
+        node: &Arc<RaftNode>,
+        id: &StreamId,
+        meta: &StreamMetadata,
+        term: u64,
+    ) -> LogResult<()> {
+        let body = serde_json::to_string(meta)?;
+        let stamp = (term, XxHash3_64::oneshot(body.as_bytes()));
+        let known = self
+            .replication
+            .announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied();
+        if known != Some(stamp) {
+            node.propose_control(ENSURE_STREAM.to_owned(), body).await?;
+            self.replication
+                .announced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.clone(), stamp);
+        }
+        Ok(())
+    }
+
+    /// Creates a stream and, in cluster mode, returns only after a majority holds its definition.
+    ///
+    /// A stream without messages therefore survives a change of leader, with the same `stream_id`
+    /// on every member. When the quorum cannot be reached the local stream is removed again.
+    ///
+    /// # Errors
+    /// Same failures as [`Broker::create_stream`], plus [`LogError::NotLeader`] and
+    /// [`LogError::NoQuorum`] in cluster mode.
+    pub async fn create_stream_replicated(
+        &self,
+        config: StreamConfig,
+    ) -> BrokerResult<super::StreamSummary> {
+        let Some(node) = self.raft() else {
+            return self.create_stream(config);
+        };
+        self.require_leader()?;
+        let summary = self.create_stream(config)?;
+        let id = summary.meta.config.id();
+        if let Err(e) = self
+            .announce_stream(node, &id, &summary.meta, node.current_term())
+            .await
+        {
+            self.meta.delete_stream(&id)?;
+            return Err(e.into());
+        }
+        Ok(summary)
+    }
+
     /// Appends through Raft. Returns `None` on a standalone broker.
     ///
     /// The receipt is returned after a majority holds the record durably and this
@@ -269,23 +314,7 @@ impl Broker {
             return Ok(None);
         };
         let term = node.current_term();
-        let body = serde_json::to_string(&meta.config).map_err(LogError::from)?;
-        let stamp = (term, XxHash3_64::oneshot(body.as_bytes()));
-        let known = self
-            .replication
-            .announced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .copied();
-        if known != Some(stamp) {
-            node.propose_control(ENSURE_STREAM.to_owned(), body).await?;
-            self.replication
-                .announced
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id.clone(), stamp);
-        }
+        self.announce_stream(node, id, meta, term).await?;
         let context =
             serde_json::to_string(&(message_id, payload_sha256)).map_err(LogError::from)?;
         let dedup = DedupKey {

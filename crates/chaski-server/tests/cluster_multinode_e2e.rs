@@ -310,10 +310,33 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
             .as_u16(),
         201
     );
+    // The stream was created through the leader only. Every member must receive it from the
+    // Raft log, under the leader's stream_id.
+    let leader_id = s2
+        .broker
+        .get_stream("default", "forwarded.orders")
+        .await
+        .unwrap()
+        .meta
+        .stream_id;
     for follower in [&s1, &s3] {
-        let mut config = chaski_log::StreamConfig::new("default", "forwarded.orders");
-        config.schemaless = true;
-        follower.broker.create_stream(config).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match follower
+                .broker
+                .get_stream("default", "forwarded.orders")
+                .await
+            {
+                Ok(seen) => {
+                    assert_eq!(seen.meta.stream_id, leader_id);
+                    break;
+                }
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("stream never reached a follower: {e}"),
+            }
+        }
     }
     let fwd_resp = client
         .post(format!(
@@ -354,16 +377,31 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(leader_events["events"][0]["payload"]["order"], 99);
 
     for follower in [&s1, &s3] {
-        let events = follower
-            .broker
-            .read_events("default", "forwarded.orders", 1, 10)
-            .await
-            .unwrap();
+        // A majority is enough to acknowledge, so the other follower may apply a heartbeat later.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let events = loop {
+            let events = follower
+                .broker
+                .read_events("default", "forwarded.orders", 1, 10)
+                .await
+                .unwrap();
+            if !events.is_empty() || std::time::Instant::now() >= deadline {
+                break events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         assert_eq!(events.len(), 1);
         let data: Value =
             serde_json::from_slice(&events[0].event.as_ref().unwrap().payload).unwrap();
         assert_eq!(data["order"], 99);
-        assert!(follower.raft_node.checkpoint().await.unwrap() > 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while follower.raft_node.checkpoint().await.unwrap() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "follower never checkpointed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
     let _ = tx1.send(());
     let _ = tx2.send(());
