@@ -4,7 +4,7 @@
 //! against Server-Side Request Forgery (SSRF) by validating URL schemes, host
 //! allow/deny lists, and both literal and DNS-resolved IP addresses.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -121,12 +121,27 @@ pub enum EgressViolation {
 pub struct ValidatedTarget {
     /// Normalized scheme (`"http"` or `"https"`).
     pub scheme: String,
-    /// Normalized lowercase host (without brackets for IPv6).
+    /// Normalized lowercase host (without brackets for IPv6 or trailing DNS dot).
     pub host: String,
     /// Effective TCP port.
     pub port: u16,
     /// IP addresses validated for this target (may be empty if firewall is disabled or host is allowlisted).
     pub resolved_ips: Vec<IpAddr>,
+}
+
+impl ValidatedTarget {
+    /// Returns pinned [`SocketAddr`]s (`(ip, port)`) validated during DNS resolution.
+    ///
+    /// Outbound HTTP clients MUST pin these addresses (e.g. via
+    /// `reqwest::ClientBuilder::resolve_to_addrs`) and disable automatic redirects
+    /// to prevent DNS rebinding / validate-then-dial TOCTOU SSRF.
+    #[must_use]
+    pub fn socket_addrs(&self) -> Vec<SocketAddr> {
+        self.resolved_ips
+            .iter()
+            .map(|&ip| SocketAddr::new(ip, self.port))
+            .collect()
+    }
 }
 
 /// Thread-safe, hot-reloadable SSRF & egress firewall.
@@ -286,7 +301,7 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
 }
 
 const fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     v4.is_private()
         || v4.is_loopback()
         || v4.is_link_local()
@@ -294,8 +309,14 @@ const fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || v4.is_unspecified()
         || a == 0 // 0.0.0.0/8 ("this network")
-        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale
-        || a >= 240 // 240.0.0.0/4 reserved
+        || (a == 100 && (b & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale (RFC 6598)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF Protocol Assignments (RFC 6890)
+        || (a == 192 && b == 0 && c == 2) // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+        || (a == 192 && b == 88 && c == 99) // 192.88.99.0/24 deprecated 6to4 relay (RFC 7526)
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking (RFC 2544)
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
+        || a >= 240 // 240.0.0.0/4 reserved + 255.255.255.255
 }
 
 const fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
@@ -303,9 +324,64 @@ const fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
         return is_forbidden_ipv4(v4);
     }
     let segs = v6.segments();
+    // IPv4-compatible IPv6 `::/96` (deprecated RFC 4291, e.g. `::127.0.0.1`).
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        return true;
+    }
+    // IPv4-translated `::ffff:0:0:0/96` (RFC 2765).
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0xffff
+        && segs[5] == 0
+    {
+        return true;
+    }
+    // NAT64 Well-Known Prefix `64:ff9b::/96` (RFC 6052) embeds IPv4 in last 32 bits.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_forbidden_ipv4(embedded);
+    }
+    // NAT64 Local-Use Prefix `64:ff9b:1::/48` (RFC 8215).
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    // Discard-only `100::/64` (RFC 6666).
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+    // Teredo `2001::/32` (RFC 4380), Benchmarking `2001:2::/48` (RFC 5180),
+    // ORCHID/ORCHIDv2 `2001:10::/28` & `2001:20::/28`, Documentation `2001:db8::/32` (RFC 3849).
+    let is_special_2001 = segs[0] == 0x2001
+        && (segs[1] == 0x0000
+            || (segs[1] == 0x0002 && segs[2] == 0)
+            || (segs[1] & 0xfff0) == 0x0010
+            || (segs[1] & 0xfff0) == 0x0020
+            || segs[1] == 0x0db8);
+    // 6to4 `2002::/16` (RFC 3056, embeds IPv4 in segs[1..=2]).
+    let is_6to4 = segs[0] == 0x2002;
     let is_ula = (segs[0] & 0xfe00) == 0xfc00; // fc00::/7
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80; // fe80::/10
-    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0; // fec0::/10 deprecated site-local
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || is_nat64_local
+        || is_discard
+        || is_special_2001
+        || is_6to4
+        || is_ula
+        || is_link_local
+        || is_site_local
 }
 
 /// Checks whether a normalized lowercase hostname matches a pattern
@@ -378,6 +454,8 @@ fn parse_http_url(raw: &str) -> Result<(String, String, u16), EgressViolation> {
         (host_port.to_ascii_lowercase(), default_port)
     };
 
+    // Normalize trailing DNS root dot (e.g. `localhost.` / `metadata.google.internal.`).
+    let host = host.trim_end_matches('.').to_owned();
     if host.is_empty() {
         return Err(EgressViolation::InvalidUrl("empty host".to_owned()));
     }
@@ -402,11 +480,34 @@ mod tests {
             "100.64.0.1",      // CGNAT
             "0.0.0.0",
             "224.0.0.1",
+            "192.0.0.1",       // RFC 6890 IETF protocol assignments
+            "192.0.2.1",       // RFC 5737 TEST-NET-1
+            "192.88.99.1",     // RFC 7526 deprecated 6to4 relay
+            "198.18.0.1",      // RFC 2544 benchmarking
+            "198.19.255.254",  // RFC 2544 benchmarking
+            "198.51.100.1",    // RFC 5737 TEST-NET-2
+            "203.0.113.1",     // RFC 5737 TEST-NET-3
+            "240.0.0.1",       // Class E reserved
+            "255.255.255.255", // Broadcast
             "::1",
             "::",
+            "::127.0.0.1",              // IPv4-compatible IPv6
+            "::ffff:0:127.0.0.1",       // IPv4-translated
+            "64:ff9b::169.254.169.254", // NAT64 -> IMDS
+            "64:ff9b::127.0.0.1",       // NAT64 -> loopback
+            "64:ff9b:1::1",             // NAT64 local-use
+            "100::1",                   // Discard-only
+            "2001::1",                  // Teredo
+            "2001:2::1",                // Benchmarking
+            "2001:10::1",               // ORCHID
+            "2001:20::1",               // ORCHIDv2
+            "2001:db8::1",              // Documentation
+            "2002:7f00:0001::1",        // 6to4 -> 127.0.0.1
+            "2002:a9fe:a9fe::1",        // 6to4 -> 169.254.169.254
             "fc00::1",
             "fd12:3456::1",
             "fe80::1",
+            "fec0::1", // Deprecated site-local
             "ff02::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",

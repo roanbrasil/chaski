@@ -121,6 +121,7 @@ impl StreamableHttpUpstream {
     pub fn new(config: &UpstreamServerConfig) -> McpResult<Self> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| McpError::Upstream {
                 server: config.name.clone(),
