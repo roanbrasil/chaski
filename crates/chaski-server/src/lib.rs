@@ -6,6 +6,7 @@ pub mod ai_http;
 pub mod auth_http;
 pub mod budget_http;
 pub mod cluster_http;
+pub mod commerce_http;
 pub mod config;
 pub mod connect_http;
 pub mod context_http;
@@ -483,6 +484,9 @@ where
             Arc::clone(&sec_for_task),
         ))
         .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
+        .merge(commerce_http::build_commerce_router(Arc::clone(
+            &sec_for_task,
+        )))
         .merge(cluster_http::build_cluster_router(
             raft_for_task,
             raft_transport_for_task,
