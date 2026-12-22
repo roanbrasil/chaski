@@ -326,12 +326,27 @@ async fn require_cluster_admin_when_enforcing(
     }
 }
 
+fn is_safe_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 async fn forward_publish_to_leader(
     State(state): State<ClusterState>,
     Path((ns, stream)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if !is_safe_path_segment(&ns) || !is_safe_path_segment(&stream) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid namespace or stream identifier" })),
+        )
+            .into_response();
+    }
     let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
     let mtls_hdr = headers
         .get("x-client-cert-subject")
@@ -369,8 +384,20 @@ async fn forward_publish_to_leader(
             .into_response();
     };
 
-    let target_url = format!("{target_base}/v1/namespaces/{ns}/streams/{stream}/events");
-    let mut req_builder = state.client.post(&target_url).json(&body);
+    let mut target_url = match reqwest::Url::parse(&target_base) {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("invalid leader base URL: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    if let Ok(mut segs) = target_url.path_segments_mut() {
+        segs.extend(["v1", "namespaces", &ns, "streams", &stream, "events"]);
+    }
+    let mut req_builder = state.client.post(target_url).json(&body);
     if let Some(auth) = auth_hdr {
         req_builder = req_builder.header("authorization", auth);
     }
