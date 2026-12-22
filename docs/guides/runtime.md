@@ -138,3 +138,25 @@ same temporary volume and checks history for exactly one matching ID and payload
 It removes each test container and anonymous volume. It never targets an existing
 broker. This is a crash recovery test, not a guarantee of exactly-once consumer
 side effects or compatibility with an existing production volume.
+
+The check generates a temporary administrator token and master key for each
+container. It requires anonymous overview requests to return 401 and uses
+separate producer and consumer grants for the event checks. The consumer
+grant is reused across the restart. These credentials are disposable and
+visible to Docker administrators. Never supply production secrets.
+
+Run the storage exhaustion check separately on a Linux Docker host.
+
+```sh
+python3 tools/check_container_restart.py IMAGE --full-disk
+```
+
+This mode mounts a private 64 MiB tmpfs at the disposable container's data
+directory. It requires the image's runtime UID 10001 and the Debian utilities
+stat, dd and rm. The test writes a baseline event, verifies the mount type
+and capacity, fills the remaining blocks with a bounded write and checks
+that a larger synchronous publish fails. It removes the filler, retries the
+same event ID and reads back both payloads exactly once in order. A successful
+retry alone is insufficient. A history error or payload mismatch blocks
+image promotion. This test checks recovery in the running process. The
+tmpfs disappears on stop, so the separate restart check uses a Docker volume.
