@@ -20,7 +20,7 @@
 
 [Architecture diagrams and integration boundaries](AGENT_ARCHITECTURE.md) · [Live Docs & Diagrams Gallery](https://chaski.daath.ai/)
 
-[Security and deployment controls](SECURITY.md) · [Production acceptance criteria and research evidence](docs/guides/enterprise-readiness.md)
+[Security, production acceptance criteria and research evidence](docs/guides/enterprise-readiness.md)
 
 ## Why Chaski?
 

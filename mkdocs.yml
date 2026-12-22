@@ -84,6 +84,8 @@ nav:
   - Architecture & Benchmarks:
       - Análise dos 15 capítulos de EDAA: design/edaa-review.md
       - Latência, armazenamento e compressão: benchmarks/latency.md
+      - Reliable storage and broker comparison: benchmarks/reliability.md
+      - Write queue, replication and vector migration: benchmarks/queue-and-replication.md
       - Core Architecture: design/00-architecture.md
       - Roadmap: design/01-roadmap.md
       - Semantic Event Architecture: design/02-semantic-architecture-roadmap.md
