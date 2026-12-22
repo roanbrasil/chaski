@@ -398,7 +398,7 @@ impl Boundary {
 
 /// Returns the bearer token, `None` without an `Authorization` header, or an error when the
 /// header is repeated or malformed.
-fn single_bearer(headers: &HeaderMap) -> Result<Option<&str>, ()> {
+pub(crate) fn single_bearer(headers: &HeaderMap) -> Result<Option<&str>, ()> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let Some(first) = values.next() else {
         return Ok(None);

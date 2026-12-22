@@ -474,6 +474,45 @@ async fn a_metrics_key_reads_metrics_and_nothing_else() {
 }
 
 #[tokio::test]
+async fn an_ai_key_cannot_escape_its_limits() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    let ask = async |authorization: String, model: &str, max_tokens: u32| {
+        let response = node
+            .http
+            .post(format!(
+                "http://{}/ai/v1/chat/completions",
+                node.running.http_addr
+            ))
+            .header("authorization", authorization)
+            .json(&json!({ "model": model, "max_tokens": max_tokens,
+                           "messages": [{ "role": "user", "content": "hello" }] }))
+            .send()
+            .await
+            .unwrap();
+        response.status()
+    };
+    let (status, body) = node
+        .post(
+            "/admin/v1/ai/keys",
+            None,
+            json!({ "agent_id": "a", "max_cost_usd_micros": 5000,
+                    "allowed_models": ["chaski-echo"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let key = body["key"].as_str().unwrap_or_else(|| panic!("{body}"));
+    for spaces in [" ", "  ", "   "] {
+        let header = || format!("Bearer{spaces}{key}");
+        assert!(ask(header(), "chaski-echo", 10).await.is_success());
+        assert!(!ask(header(), "chaski-echo-alt", 10).await.is_success());
+        // More tokens than the budget pays for: refused before the provider is called.
+        assert!(!ask(header(), "chaski-echo", 100_000).await.is_success());
+    }
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn a_signed_webhook_needs_no_credential_but_obeys_policy_and_replay_protection() {
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;

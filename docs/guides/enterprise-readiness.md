@@ -43,7 +43,7 @@ The Helm chart expects a pre-provisioned Secret named by existingSecret containi
 
 Give each agent its own API key, limited to its namespaces. The same key works on HTTP, gRPC, MCP and A2A. MCP tools and A2A tasks are limited to the namespaces of the key, and tool sandbox policies apply to the authenticated agent. Combine the key with a sandbox policy that lists allowed_tools and allowed_streams.
 
-Use gateway virtual keys for chat and embeddings. Their hashed records and spend persist. Requests interrupted by a crash release their reservation at the next start, so reconcile with the provider's bill. Rate windows remain in memory.
+Use gateway virtual keys for chat and embeddings. Their hashed records and spend persist. Send `max_tokens` when the budget is tight: without it, the gateway reserves for 256 completion tokens, and concurrent calls with longer answers can pass the limit. Requests interrupted by a crash release their reservation at the next start, so reconcile with the provider's bill. Rate windows remain in memory.
 
 HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, inbound sources and MCP triggers persist. These registries are still in memory and must be recreated after a restart: agents, windows, wire taps, splitters, MCP servers, A2A remotes and connectors.
 

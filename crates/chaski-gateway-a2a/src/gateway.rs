@@ -472,7 +472,12 @@ impl A2aGateway {
         };
         let _ = self.events.send(event.clone());
 
-        let push = self.push_configs.read().await.get(&task.id).cloned();
+        let push = if is_final {
+            // Nothing follows the final update, so its configuration is no longer needed.
+            self.push_configs.write().await.remove(&task.id)
+        } else {
+            self.push_configs.read().await.get(&task.id).cloned()
+        };
         if let Some(cfg) = push {
             self.push_notifications_sent.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {

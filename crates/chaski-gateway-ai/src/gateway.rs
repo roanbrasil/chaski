@@ -57,6 +57,9 @@ pub trait SemanticCache: Send + Sync {
     }
 }
 
+/// Completion tokens assumed for the reservation when a request sets no `max_tokens`.
+const ASSUMED_COMPLETION_TOKENS: u64 = 256;
+
 #[derive(Debug, Clone)]
 struct CircuitState {
     consecutive_failures: u32,
@@ -450,7 +453,15 @@ impl AiGateway {
         mut req: ChatCompletionRequest,
     ) -> GatewayResult<ChatCompletionResponse> {
         let started = Instant::now();
-        let estimated_reservation_micros = 500u64; // $0.0005 upfront reservation
+        let prompt_bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
+        let estimated_reservation_micros = self
+            .estimate(
+                &req.model,
+                prompt_bytes,
+                req.max_tokens.map_or(ASSUMED_COMPLETION_TOKENS, u64::from),
+                500,
+            )
+            .await;
 
         // 0. Token-Storm Burst Circuit Breaker (priority-lane load shedding)
         if let Err(reason) = self.storm_limiter.check_admission(ctx.priority).await {
@@ -604,7 +615,17 @@ impl AiGateway {
         }
 
         // 4. Resolve provider fallback chain & execute with circuit breakers
-        let chain = self.resolve_chain(&req.model).await?;
+        let chain = match self.resolve_chain(&req.model).await {
+            Ok(chain) => chain,
+            Err(err) => {
+                self.release_reservation(
+                    reserved_key_hash.as_deref(),
+                    estimated_reservation_micros,
+                )
+                .await;
+                return Err(err);
+            }
+        };
         let mut last_error = String::new();
         let mut chosen_provider = String::new();
         let mut response: Option<ChatCompletionResponse> = None;
@@ -657,26 +678,8 @@ impl AiGateway {
             });
         };
 
-        // 5. Post-call guardrails
-        {
-            let guards = self.post_guardrails.read().await;
-            for g in guards.iter() {
-                match g.check(&req, &mut resp) {
-                    Ok(Some(note)) => guardrail_notes.push(format!("{}:{note}", g.name())),
-                    Ok(None) => {}
-                    Err(err) => {
-                        self.release_reservation(
-                            reserved_key_hash.as_deref(),
-                            estimated_reservation_micros,
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        // 6. Settle actual token/USD cost against reservation
+        // 5. Settle actual token/USD cost against reservation. The provider bills the call even if
+        // a guardrail then withholds the answer.
         let pricing = self.rate(&resp.model, &req.model).await;
         let cost_micros = pricing.cost_usd_micros(resp.usage);
         self.settle_reservation(
@@ -688,6 +691,13 @@ impl AiGateway {
         self.storm_limiter
             .record_tokens(resp.usage.total_tokens)
             .await;
+
+        // 6. Post-call guardrails
+        for g in self.post_guardrails.read().await.iter() {
+            if let Some(note) = g.check(&req, &mut resp)? {
+                guardrail_notes.push(format!("{}:{note}", g.name()));
+            }
+        }
 
         // Never fill a newer revision with an older inference.
         if current() {
@@ -733,10 +743,19 @@ impl AiGateway {
         mut ctx: CallContext,
         req: EmbeddingRequest,
     ) -> GatewayResult<EmbeddingResponse> {
+        let input_bytes = req.input.iter().map(String::len).sum();
+        let estimate = self.estimate(&req.model, input_bytes, 0, 100).await;
         let reserved = self
-            .authorize_and_reserve(&mut ctx, &req.model, 100)
+            .authorize_and_reserve(&mut ctx, &req.model, estimate)
             .await?;
-        let chain = self.resolve_chain(&req.model).await?;
+        let chain = match self.resolve_chain(&req.model).await {
+            Ok(chain) => chain,
+            Err(err) => {
+                self.release_reservation(reserved.as_deref(), estimate)
+                    .await;
+                return Err(err);
+            }
+        };
         let mut last_error = String::new();
 
         for provider_name in &chain {
@@ -750,7 +769,7 @@ impl AiGateway {
                         .rate(&resp.model, &req.model)
                         .await
                         .cost_usd_micros(resp.usage);
-                    self.settle_reservation(reserved.as_deref(), 100, cost)
+                    self.settle_reservation(reserved.as_deref(), estimate, cost)
                         .await;
                     self.record_usage(resp.usage.total_tokens, cost, false)
                         .await;
@@ -762,11 +781,26 @@ impl AiGateway {
             }
         }
 
-        self.release_reservation(reserved.as_deref(), 100).await;
+        self.release_reservation(reserved.as_deref(), estimate)
+            .await;
         Err(GatewayError::AllProvidersFailed {
             model: req.model,
             last_error,
         })
+    }
+
+    /// Cost to hold back before a call, so that concurrent calls cannot pass a budget that their
+    /// combined cost exceeds. Counts three bytes per prompt token.
+    async fn estimate(&self, model: &str, bytes: usize, completion: u64, at_least: u64) -> u64 {
+        let usage = crate::types::Usage {
+            prompt_tokens: bytes as u64 / 3,
+            completion_tokens: completion,
+            total_tokens: 0,
+        };
+        self.rate(model, model)
+            .await
+            .cost_usd_micros(usage)
+            .max(at_least)
     }
 
     async fn resolve_chain(&self, model: &str) -> GatewayResult<Vec<String>> {

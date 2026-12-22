@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool sandbox policies apply to the authenticated agent. MCP and A2A callers stay inside their namespaces.
 - Outbound requests check the address after DNS resolution. The egress firewall reads URLs with the parser of the HTTP client, which closes a bypass with a backslash.
 - PII subject IDs are limited to 256 bytes, and a new subject no longer rewrites the keys of all others.
+- An AI Gateway key could skip its budget, model list and namespace with extra spaces in the `Authorization` header.
+- AI calls reserve budget for the prompt and `max_tokens`, and are charged even if a guardrail withholds the answer or the client disconnects.
+- History reads stay within 8 MiB on streams with many partitions. Finished tasks are forgotten once 20,000 tasks are in memory.
 - Raft peer RPCs need a shared secret outside an open loopback cluster.
 - A replayed inbound webhook is deduplicated.
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.

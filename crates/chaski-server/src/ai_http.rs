@@ -36,13 +36,11 @@ pub fn build_ai_router(gateway: Arc<AiGateway>) -> Router {
 }
 
 fn extract_context(headers: &HeaderMap) -> CallContext {
-    let virtual_key = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
+    // Read exactly as the boundary reads it: a key it accepted must never pass here as "no key",
+    // because that skips the budget, the model list and the namespace of the key.
+    let virtual_key = crate::boundary::single_bearer(headers)
+        .ok()
+        .flatten()
         .filter(|k| k.starts_with("chk_") && !k.starts_with("chk_ak_"))
         .map(ToOwned::to_owned);
 
@@ -89,7 +87,12 @@ async fn chat_completions(
 ) -> Result<Response, AiHttpError> {
     let want_stream = req.stream;
     let ctx = extract_context(&headers);
-    let resp = state.gateway.chat_completion(ctx, req).await?;
+    // Runs to the end even if the client disconnects: the provider bills the call either way, and
+    // the spend must reach the budget of the key.
+    let gateway = Arc::clone(&state.gateway);
+    let resp = tokio::spawn(async move { gateway.chat_completion(ctx, req).await })
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))??;
 
     if !want_stream {
         return Ok(Json(resp).into_response());
@@ -126,7 +129,10 @@ async fn embeddings(
     Json(req): Json<EmbeddingRequest>,
 ) -> Result<Json<serde_json::Value>, AiHttpError> {
     let ctx = extract_context(&headers);
-    let resp = state.gateway.embeddings(ctx, req).await?;
+    let gateway = Arc::clone(&state.gateway);
+    let resp = tokio::spawn(async move { gateway.embeddings(ctx, req).await })
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))??;
     Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
 }
 

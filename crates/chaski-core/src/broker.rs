@@ -25,6 +25,8 @@ use crate::envelope::{
 };
 use crate::error::{BrokerError, BrokerResult};
 
+/// Payload bytes after which a history read stops adding events.
+const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 4096;
 
 /// Result of publishing an event to a stream.
@@ -994,7 +996,7 @@ impl Broker {
         for p in 0..meta.config.partitions {
             let records = self
                 .log
-                .read(&id, p, from_sequence.max(1), cap, 8 * 1024 * 1024)
+                .read(&id, p, from_sequence.max(1), cap, MAX_READ_BYTES)
                 .await?;
             for rec in records {
                 if rec.is_expired(current_ns) {
@@ -1012,17 +1014,25 @@ impl Broker {
                     });
                 }
             }
-        }
-
-        out.sort_by_key(|d| {
-            (
-                d.event.as_ref().map_or(0, |e| e.time_ns),
-                d.partition,
-                d.sequence,
-            )
-        });
-        if out.len() > cap {
-            out.truncate(cap);
+            // Trim after each partition: a stream can have thousands of them.
+            out.sort_by_key(|d| {
+                (
+                    d.event.as_ref().map_or(0, |e| e.time_ns),
+                    d.partition,
+                    d.sequence,
+                )
+            });
+            let mut bytes = 0;
+            let fits = out
+                .iter()
+                .take(cap)
+                .take_while(|d| {
+                    let within = bytes < MAX_READ_BYTES;
+                    bytes += d.event.as_ref().map_or(0, |e| e.payload.len());
+                    within
+                })
+                .count();
+            out.truncate(fits);
         }
         Ok(out)
     }
