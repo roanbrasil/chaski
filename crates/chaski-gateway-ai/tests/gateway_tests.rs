@@ -77,12 +77,12 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
         .await;
     assert!(matches!(inj, Err(GatewayError::GuardrailBlocked { .. })));
 
-    // 2. Virtual key with tight budget ($0.001 = 1000 micros)
+    // 2. Virtual key with tight budget ($0.002: one call reserves up to 1291 micros)
     let (raw_key, _) = gw
         .create_virtual_key(
             "agent-1",
             "default",
-            1_000,
+            2_000,
             10,
             vec!["smart-alias".to_owned()],
         )
