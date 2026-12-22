@@ -83,6 +83,7 @@ jobs:
         run: |
           python3 tools/check_partial_write.py
           python3 tools/check_offline_restore.py
+          python3 tools/trace_write_slo.py --count 210 "$RUNNER_TEMP/write-smoke.csv"
 
   msrv:
     name: MSRV Check (1.90)

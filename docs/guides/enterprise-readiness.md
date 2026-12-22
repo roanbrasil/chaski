@@ -34,7 +34,7 @@ The [security guide](security.md) describes open and closed brokers, credentials
 
 1. Stop the broker and copy all data and metadata roots as one generation. Keep the previous binary, deployment configuration and secret versions. Never copy an active redb file as a backup.
 2. Restore to empty independent roots with matching secrets and mount points. Configure a local trusted proxy for TLS. Use a restricted management service identity for administrative calls. Operators sign in to the console with an administrator API key.
-3. Verify key revocations, grant expiry, protected payloads, audit continuity and consumer offsets before resuming producers. The automated smoke test covers a stopped single-root restore on the same machine. Cross-host recovery remains unverified.
+3. Verify key revocations, grant expiry, protected payloads, audit continuity and consumer offsets before resuming producers. The [offline recovery drill](runtime.md#offline-recovery-drill) covers stopped single-root and split-volume restores on the same machine. Cross-host recovery remains unverified.
 4. For rollback, quiesce producers and restore the matched generation. Reconcile writes since the backup and reapply later revocations before authorizing clients. Old binaries must remain isolated.
 
 The Helm chart expects a pre-provisioned Secret named by existingSecret containing CHASKI_STREAM_ADMIN_TOKEN and CHASKI_MASTER_KEK_B64. It uses authenticated network listeners. Terminate TLS and limit ingress separately. The systemd unit uses the restricted loopback profile and a root-only /etc/chaski/credentials.env file. Supply the same two secrets through your deployment environment for Compose. Restrict access to container metadata. Configure monitoring with an authenticated proxy before scraping metrics.
@@ -84,9 +84,21 @@ Run cargo deny --locked check advisories and npm audit --audit-level=high from t
 Choose objectives using [Google SRE guidance](https://sre.google/sre-book/service-level-objectives/). The following illustrative threshold is not a contractual SLO.
 
 ```sh
+cargo build --locked --release -p chaski-server
+export CHASKI_BIN="$PWD/target/release/chaski-server"
 python3 tools/test_write_slo.py
+python3 tools/trace_write_slo.py --profile default --rate 120 --count 7200 run.csv
 python3 tools/check_write_slo.py --expected 7200 --deadline-ms 100 --required 0.999 run.csv
 ```
+
+The trace generator starts a restricted disposable broker with per-stream grants,
+synchronous publishing, 16 workers and a 1 KiB payload before JSON encoding.
+Use a new output filename for each run. Repeat with `--profile lightweight`.
+It measures local HTTP calls including client scheduling and connection setup.
+It checks accepted IDs in sequence order and payloads after restart. Treat a
+failed generator as an invalid run even when it wrote a complete CSV. Keep
+each scheduled run below nine minutes to avoid grant expiry. Use separate
+long-duration tests with credential renewal for soak testing.
 
 Supply one CSV per empty single-partition stream with unique IDs, no retries and columns arrival, status, sequence, dispatch_lag_ms, total_ms. Arrival indices start at zero. Times start at the planned arrival. Use status 202 and a positive sequence for a successful publish, zero sequence for failures, and status zero for transport errors. The checker requires complete arrival and sequence sets. Its numerator includes only successes within deadline. Every scheduled attempt counts in the denominator. Any failed run returns a nonzero exit status. This measures producer responses. Verify consumer completion and business effects independently.
 Use a private maintainer channel for security reports. If GitHub private vulnerability reporting is available, use the repository Security tab. Include the affected version, deployment profile, affected boundary and a sanitized description of expected and observed behavior. Keep tokens, keys, customer events and sensitive logs out of public issues.
