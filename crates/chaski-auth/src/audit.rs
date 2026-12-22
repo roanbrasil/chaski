@@ -451,35 +451,35 @@ impl AuditChain {
 async fn read_all_entries_from_broker(broker: &Broker) -> AuthResult<Vec<AuditEntry>> {
     const PAGE: usize = 500;
     let mut from_seq = 1u64;
-    let mut out = Vec::new();
+    let mut out: Vec<(u64, AuditEntry)> = Vec::new();
     loop {
-        let Ok(deliveries) = broker
+        let deliveries = match broker
             .read_events("default", SECURITY_AUDIT_STREAM, from_seq, PAGE)
             .await
-        else {
-            break;
+        {
+            Ok(d) => d,
+            Err(chaski_core::BrokerError::StreamNotFound { .. }) => break,
+            Err(err) => return Err(AuthError::Broker(err)),
         };
         if deliveries.is_empty() {
             break;
         }
-        let count = deliveries.len();
         let mut max_stream_seq = from_seq;
         for d in deliveries {
-            if d.sequence >= max_stream_seq {
+            if d.sequence > max_stream_seq {
                 max_stream_seq = d.sequence;
             }
             if let Some(env) = d.event {
                 let entry: AuditEntry = serde_json::from_slice(&env.payload)?;
-                out.push(entry);
+                out.push((d.sequence, entry));
             }
         }
-        if count < PAGE {
-            break;
-        }
+        // Advance past the highest log offset seen (never stop early on byte-limited short pages).
         from_seq = max_stream_seq.saturating_add(1);
     }
-    out.sort_by_key(|e| e.seq);
-    Ok(out)
+    // Preserve physical log offset order so sequence tampering/reordering is caught by verify_audit_chain.
+    out.sort_by_key(|(offset, _)| *offset);
+    Ok(out.into_iter().map(|(_, entry)| entry).collect())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -710,5 +710,64 @@ mod tests {
         let report = audit.verify_stored_chain().await.expect("verify chain");
         assert!(report.valid);
         assert_eq!(report.entries_checked, ok_count);
+    }
+
+    #[tokio::test]
+    async fn large_audit_chain_past_500_entries_verifies_after_restart() {
+        let dir = tempdir().expect("tempdir");
+        let big_reason = "r".repeat(3000);
+        {
+            let broker = Broker::open(dir.path()).expect("open broker 1");
+            let audit = Arc::new(AuditChain::with_config(
+                broker,
+                1024,
+                64,
+                AuditPolicy::Mandatory,
+            ));
+            let mut handles = Vec::new();
+            for i in 0..520 {
+                let a = Arc::clone(&audit);
+                let reason = format!("{big_reason}-{i}");
+                handles.push(tokio::spawn(async move {
+                    a.try_append(
+                        "agent:large",
+                        "publish",
+                        "default",
+                        "orders",
+                        "order.created",
+                        "allow",
+                        &reason,
+                    )
+                    .await
+                }));
+            }
+            for h in handles {
+                h.await.expect("join").expect("audit commit");
+            }
+        }
+        // Reopen on same directory and verify all 520 large entries across byte-limited pages
+        {
+            let broker = Broker::open(dir.path()).expect("open broker 2");
+            let audit = AuditChain::with_config(broker, 256, 64, AuditPolicy::Mandatory);
+            let report = audit.verify_stored_chain().await.expect("verify 520");
+            assert!(report.valid);
+            assert_eq!(report.entries_checked, 520);
+            let next = audit
+                .try_append(
+                    "agent:large",
+                    "publish",
+                    "default",
+                    "orders",
+                    "order.created",
+                    "allow",
+                    "post-restart",
+                )
+                .await
+                .expect("post-restart append");
+            assert_eq!(next.seq, 521);
+            let report2 = audit.verify_stored_chain().await.expect("verify 521");
+            assert!(report2.valid);
+            assert_eq!(report2.entries_checked, 521);
+        }
     }
 }

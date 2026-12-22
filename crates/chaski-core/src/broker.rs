@@ -893,11 +893,29 @@ impl Broker {
         }
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
-        if self.meta.get_stream(&id)?.is_none() {
+        let meta = if let Some(existing) = self.meta.get_stream(&id)? {
+            existing
+        } else {
             let mut cfg = StreamConfig::new(&ns, stream);
             cfg.schemaless = true;
+            cfg.partitions = 1;
             cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
-            let _ = self.create_stream(cfg);
+            match self.create_stream(cfg) {
+                Ok(_) | Err(BrokerError::StreamAlreadyExists { .. }) => self
+                    .meta
+                    .get_stream(&id)?
+                    .ok_or_else(|| BrokerError::StreamNotFound {
+                        namespace: ns.clone(),
+                        name: stream.to_owned(),
+                    })?,
+                Err(err) => return Err(err),
+            }
+        };
+        if meta.config.partitions != 1 {
+            return Err(BrokerError::InvalidArgument(format!(
+                "audit stream '{ns}/{stream}' must have exactly 1 partition (found {})",
+                meta.config.partitions
+            )));
         }
         let mut records = Vec::with_capacity(events.len());
         for event in &mut events {
