@@ -1,12 +1,16 @@
 //! RBAC, namespace isolation, per-event-type publish ACLs, and wildcard subscription filtering.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::error::{AuthError, AuthResult};
 use crate::identity::{Principal, PrincipalKind};
+use crate::store::SecurityStore;
+
+const STORE_KEY_RBAC_RULES: &str = "auth.rbac_rules";
 
 /// Broker action subject to RBAC/ACL evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,6 +93,7 @@ pub struct AuthzRequest<'a> {
 #[derive(Debug)]
 pub struct RbacEngine {
     rules: RwLock<BTreeMap<String, AclRule>>,
+    store: Option<Arc<SecurityStore>>,
 }
 
 impl Default for RbacEngine {
@@ -185,17 +190,50 @@ impl RbacEngine {
         }
         Self {
             rules: RwLock::new(map),
+            store: None,
+        }
+    }
+
+    /// Creates a durable [`RbacEngine`] backed by `store`, restoring persisted ACL rules
+    /// across restarts (or seeding default rules on first boot).
+    #[must_use]
+    pub fn with_store(store: Arc<SecurityStore>) -> Self {
+        let map = store
+            .get_json::<BTreeMap<String, AclRule>>(STORE_KEY_RBAC_RULES)
+            .unwrap_or_else(|| {
+                let default_engine = Self::with_default_rules();
+                default_engine.rules.into_inner()
+            });
+        Self {
+            rules: RwLock::new(map),
+            store: Some(store),
         }
     }
 
     /// Inserts or updates an [`AclRule`] live (zero restart).
     pub async fn upsert_rule(&self, rule: AclRule) {
-        self.rules.write().await.insert(rule.id.clone(), rule);
+        let snapshot = {
+            let mut guard = self.rules.write().await;
+            guard.insert(rule.id.clone(), rule);
+            self.store.is_some().then(|| guard.clone())
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_RBAC_RULES, &snap);
+        }
     }
 
     /// Deletes an [`AclRule`] by `id`. Returns `true` if removed.
     pub async fn delete_rule(&self, id: &str) -> bool {
-        self.rules.write().await.remove(id).is_some()
+        let (removed, snapshot) = {
+            let mut guard = self.rules.write().await;
+            let removed = guard.remove(id).is_some();
+            let snap = (removed && self.store.is_some()).then(|| guard.clone());
+            (removed, snap)
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_RBAC_RULES, &snap);
+        }
+        removed
     }
 
     /// Lists all active [`AclRule`]s sorted by ID.

@@ -4,6 +4,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::stream_access::{Access, Permit};
+use bytes::Bytes;
+use chaski_auth::{
+    Action, AuthzRequest, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER,
+    SecurityManager, stamp_verified_sender,
+};
 use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions};
 use chaski_log::{FsyncPolicy, StreamConfig};
 use chaski_proto::v1::admin_service_server::AdminService;
@@ -16,6 +21,7 @@ use chaski_proto::v1::{
     PublishRequest, PublishResponse, RequestMessage, ResetCursorRequest, ResetCursorResponse,
     ResponseMessage, StartPosition, StreamInfo, SubscribeRequest,
 };
+use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -26,6 +32,8 @@ use tonic::{Request, Response, Status, Streaming};
 #[derive(Debug, Clone)]
 pub struct GrpcBrokerService {
     pub(crate) access: Option<Arc<Access>>,
+    pub(crate) security: Option<Arc<SecurityManager>>,
+    pub(crate) schema_registry: Option<Arc<SchemaRegistry>>,
     broker: Arc<Broker>,
 }
 
@@ -36,11 +44,145 @@ impl GrpcBrokerService {
         Self {
             broker,
             access: None,
+            security: None,
+            schema_registry: None,
         }
     }
     fn permit<T>(&self, req: &Request<T>) -> Result<Option<Permit>, Status> {
         self.access.as_ref().map(|a| a.grpc(req)).transpose()
     }
+
+    async fn enforce_subscribe_security(
+        &self,
+        permit: Option<&Permit>,
+        metadata: &tonic::metadata::MetadataMap,
+        ns: &str,
+        stream: &str,
+    ) -> Result<(), Status> {
+        let Some(security) = self.security.as_ref() else {
+            return Ok(());
+        };
+        if !security.is_enforcing() {
+            return Ok(());
+        }
+        let principal = if let Some(p) = permit {
+            p.principal()
+        } else {
+            let auth_header = metadata.get("authorization").and_then(|v| v.to_str().ok());
+            let mtls_subject = metadata
+                .get("x-client-cert-subject")
+                .and_then(|v| v.to_str().ok());
+            security
+                .authenticate(auth_header, mtls_subject)
+                .await
+                .map_err(|e| Status::unauthenticated(e.to_string()))?
+        };
+        security
+            .authorize(
+                &principal,
+                &AuthzRequest {
+                    action: Action::Subscribe,
+                    namespace: ns,
+                    stream,
+                    event_type: "*",
+                },
+            )
+            .await
+            .map_err(|e| Status::permission_denied(e.to_string()))?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn enforce_publish_security(
+    security: Option<&Arc<SecurityManager>>,
+    schema_registry: Option<&Arc<SchemaRegistry>>,
+    permit: Option<&Permit>,
+    auth_header: Option<&str>,
+    mtls_subject: Option<&str>,
+    ns: &str,
+    stream: &str,
+    event: &mut v1::CloudEventEnvelope,
+) -> Result<(), Status> {
+    let Some(security) = security else {
+        return Ok(());
+    };
+    let eff_ns = if ns.trim().is_empty() { "default" } else { ns };
+
+    // 1. Enforce AuthN/AuthZ + verified sender stamping (aligned with HTTP `publish_event`)
+    let principal = if let Some(p) = permit {
+        p.principal()
+    } else {
+        security
+            .authenticate(auth_header, mtls_subject)
+            .await
+            .map_err(|e| Status::unauthenticated(e.to_string()))?
+    };
+    security
+        .authorize_publish(&principal, eff_ns, stream, &event.event_type)
+        .await
+        .map_err(|e| Status::permission_denied(e.to_string()))?;
+    if principal.auth_method != "anonymous" {
+        stamp_verified_sender(event, &principal);
+    }
+
+    // 2. Data-Plane Guardrails (secrets + prompt injection)
+    let scan = security
+        .inspect_event_payload(stream, &event.payload)
+        .await
+        .map_err(|v| Status::invalid_argument(v.to_string()))?;
+    if scan.redacted {
+        event.payload = Bytes::from(scan.payload);
+        event
+            .headers
+            .insert("x-chaski-secrets-redacted".to_owned(), "true".to_owned());
+    }
+
+    // 3. Ed25519 Event Provenance & Delegation verification
+    security
+        .verify_event_provenance(eff_ns, stream, event)
+        .await
+        .map_err(|e| Status::permission_denied(e.to_string()))?;
+
+    // 4. Automatic PII field-level AES-256-GCM envelope encryption (LGPD/GDPR)
+    let mut pii_fields = schema_registry.map_or_else(Vec::new, |reg| {
+        crate::http::resolve_schema_pii_fields(reg, eff_ns, stream)
+    });
+    if let Some(extra) = event.headers.get(PII_FIELDS_HEADER) {
+        for f in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !pii_fields.iter().any(|existing| existing == f) {
+                pii_fields.push(f.to_owned());
+            }
+        }
+    }
+    if !pii_fields.is_empty() {
+        let subject = event
+            .headers
+            .get(PII_SUBJECT_HEADER)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| event.partition_key.clone());
+        if !subject.trim().is_empty()
+            && let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&event.payload)
+        {
+            let count = security
+                .privacy()
+                .encrypt_pii_fields(&subject, &mut json_val, &pii_fields)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            if count > 0
+                && let Ok(enc_bytes) = serde_json::to_vec(&json_val)
+            {
+                event.payload = Bytes::from(enc_bytes);
+                event
+                    .headers
+                    .insert(PII_ENCRYPTED_HEADER.to_owned(), "true".to_owned());
+                event.headers.insert(PII_SUBJECT_HEADER.to_owned(), subject);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn check_publish(
@@ -82,11 +224,32 @@ impl BrokerService for GrpcBrokerService {
         request: Request<PublishRequest>,
     ) -> Result<Response<PublishResponse>, Status> {
         let permit = self.permit(&request)?;
+        let auth_hdr = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mtls_hdr = request
+            .metadata()
+            .get("x-client-cert-subject")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
         let req = request.into_inner();
         let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
         check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
+        enforce_publish_security(
+            self.security.as_ref(),
+            self.schema_registry.as_ref(),
+            permit.as_ref(),
+            auth_hdr.as_deref(),
+            mtls_hdr.as_deref(),
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let _slot = self
             .broker
             .admit_publish()
@@ -112,8 +275,20 @@ impl BrokerService for GrpcBrokerService {
         request: Request<Streaming<PublishRequest>>,
     ) -> Result<Response<Self::PublishStreamStream>, Status> {
         let permit = self.permit(&request)?;
+        let auth_hdr = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mtls_hdr = request
+            .metadata()
+            .get("x-client-cert-subject")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
+        let security = self.security.clone();
+        let schema_registry = self.schema_registry.clone();
         let (tx, rx) = mpsc::channel(128);
 
         tokio::spawn(async move {
@@ -128,6 +303,21 @@ impl BrokerService for GrpcBrokerService {
                         };
                         if let Err(err) =
                             check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)
+                        {
+                            let _ = tx.send(Err(err)).await;
+                            break;
+                        }
+                        if let Err(err) = enforce_publish_security(
+                            security.as_ref(),
+                            schema_registry.as_ref(),
+                            permit.as_ref(),
+                            auth_hdr.as_deref(),
+                            mtls_hdr.as_deref(),
+                            &req.namespace,
+                            &req.stream,
+                            &mut event,
+                        )
+                        .await
                         {
                             let _ = tx.send(Err(err)).await;
                             break;
@@ -175,6 +365,7 @@ impl BrokerService for GrpcBrokerService {
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let permit = self.permit(&request)?;
+        let metadata = request.metadata().clone();
         let req = request.into_inner();
         check_consume(
             permit.as_ref(),
@@ -182,6 +373,8 @@ impl BrokerService for GrpcBrokerService {
             &req.stream,
             &req.consumer_group,
         )?;
+        self.enforce_subscribe_security(permit.as_ref(), &metadata, &req.namespace, &req.stream)
+            .await?;
         let opts = sub_req_to_opts(req);
         let mut rx = self.broker.subscribe(opts).await.map_err(map_broker_err)?;
         let (tx, out_rx) = mpsc::channel(128);

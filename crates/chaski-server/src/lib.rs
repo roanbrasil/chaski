@@ -366,11 +366,15 @@ where
     let reflection_for_task = Arc::clone(&reflection);
     let budgets_for_task = Arc::clone(&budgets);
     let egress_for_obs = security.egress();
+    let security_for_grpc = Arc::clone(&security);
+    let schema_for_grpc = Arc::clone(&schema_registry);
     let handle = tokio::spawn(async move {
         let grpc_future = serve_grpc(
             grpc_listener,
             broker_for_task.clone(),
             access.clone(),
+            Some(security_for_grpc),
+            Some(schema_for_grpc),
             grpc_shutdown_rx,
         );
 
@@ -620,6 +624,8 @@ async fn serve_grpc(
     grpc_listener: TcpListener,
     broker_for_task: Arc<Broker>,
     access: Option<Arc<stream_access::Access>>,
+    security: Option<Arc<SecurityManager>>,
+    schema_registry: Option<Arc<SchemaRegistry>>,
     mut grpc_shutdown_rx: tokio::sync::broadcast::Receiver<()>,
 ) -> Result<(), tonic::transport::Error> {
     use tokio_stream::StreamExt as _;
@@ -632,6 +638,8 @@ async fn serve_grpc(
     let admin = access.clone();
     let mut grpc = GrpcBrokerService::new(Arc::clone(&broker_for_task));
     grpc.access = access.clone();
+    grpc.security = security;
+    grpc.schema_registry = schema_registry;
     TonicServer::builder()
         .add_service(BrokerServiceServer::new(grpc))
         .add_service(AdminServiceServer::with_interceptor(
@@ -680,8 +688,8 @@ where
         false,
         &config.data_dir.join("security.redb"),
     )?);
-    let mut router = http::lightweight(broker.clone(), schemas.clone(), security)
-        .merge(schema_http::build_schema_router(schemas));
+    let mut router = http::lightweight(broker.clone(), schemas.clone(), security.clone())
+        .merge(schema_http::build_schema_router(schemas.clone()));
     if let Some(policy) = schema_governance::Governance::load(&broker)? {
         router = router.layer(axum::Extension(policy));
     }
@@ -697,7 +705,14 @@ where
         let _ = http_rx.recv().await;
     });
     let (a, b, ()) = tokio::join!(
-        serve_grpc(grpc, broker.clone(), access, rx),
+        serve_grpc(
+            grpc,
+            broker.clone(),
+            access,
+            Some(Arc::clone(&security)),
+            Some(Arc::clone(&schemas)),
+            rx,
+        ),
         http,
         async move {
             shutdown.await;

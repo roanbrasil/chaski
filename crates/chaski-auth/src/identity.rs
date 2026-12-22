@@ -1,6 +1,7 @@
 //! Authentication (API keys, HS256 JWT, mTLS/SPIFFE identities) and verified sender stamping.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -10,6 +11,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
+use crate::store::SecurityStore;
+
+const STORE_KEY_API_KEYS: &str = "auth.api_keys";
 
 const KDF_ROUNDS: usize = 10_000;
 
@@ -98,7 +102,7 @@ pub struct ApiKeyRecord {
     pub revoked: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredKey {
     record: ApiKeyRecord,
     salt: String,
@@ -109,6 +113,7 @@ struct StoredKey {
 #[derive(Debug, Default)]
 pub struct ApiKeyStore {
     keys: RwLock<HashMap<String, StoredKey>>,
+    store: Option<Arc<SecurityStore>>,
 }
 
 impl ApiKeyStore {
@@ -116,6 +121,18 @@ impl ApiKeyStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a durable [`ApiKeyStore`] backed by `store`, restoring existing keys across restarts.
+    #[must_use]
+    pub fn with_store(store: Arc<SecurityStore>) -> Self {
+        let restored = store
+            .get_json::<HashMap<String, StoredKey>>(STORE_KEY_API_KEYS)
+            .unwrap_or_default();
+        Self {
+            keys: RwLock::new(restored),
+            store: Some(store),
+        }
     }
 
     /// Issues a new API key (`chk_ak_<id>.<secret>`) for `principal`.
@@ -138,14 +155,21 @@ impl ApiKeyStore {
             revoked: false,
         };
         let token = format!("chk_ak_{key_id}.{secret}");
-        self.keys.write().await.insert(
-            key_id,
-            StoredKey {
-                record: record.clone(),
-                salt,
-                derived_hash,
-            },
-        );
+        let snapshot = {
+            let mut guard = self.keys.write().await;
+            guard.insert(
+                key_id,
+                StoredKey {
+                    record: record.clone(),
+                    salt,
+                    derived_hash,
+                },
+            );
+            self.store.is_some().then(|| guard.clone())
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_API_KEYS, &snap);
+        }
         (token, record)
     }
 
@@ -188,13 +212,19 @@ impl ApiKeyStore {
 
     /// Revokes an API key by `key_id`. Returns `true` if found.
     pub async fn revoke_key(&self, key_id: &str) -> bool {
-        let mut guard = self.keys.write().await;
-        if let Some(entry) = guard.get_mut(key_id) {
-            entry.record.revoked = true;
-            true
-        } else {
-            false
+        let (revoked, snapshot) = {
+            let mut guard = self.keys.write().await;
+            if let Some(entry) = guard.get_mut(key_id) {
+                entry.record.revoked = true;
+                (true, self.store.is_some().then(|| guard.clone()))
+            } else {
+                (false, None)
+            }
+        };
+        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
+            let _ = store.put_json(STORE_KEY_API_KEYS, &snap);
         }
+        revoked
     }
 
     /// Lists all API key metadata records (secrets are never stored or returned).

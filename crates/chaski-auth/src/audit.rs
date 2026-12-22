@@ -153,6 +153,7 @@ pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditVerifyReport {
 
 #[derive(Debug)]
 struct ChainState {
+    initialized: bool,
     next_seq: u64,
     last_hash: String,
 }
@@ -171,10 +172,46 @@ impl AuditChain {
         Self {
             broker,
             state: Mutex::new(ChainState {
+                initialized: false,
                 next_seq: 1,
                 last_hash: GENESIS_HASH.to_owned(),
             }),
         }
+    }
+
+    async fn read_all_entries_inner(&self) -> AuthResult<Vec<AuditEntry>> {
+        const PAGE: usize = 500;
+        let mut from_seq = 1u64;
+        let mut out = Vec::new();
+        loop {
+            let Ok(deliveries) = self
+                .broker
+                .read_events("default", SECURITY_AUDIT_STREAM, from_seq, PAGE)
+                .await
+            else {
+                break;
+            };
+            if deliveries.is_empty() {
+                break;
+            }
+            let count = deliveries.len();
+            let mut max_stream_seq = from_seq;
+            for d in deliveries {
+                if d.sequence >= max_stream_seq {
+                    max_stream_seq = d.sequence;
+                }
+                if let Some(env) = d.event {
+                    let entry: AuditEntry = serde_json::from_slice(&env.payload)?;
+                    out.push(entry);
+                }
+            }
+            if count < PAGE {
+                break;
+            }
+            from_seq = max_stream_seq.saturating_add(1);
+        }
+        out.sort_by_key(|e| e.seq);
+        Ok(out)
     }
 
     /// Appends a new hash-chained entry to `_sys.audit.security`.
@@ -190,6 +227,15 @@ impl AuditChain {
         reason: &str,
     ) -> AuditEntry {
         let mut st = self.state.lock().await;
+        if !st.initialized {
+            if let Ok(existing) = self.read_all_entries_inner().await
+                && let Some(last) = existing.last()
+            {
+                st.next_seq = last.seq.saturating_add(1);
+                st.last_hash.clone_from(&last.entry_hash);
+            }
+            st.initialized = true;
+        }
         let mut entry = AuditEntry {
             seq: st.next_seq,
             timestamp_ns: now_ns(),
@@ -241,22 +287,11 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::Broker`] or [`AuthError::Json`].
     pub async fn read_entries(&self, limit: usize) -> AuthResult<Vec<AuditEntry>> {
-        let Ok(deliveries) = self
-            .broker
-            .read_events("default", SECURITY_AUDIT_STREAM, 1, limit)
-            .await
-        else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::with_capacity(deliveries.len());
-        for d in deliveries {
-            if let Some(env) = d.event {
-                let entry: AuditEntry = serde_json::from_slice(&env.payload)?;
-                out.push(entry);
-            }
+        let mut all = self.read_all_entries_inner().await?;
+        if all.len() > limit {
+            all.truncate(limit);
         }
-        out.sort_by_key(|e| e.seq);
-        Ok(out)
+        Ok(all)
     }
 
     /// Reads and cryptographically verifies the entire `_sys.audit.security` chain.
@@ -264,7 +299,7 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::AuditTampered`] if verification fails, or storage errors.
     pub async fn verify_stored_chain(&self) -> AuthResult<AuditVerifyReport> {
-        let entries = self.read_entries(500).await?;
+        let entries = self.read_all_entries_inner().await?;
         let report = verify_audit_chain(&entries);
         if !report.valid {
             return Err(AuthError::AuditTampered {

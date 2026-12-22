@@ -17,7 +17,7 @@ use crate::error::{McpError, McpResult};
 use crate::protocol::{
     JsonRpcRequest, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpTool, RequestContext, ToolCallResult,
 };
-use crate::ssrf::validate_upstream_url;
+use crate::ssrf::{build_pinned_http_client, validate_upstream_url};
 
 /// Configuration for registering an external upstream MCP server in [`McpProxy`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +110,8 @@ pub struct StreamableHttpUpstream {
     endpoint: String,
     auth_header: String,
     auth_token: Option<String>,
-    client: reqwest::Client,
+    allow_private_urls: bool,
+    timeout: Duration,
 }
 
 impl StreamableHttpUpstream {
@@ -119,20 +120,13 @@ impl StreamableHttpUpstream {
     /// # Errors
     /// Returns [`McpError::Upstream`] if the HTTP client cannot be constructed.
     pub fn new(config: &UpstreamServerConfig) -> McpResult<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(config.timeout_ms.max(100)))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| McpError::Upstream {
-                server: config.name.clone(),
-                message: format!("failed to build HTTP client: {e}"),
-            })?;
         Ok(Self {
             server_name: config.name.clone(),
             endpoint: config.endpoint.clone(),
             auth_header: config.auth_header.clone(),
             auth_token: config.auth_token.clone(),
-            client,
+            allow_private_urls: config.allow_private_urls,
+            timeout: Duration::from_millis(config.timeout_ms.max(100)),
         })
     }
 
@@ -150,8 +144,10 @@ impl StreamableHttpUpstream {
             params: Some(params),
         };
 
-        let mut builder = self
-            .client
+        let client =
+            build_pinned_http_client(&self.endpoint, self.allow_private_urls, self.timeout).await?;
+
+        let mut builder = client
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")

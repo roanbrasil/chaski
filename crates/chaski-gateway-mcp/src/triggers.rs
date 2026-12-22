@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
-use crate::ssrf::validate_upstream_url;
+use crate::ssrf::{build_pinned_http_client, validate_upstream_url};
 
 /// Parameters for MCP `events/poll` (cursor-based event pull).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,22 +292,15 @@ struct TriggerState {
 pub struct WebhookTriggerManager {
     broker: Arc<Broker>,
     triggers: RwLock<HashMap<String, TriggerState>>,
-    client: reqwest::Client,
 }
 
 impl WebhookTriggerManager {
     /// Creates a new [`WebhookTriggerManager`] bound to `broker`.
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             broker,
             triggers: RwLock::new(HashMap::new()),
-            client,
         }
     }
 
@@ -388,10 +381,16 @@ impl WebhookTriggerManager {
             let ts_secs = u64::try_from(now_ns() / 1_000_000_000).unwrap_or(0);
             let sig = sign_webhook_payload(&snapshot.config.signing_secret, ts_secs, &body);
 
+            let dispatch_client = build_pinned_http_client(
+                &snapshot.config.url,
+                snapshot.config.allow_private_urls,
+                Duration::from_secs(5),
+            )
+            .await?;
+
             let mut ok = false;
             for _ in 0..retries {
-                let res = self
-                    .client
+                let res = dispatch_client
                     .post(&snapshot.config.url)
                     .header("Content-Type", "application/json")
                     .header("X-Chaski-Signature-256", &sig)
