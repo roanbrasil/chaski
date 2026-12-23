@@ -9,10 +9,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chaski_agents::{TaskManager, TaskState};
-use chaski_auth::{SecurityManager, ToolDecision, ToolEvaluationRequest};
-use chaski_core::now_ns;
+use chaski_auth::{Action, SecurityManager, ToolDecision};
+use chaski_core::{normalize_namespace, now_ns};
 use chaski_gateway_mcp::{
     JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
     WebhookTriggerConfig,
@@ -20,6 +20,8 @@ use chaski_gateway_mcp::{
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+
+use crate::boundary::Caller;
 
 #[derive(Clone)]
 struct McpState {
@@ -40,7 +42,8 @@ pub fn build_mcp_router(
         tasks,
     };
 
-    let admin_routes = Router::new()
+    Router::new()
+        .route("/mcp", post(handle_mcp_post))
         .route(
             "/admin/v1/mcp/servers",
             get(list_servers).post(register_server),
@@ -56,52 +59,7 @@ pub fn build_mcp_router(
             post(dispatch_trigger),
         )
         .route("/admin/v1/mcp/stats", get(gateway_stats))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_mcp_admin_when_enforcing,
-        ));
-
-    Router::new()
-        .route("/mcp", post(handle_mcp_post))
-        .merge(admin_routes)
         .with_state(state)
-}
-
-async fn require_mcp_admin_when_enforcing(
-    State(state): State<McpState>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if !state.security.is_enforcing() {
-        return next.run(req).await;
-    }
-    let auth_hdr = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
-    let mtls_hdr = req
-        .headers()
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-    match state.security.authenticate(auth_hdr, mtls_hdr).await {
-        Ok(principal) if principal.is_admin() => next.run(req).await,
-        Ok(principal) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": format!("admin role required for MCP admin endpoints (caller: {})", principal.subject),
-                "code": "forbidden"
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "error": err.to_string(),
-                "code": "unauthorized"
-            })),
-        )
-            .into_response(),
-    }
 }
 
 fn extract_context(headers: &HeaderMap) -> RequestContext {
@@ -113,7 +71,7 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
     let namespace = headers
         .get("x-chaski-namespace")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("default")
+        .unwrap_or_default()
         .to_owned();
     let task_id = headers
         .get("x-chaski-task-id")
@@ -142,44 +100,21 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
         mcp_method,
         mcp_name,
         protocol_version: String::new(),
+        principal: None,
     }
 }
 
 #[allow(clippy::too_many_lines)]
 async fn handle_mcp_post(
+    caller: Option<Extension<Caller>>,
     State(state): State<McpState>,
     headers: HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    let mut ctx = extract_context(&headers);
-
-    // Derive verified agent identity from Authorization credentials when present,
-    // enforce AuthN across ALL MCP methods (including `subscriptions/listen`) when enforcing,
-    // and NEVER skip ToolSandbox evaluation when `X-Chaski-Agent-Id` is omitted.
-    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
-    let mtls_hdr = headers
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-    if auth_hdr.is_some() || state.security.is_enforcing() {
-        match state.security.authenticate(auth_hdr, mtls_hdr).await {
-            Ok(principal) if principal.auth_method != "anonymous" => {
-                ctx.agent_id = principal.subject;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req.id,
-                        "error": { "code": -32001, "message": err.to_string() }
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
+    let caller = caller.map_or_else(
+        || Caller::unverified(Arc::clone(&state.security)),
+        |Extension(caller)| caller,
+    );
     // MCP 2026-07-28 `subscriptions/listen`: long-lived POST response SSE stream.
     if req.method == "subscriptions/listen" {
         let rx = state.gateway.subscribe_notifications();
@@ -192,18 +127,25 @@ async fn handle_mcp_post(
             }
             Err(_) => None,
         });
+        let stream = futures::StreamExt::take_while(stream, move |_| {
+            let caller = caller.clone();
+            async move { caller.is_active().await }
+        });
         return Sse::new(stream)
             .keep_alive(KeepAlive::default())
             .into_response();
     }
 
+    let mut ctx = extract_context(&headers);
+    if caller.is_verified() {
+        ctx = ctx.with_principal(caller.principal());
+    }
+    if ctx.namespace.is_empty() {
+        "default".clone_into(&mut ctx.namespace);
+    }
+
     // Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation (#151)
     if req.method == "tools/call" {
-        let effective_agent = if ctx.agent_id.trim().is_empty() {
-            "anonymous".to_owned()
-        } else {
-            ctx.agent_id.clone()
-        };
         let params_ref = req.params.as_ref();
         let tool_name = params_ref
             .and_then(|p| p.get("name"))
@@ -214,20 +156,11 @@ async fn handle_mcp_post(
             .and_then(|p| p.get("arguments"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let eval_req = ToolEvaluationRequest {
-            agent_id: effective_agent,
-            tool_name: tool_name.clone(),
-            arguments: arguments.clone(),
-            stream: arguments
-                .get("stream")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            estimated_cost_usd: arguments
-                .get("estimated_cost_usd")
-                .or_else(|| arguments.get("amount_usd"))
-                .and_then(Value::as_f64),
-        };
-        match state.security.evaluate_tool_call(&eval_req).await {
+        match state
+            .gateway
+            .evaluate_sandbox(&ctx, &tool_name, &arguments)
+            .await
+        {
             ToolDecision::Allow => {}
             ToolDecision::Deny { policy_id, reason } => {
                 return (
@@ -249,16 +182,39 @@ async fn handle_mcp_post(
                 reason,
                 risk_level,
             } => {
-                let deadline = now_ns().saturating_add(300_000_000_000);
-                let task_id = if !ctx.task_id.is_empty()
-                    && state.tasks.get_task(&ctx.task_id).await.is_some()
+                // This runs before the tool's own checks, and it writes to the task registry.
+                let ns = normalize_namespace(&ctx.namespace);
+                if caller
+                    .check(Action::ManageAgents, &ns, "agents")
+                    .await
+                    .is_err()
                 {
-                    ctx.task_id.clone()
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": req.id,
+                            "error": {
+                                "code": -32003,
+                                "message": format!("cannot request an approval in namespace '{ns}'")
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                let own_task = state
+                    .tasks
+                    .get_task(&ctx.task_id)
+                    .await
+                    .filter(|task| normalize_namespace(&task.namespace) == ns);
+                let deadline = now_ns().saturating_add(300_000_000_000);
+                let task_id = if let Some(task) = own_task {
+                    task.task_id
                 } else {
                     let created = state
                         .tasks
                         .submit_task(
-                            &ctx.namespace,
+                            &ns,
                             format!("mcp.{tool_name}"),
                             Some(ctx.agent_id.clone()),
                             None,
@@ -370,7 +326,7 @@ async fn unregister_trigger(
     State(state): State<McpState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, McpHttpError> {
-    if state.gateway.triggers().unregister(&id).await {
+    if state.gateway.triggers().unregister(&id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(McpHttpError(McpError::NotFound(format!(

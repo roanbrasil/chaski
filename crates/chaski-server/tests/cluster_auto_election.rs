@@ -62,7 +62,7 @@ async fn three_servers_elect_and_fail_over_without_an_operator() {
                     peers,
                     auto_elect_standalone: false,
                     auto_elect: true,
-                    shared_secret: Some("auto-election-secret-2026".to_owned()),
+                    shared_secret: Some("auto-election-secret-2026-12-22-test".to_owned()),
                 },
                 async move {
                     let _ = rx.await;

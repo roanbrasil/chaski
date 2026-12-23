@@ -39,7 +39,23 @@ async fn context_selector_api_enforces_auth_and_compresses_context_with_early_st
         .await
         .unwrap();
     let token = agent_key["token"].as_str().unwrap().to_owned();
-    running.security.set_enforce_mode(true);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: anonymous access must return 401.
     let unauth = client
@@ -101,7 +117,7 @@ async fn context_selector_api_enforces_auth_and_compresses_context_with_early_st
     // 3. Stats reflect cumulative token savings.
     let stats: Value = client
         .get(format!("{base}/v1/context/selector/stats"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chaski_agents::{AgentRegistry, RoutingStrategy, TaskManager, TaskState};
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_auth::outbound_client;
+use chaski_core::{Broker, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use crate::protocol::{
     A2aRpcResponse, A2aSkill, A2aStreamEvent, A2aTask, AgentInterface, PushNotificationConfig,
     SendMessageParams,
 };
-use crate::ssrf::{build_pinned_http_client, validate_a2a_url};
+use crate::ssrf::validate_a2a_url;
 
 /// Telemetry snapshot for [`A2aGateway`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,13 +188,7 @@ impl A2aGateway {
             validate_a2a_url(&push.url, push.allow_private_urls)?;
         }
 
-        let ns = normalize_namespace(
-            params
-                .namespace
-                .as_deref()
-                .or(params.message.context_id.as_deref())
-                .unwrap_or("default"),
-        );
+        let ns = params.target_namespace();
 
         let skill = params
             .skill
@@ -269,6 +264,14 @@ impl A2aGateway {
             .await
             .ok_or_else(|| A2aError::TaskNotFound(task_id.to_owned()))?;
         Ok(A2aTask::from(&record))
+    }
+
+    /// Returns the namespace that owns `task_id`.
+    pub async fn task_namespace(&self, task_id: &str) -> Option<String> {
+        self.task_manager
+            .get_task(task_id)
+            .await
+            .map(|record| record.namespace)
     }
 
     /// Lists tasks in `namespace` (`""` = all namespaces).
@@ -469,18 +472,21 @@ impl A2aGateway {
         };
         let _ = self.events.send(event.clone());
 
-        let push = self.push_configs.read().await.get(&task.id).cloned();
+        let push = if is_final {
+            // Nothing follows the final update, so its configuration is no longer needed.
+            self.push_configs.write().await.remove(&task.id)
+        } else {
+            self.push_configs.read().await.get(&task.id).cloned()
+        };
         if let Some(cfg) = push {
             self.push_notifications_sent.fetch_add(1, Ordering::Relaxed);
             tokio::spawn(async move {
-                let Ok(client) = build_pinned_http_client(
-                    &cfg.url,
-                    cfg.allow_private_urls,
-                    Duration::from_secs(5),
-                )
-                .await
-                else {
-                    return;
+                let client = match outbound_client(Duration::from_secs(5), cfg.allow_private_urls) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        warn!(error = %err, "A2A push notification client unavailable");
+                        return;
+                    }
                 };
                 let mut req = client.post(&cfg.url).json(&event);
                 if let Some(token) = cfg.token {

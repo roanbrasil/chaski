@@ -138,3 +138,198 @@ same temporary volume and checks history for exactly one matching ID and payload
 It removes each test container and anonymous volume. It never targets an existing
 broker. This is a crash recovery test, not a guarantee of exactly-once consumer
 side effects or compatibility with an existing production volume.
+
+The check generates a temporary administrator token and master key for each
+container. It requires anonymous overview requests to return 401 and uses
+separate producer and consumer grants for the event checks. The consumer
+grant is reused across the restart. These credentials are disposable and
+visible to Docker administrators. Never supply production secrets.
+
+Run the storage exhaustion check separately on a Linux Docker host.
+
+```sh
+python3 tools/check_container_restart.py IMAGE --full-disk
+```
+
+This mode mounts a private 64 MiB tmpfs at the disposable container's data
+directory. It requires the image's runtime UID 10001 and the Debian utilities
+stat, dd and rm. The test writes a baseline event, verifies the mount type
+and capacity, fills the remaining blocks with a bounded write and checks
+that a larger synchronous publish fails. It removes the filler, retries the
+same event ID and reads back both payloads exactly once in order. A successful
+retry alone is insufficient. A history error or payload mismatch blocks
+image promotion. This test checks recovery in the running process. The
+tmpfs disappears on stop, so the separate restart check uses a Docker volume.
+
+## Storage admission and recovery
+
+Both profiles use the same embedded segment writer. Inject CHASKI_STORAGE_LIMITS
+as a JSON object at startup. Example for an operator who requires a synchronous
+producer receipt for every local segment append and can reserve 2 GiB:
+
+```json
+{
+  "force_sync": true,
+  "reserve_bytes": 2147483648,
+  "percent_below_bytes": 18446744073709551615,
+  "warning": 70,
+  "pressure": 85,
+  "critical": 90,
+  "stop": 95,
+  "resume": 80,
+  "namespaces": {"travel": 8589934592},
+  "streams": {"travel/agent-results": 1073741824}
+}
+```
+
+The example is intentionally stricter than the defaults. Size the reserve for
+your largest batch, outstanding requests, compaction and recovery. Validate it
+against the actual mount. Small edge installations need a smaller reserve.
+Unknown fields and inconsistent thresholds prevent startup.
+
+| Default | Effect |
+|---|---|
+| warning 70 | Log a change of pressure level on an append attempt |
+| pressure 85 | Admit at most eight concurrent appends per embedded store |
+| critical 95 | Admit at most two concurrent appends |
+| stop 99 | Refuse new appends, including internal streams |
+| resume 97 | After a stop, require occupancy at or below this percentage and sufficient free bytes |
+| reserve_bytes 1048576 | Leave at least 1 MiB after estimated frame, index and outstanding writes |
+| percent_below_bytes 1073741824 | Apply the percentages only when less than 1 GiB is available. The example above always applies them |
+| force_sync false | Respect the stream's durability setting |
+| namespaces and streams empty | No logical quota until configured |
+
+On Unix the check samples available blocks and inode exhaustion on the segment
+mount. Other platforms still enforce logical quotas. A separate metadata or
+snapshot volume requires independent capacity monitoring. The check is local
+to a store. Filesystem accounting can change while writes are in flight.
+Only one process should own a data directory. Admission covers embedded segment
+appends, not all writes made by the process. It cannot reserve space against
+other programs.
+
+Quota keys identify a namespace or a namespace/stream pair. Use a distinct
+namespace per tenant. Quotas count retained segment files across partitions.
+They conservatively budget a new header and outstanding reservations. The
+implementation scans limited directories under the admission lock. Measure
+this cost at your expected segment count. Indexes, redb files and snapshots
+also consume physical space. Internal streams in a limited namespace count.
+Never remove a segment manually to free capacity.
+
+For synchronous persistence set sync_on_publish on the stream or force_sync
+at the store. The latter overrides weaker stream policies at append time.
+The stream configuration still reports the configured policy. Interval and
+OS modes alone do not guarantee durable acknowledgements. A local segment
+sync does not prove remote replication or the completion of a tool call.
+
+### Durability levels
+
+The default is comparable to a Kafka broker with replication factor one and
+default flush settings: a publication is acknowledged once it is written, and
+the disk is synced in the background. Everything stricter is opt-in.
+
+| Level | How to enable | A publication waits for | A power loss can lose |
+|---|---|---|---|
+| Default | Nothing to set | The write | Events of about the last 10 ms, or more on a slow disk, and the audit entries of that time |
+| Synced events | `sync_on_publish` on the stream | One sync, shared with other waiting events | The newest audit entries |
+| Synced audit | `CHASKI_AUDIT_DURABILITY=required`, with enforcement on | The sync of the audit entry | Events, unless the stream is synced too |
+| Restricted profile | `CHASKI_SECURITY_PROFILE=restricted`, plus `sync_on_publish` | Both | Nothing acknowledged |
+
+Killing the process, as opposed to losing power, loses no acknowledged event at
+any level. It can lose background audit entries that were still in the queue.
+
+After a restart the broker compares deduplication receipts with the log. A
+retry of an event that survived is still recognized, and an event that was lost
+can be published again. Consumer groups that had read lost events move back to
+the end of the log.
+
+With `sync_on_publish`, only the event is synced. Its receipt is rebuilt from
+the log after a power loss. The broker also keeps up to 1 MiB of zeros ahead of
+consecutive synced events, because overwriting them needs no update of the file
+size and makes each sync faster. They are cut off when the segment or the broker
+closes. Streams under a storage quota do not use them.
+
+With background audit, an operation is allowed even if its entry cannot be
+stored. Alert on `chaski_security_audit_append_failures_total`.
+
+Kafka usually gets its durability from three replicas. A single Chaski broker
+has none, so compare it with replication factor one.
+
+### Handling failures
+
+- HTTP 507 and gRPC RESOURCE_EXHAUSTED signal storage admission failure.
+  Check the reason. For pressure use bounded exponential backoff with jitter
+  and preserve the event ID. For quotas or a full volume, free capacity or
+  expand the allocation before resuming. Do not retry expensive model calls
+  just to republish their saved results.
+- A partial frame rolls back the batch to its prior file length and cursor.
+  If the rollback fails, the next append retries it before writing. Local
+  sequence allocation is returned only for a safely rejected batch. An index
+  failure is logged and does not fail the append, because indexes are rebuilt
+  from the segment.
+- A failed sync fences the partition. HTTP 503 or
+  gRPC UNAVAILABLE means the outcome may be unknown. Stop the affected
+  workload, preserve the volume, verify the device and recover on an isolated
+  copy. Reconcile event IDs and downstream receipts before retrying.
+- On open, a damaged end of the last segment is truncated when no intact
+  record follows it, which is what a crash or power loss leaves behind. The
+  removed bytes are kept next to the segment with a damaged-OFFSET extension,
+  because a complete record with a bad checksum may have been acknowledged. If
+  intact records may follow, the partition refuses to open and the file stays
+  unchanged. Restore it from a verified copy. As a last resort, start once with
+  CHASKI_DROP_DAMAGED_RECORDS=true: the broker sets aside everything from the
+  damage on in the same way and continues without it.
+
+### Design references
+
+[RabbitMQ disk alarms](https://www.rabbitmq.com/docs/disk-alarms) motivate
+reserving free space before exhaustion. [Kafka quotas](https://kafka.apache.org/41/design/design/)
+illustrate client isolation through rate limits. Chaski applies byte limits
+to retained data and bounds concurrent writers. [JetStream discard policies](https://docs.nats.io/nats-concepts/jetstream/streams)
+show how to refuse new writes when capacity is exhausted. [etcd space quotas](https://etcd.io/docs/v3.6/op-guide/maintenance/)
+illustrate explicit recovery after an alarm. [Rebello et al., USENIX ATC 2020](https://www.usenix.org/conference/atc20/presentation/rebello)
+report different filesystem outcomes after sync failure, motivating a fence
+when durability cannot be established.
+
+### Repeatable checks
+
+Run the container restart and full-disk checks above. Set CHASKI_BIN to an
+absolute path to chaski-server and run the following on a disposable Linux host:
+
+```sh
+python3 tools/check_storage_limits.py
+python3 tools/check_partial_write.py
+cargo test --locked -p chaski-log
+```
+
+The process file-size test forces a short write after admission. It limits
+only its disposable broker child. The Docker test fills a bounded mount and
+can be rejected before any segment bytes are written. Exercise both paths.
+
+### Offline recovery drill
+
+Run the following on a disposable host with a built server. The test creates
+its own temporary volumes, grants and keys. It uses both runtime profiles and
+both single and split storage layouts.
+
+```sh
+CHASKI_BIN="$PWD/target/debug/chaski-server" python3 tools/check_offline_restore.py
+```
+
+The drill stops the writer, copies the data and metadata roots while the
+broker is down, moves the originals aside and restores to fresh directories.
+It verifies anonymous access is denied, existing grants work, three confirmed
+events retain their payloads, a retry keeps sequence 3 and a new event gets
+sequence 4. A second restart checks the resulting history.
+
+For an operational restore, drain traffic, stop all writers and capture a
+consistent copy of every volume. Record the broker build, configuration,
+backup time and last confirmed positions. Keep the key material separately.
+Keep the original volumes untouched and verify backup integrity before
+starting an isolated restore with the original volume layout and keys.
+Do not initialize split storage on restored volumes. Disable external
+delivery during reconciliation. Reconcile grants and revocations since the
+backup, consumer offsets, deduplication state and producer receipts before
+opening traffic. Restore missing events from the source where possible.
+Measure actual downtime and the gap between the backup and the last confirmed
+write against the service recovery objectives. This local drill does not
+exercise online snapshots, remote backup media or cluster failover.

@@ -14,13 +14,13 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use chaski_auth::{
-    Action, AuthError, AuthzRequest, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER,
-    SecurityManager, extract_pii_fields_from_json_schema, stamp_verified_sender,
+    IngestError, PII_FIELDS_HEADER, PII_SUBJECT_HEADER, SecurityManager,
+    extract_pii_fields_from_json_schema,
 };
 use chaski_core::{
     Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, MessageSplitterEngine,
     REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
-    query_stream,
+    normalize_namespace, query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -28,8 +28,8 @@ use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::stream_access::Permit;
-type AccessPermit = Option<axum::Extension<Permit>>;
+use crate::boundary::{Caller, auth_error_response};
+type RequestCaller = Option<axum::Extension<Caller>>;
 use crate::connect_http::ConnectorEngine;
 use crate::webhooks_http::OutboundWebhookEngine;
 
@@ -98,7 +98,30 @@ pub(crate) fn lightweight(
     })
 }
 
+impl AppState {
+    fn caller(&self, extension: RequestCaller) -> Caller {
+        extension.map_or_else(
+            || Caller::unverified(Arc::clone(&self.security)),
+            |axum::Extension(caller)| caller,
+        )
+    }
+}
+
 fn broker_router(state: AppState) -> Router {
+    let schemas = Arc::clone(&state.schema_registry);
+    let streams = Arc::clone(&state.broker);
+    state
+        .security
+        .set_schema_pii_lookup(Arc::new(move |ns, stream| {
+            // A fork carries the personal data of the stream it came from.
+            streams.stream_metadata(ns, stream).map_or_else(
+                |_| resolve_schema_pii_fields(&schemas, ns, stream),
+                |found| {
+                    let owner = found.schema_stream();
+                    resolve_schema_pii_fields(&schemas, &owner.namespace, &owner.name)
+                },
+            )
+        }));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -444,63 +467,44 @@ struct PublishEventBody {
     payload: serde_json::Value,
 }
 
-async fn inspect_dataplane_payload(
-    security: &SecurityManager,
-    stream: &str,
-    raw_payload: &[u8],
-) -> Result<(Vec<u8>, bool), Response> {
-    security
-        .inspect_event_payload(stream, raw_payload)
-        .await
-        .map(|scan| (scan.payload, scan.redacted))
-        .map_err(|violation| {
-            (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({
-                    "error": violation.to_string(),
-                    "guardrail": "blocked",
-                })),
+/// Maps an admission failure to the documented HTTP status of the publish routes.
+pub(crate) fn ingest_error_response(err: &IngestError) -> Response {
+    let (status, kind) = match err {
+        IngestError::Denied(err) => return auth_error_response(err),
+        IngestError::Guardrail(_) => (StatusCode::UNPROCESSABLE_ENTITY, "guardrail"),
+        IngestError::Provenance(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": err.to_string(), "provenance": "rejected" })),
             )
-                .into_response()
-        })
+                .into_response();
+        }
+        IngestError::Erased(_) => (StatusCode::GONE, "privacy"),
+        IngestError::Unprotected(_) => (StatusCode::UNPROCESSABLE_ENTITY, "privacy"),
+    };
+    (
+        status,
+        Json(serde_json::json!({ "error": err.to_string(), kind: "blocked" })),
+    )
+        .into_response()
 }
 
 #[allow(clippy::too_many_lines)]
 async fn publish_event(
-    permit: AccessPermit,
+    caller: RequestCaller,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     headers: HeaderMap,
     Json(body): Json<PublishEventBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
-    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
-    let mtls_hdr = headers
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-
-    let principal = if let Some(p) = &permit {
-        if !p.producer(&ns, &stream) {
-            return Err(StatusCode::FORBIDDEN.into_response());
-        }
-        p.principal()
-    } else {
-        state
-            .security
-            .authenticate(auth_hdr, mtls_hdr)
-            .await
-            .map_err(|e| auth_err_to_response(&e))?
-    };
-
-    state
-        .security
-        .authorize_publish(&principal, &ns, &stream, &body.event_type)
-        .await
-        .map_err(|e| auth_err_to_response(&e))?;
-
-    let raw_payload_bytes = serde_json::to_vec(&body.payload)
+    let _handler = crate::publish_timing::HANDLER.start();
+    let validation = crate::publish_timing::VALIDATION.start();
+    let caller = state.caller(caller);
+    caller
+        .check_publish(&ns, &stream)
+        .map_err(|e| auth_error_response(&e))?;
+    let payload_bytes = serde_json::to_vec(&body.payload)
         .map_err(|e| HttpError(BrokerError::InvalidArgument(e.to_string())).into_response())?;
-    let (payload_bytes, secrets_redacted) =
-        inspect_dataplane_payload(&state.security, &stream, &raw_payload_bytes).await?;
 
     let traceparent = if body.traceparent.is_empty() {
         headers
@@ -513,8 +517,20 @@ async fn publish_event(
     };
 
     let mut env_headers = body.headers;
-    if secrets_redacted {
-        env_headers.insert("x-chaski-secrets-redacted".to_owned(), "true".to_owned());
+    if let Some(extra) = headers.get(PII_FIELDS_HEADER).and_then(|v| v.to_str().ok()) {
+        let fields = env_headers.entry(PII_FIELDS_HEADER.to_owned()).or_default();
+        if !fields.is_empty() {
+            fields.push(',');
+        }
+        fields.push_str(extra);
+    }
+    if let Some(subject) = headers
+        .get(PII_SUBJECT_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        env_headers
+            .entry(PII_SUBJECT_HEADER.to_owned())
+            .or_insert_with(|| subject.to_owned());
     }
     if !env_headers.contains_key(REPAIR_ATTEMPT_HEADER)
         && let Some(val) = headers
@@ -539,91 +555,18 @@ async fn publish_event(
         ..Default::default()
     };
 
-    if principal.auth_method != "anonymous" {
-        stamp_verified_sender(&mut env, &principal);
-    }
-
-    if let Err(err) = state
+    state
         .security
-        .verify_event_provenance(&ns, &stream, &mut env)
-        .await
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": err.to_string(),
-                "provenance": "rejected",
-            })),
+        .admit_event(
+            &caller.principal(),
+            &normalize_namespace(&ns),
+            &stream,
+            &mut env,
+            true,
         )
-            .into_response());
-    }
-
-    // Automatic PII field-level AES-256-GCM envelope encryption (LGPD/GDPR crypto-shredding)
-    let mut pii_fields = resolve_schema_pii_fields(&state.schema_registry, &ns, &stream);
-    if let Some(extra) = env.headers.get(PII_FIELDS_HEADER) {
-        for f in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !pii_fields.iter().any(|existing| existing == f) {
-                pii_fields.push(f.to_owned());
-            }
-        }
-    }
-    if let Some(hdr_extra) = headers.get(PII_FIELDS_HEADER).and_then(|v| v.to_str().ok()) {
-        for f in hdr_extra
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !pii_fields.iter().any(|existing| existing == f) {
-                pii_fields.push(f.to_owned());
-            }
-        }
-    }
-    if !pii_fields.is_empty() {
-        let subject = env
-            .headers
-            .get(PII_SUBJECT_HEADER)
-            .cloned()
-            .or_else(|| {
-                headers
-                    .get(PII_SUBJECT_HEADER)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-            })
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| env.partition_key.clone());
-        if !subject.trim().is_empty()
-            && let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&env.payload)
-        {
-            match state
-                .security
-                .privacy()
-                .encrypt_pii_fields(&subject, &mut json_val, &pii_fields)
-                .await
-            {
-                Ok(count) if count > 0 => {
-                    if let Ok(enc_bytes) = serde_json::to_vec(&json_val) {
-                        env.payload = Bytes::from(enc_bytes);
-                        env.headers
-                            .insert(PII_ENCRYPTED_HEADER.to_owned(), "true".to_owned());
-                        env.headers.insert(PII_SUBJECT_HEADER.to_owned(), subject);
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    return Err((
-                        StatusCode::GONE,
-                        Json(serde_json::json!({
-                            "error": err.to_string(),
-                            "privacy": "blocked",
-                        })),
-                    )
-                        .into_response());
-                }
-            }
-        }
-    }
-
-    if permit.as_ref().is_some_and(|p| !p.valid()) {
+        .await
+        .map_err(|err| ingest_error_response(&err))?;
+    if !caller.is_active().await {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
     if let Ok(meta) = state.broker.stream_metadata(&ns, &stream)
@@ -632,7 +575,9 @@ async fn publish_event(
         chaski_core::validate_sealed(&mut env, &meta.stream_id)
             .map_err(|err| HttpError(err).into_response())?;
     }
+    drop(validation);
     let result = {
+        let _broker = crate::publish_timing::BROKER.start();
         let _slot = state.broker.admit_publish().await.map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -668,6 +613,7 @@ async fn publish_event(
     if !out.deduplicated
         && let Some(ext) = &state.extensions
     {
+        let _extensions = crate::publish_timing::EXTENSIONS.start();
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
         let _ = ext.pipes.route_event(&ns, &stream, &routed_env).await;
@@ -705,11 +651,7 @@ fn resolve_expected_schema(
         .or(Some(serde_json::Value::String(registered.schema)))
 }
 
-pub(crate) fn resolve_schema_pii_fields(
-    registry: &SchemaRegistry,
-    ns: &str,
-    stream: &str,
-) -> Vec<String> {
+fn resolve_schema_pii_fields(registry: &SchemaRegistry, ns: &str, stream: &str) -> Vec<String> {
     let ns_subject = format!("{ns}/{stream}-value");
     let plain_subject = format!("{stream}-value");
     let Ok(registered) = registry
@@ -722,28 +664,20 @@ pub(crate) fn resolve_schema_pii_fields(
 }
 
 async fn query_stream_events(
+    caller: RequestCaller,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Json(query): Json<StreamQuery>,
-) -> Result<Json<serde_json::Value>, HttpError> {
-    let res = query_stream(&state.broker, &ns, &stream, &query).await?;
+) -> Result<Json<serde_json::Value>, Response> {
+    state
+        .caller(caller)
+        .check_history(&ns, &stream)
+        .await
+        .map_err(|e| auth_error_response(&e))?;
+    let res = query_stream(&state.broker, &ns, &stream, &query)
+        .await
+        .map_err(|err| HttpError(err).into_response())?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
-}
-
-fn auth_err_to_response(err: &AuthError) -> Response {
-    let status = match err {
-        AuthError::Unauthenticated(_) | AuthError::InvalidCredential(_) | AuthError::Expired(_) => {
-            StatusCode::UNAUTHORIZED
-        }
-        AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
-        AuthError::AuditUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (
-        status,
-        Json(serde_json::json!({ "error": err.to_string() })),
-    )
-        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -798,53 +732,18 @@ const fn default_limit() -> usize {
 }
 
 async fn list_events(
-    permit: AccessPermit,
+    caller: RequestCaller,
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<ListEventsQuery>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    if permit
-        .as_ref()
-        .is_some_and(|p| !p.history(&ns, &stream) || q.decrypt_pii)
-    {
+    let caller = state.caller(caller);
+    caller
+        .check_history(&ns, &stream)
+        .await
+        .map_err(|e| auth_error_response(&e))?;
+    if q.decrypt_pii && !caller.may_decrypt() {
         return Err(StatusCode::FORBIDDEN.into_response());
-    }
-    if state.security.is_enforcing() {
-        let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
-        let mtls_subject = headers
-            .get("x-client-cert-subject")
-            .and_then(|v| v.to_str().ok());
-        let principal = state
-            .security
-            .authenticate(auth_header, mtls_subject)
-            .await
-            .map_err(|err| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": err.to_string() })),
-                )
-                    .into_response()
-            })?;
-        state
-            .security
-            .authorize(
-                &principal,
-                &AuthzRequest {
-                    action: Action::Subscribe,
-                    namespace: &ns,
-                    stream: &stream,
-                    event_type: "*",
-                },
-            )
-            .await
-            .map_err(|err| {
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": err.to_string() })),
-                )
-                    .into_response()
-            })?;
     }
     let deliveries = state
         .broker
@@ -899,7 +798,7 @@ fn delivery_to_json(d: &Delivery) -> serde_json::Value {
 }
 
 async fn subscribe_sse(
-    permit: AccessPermit,
+    caller: RequestCaller,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<SubscribeQuery>,
@@ -907,19 +806,21 @@ async fn subscribe_sse(
     use futures::StreamExt;
     use tokio_stream::wrappers::ReceiverStream;
 
-    if permit
-        .as_ref()
-        .is_some_and(|p| !p.consumer(&ns, &stream, &q.group))
-    {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
+    let caller = state.caller(caller);
+    caller
+        .check_consume(&ns, &stream, &q.group)
+        .await
+        .map_err(|e| auth_error_response(&e))?;
     let rx = state
         .broker
         .subscribe(query_to_opts(ns, stream, q))
         .await
         .map_err(|err| HttpError(err).into_response())?;
     let stream = ReceiverStream::new(rx)
-        .take_while(move |_| std::future::ready(permit.as_ref().is_none_or(|p| p.valid())))
+        .take_while(move |_| {
+            let caller = caller.clone();
+            async move { caller.is_active().await }
+        })
         .map(|delivery| {
             let data = delivery_to_json(&delivery).to_string();
             Ok(SseEvent::default().event("message").data(data))
@@ -929,33 +830,32 @@ async fn subscribe_sse(
 }
 
 async fn subscribe_ws(
-    permit: AccessPermit,
+    caller: RequestCaller,
     State(state): State<AppState>,
     Path((ns, stream)): Path<(String, String)>,
     Query(q): Query<SubscribeQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, Response> {
-    if permit
-        .as_ref()
-        .is_some_and(|p| !p.consumer(&ns, &stream, &q.group))
-    {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
+    let caller = state.caller(caller);
+    caller
+        .check_consume(&ns, &stream, &q.group)
+        .await
+        .map_err(|e| auth_error_response(&e))?;
     let rx = state
         .broker
         .subscribe(query_to_opts(ns, stream, q))
         .await
         .map_err(|err| HttpError(err).into_response())?;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx, permit)))
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx, caller)))
 }
 
 async fn handle_ws(
     mut socket: WebSocket,
     mut rx: tokio::sync::mpsc::Receiver<Delivery>,
-    permit: AccessPermit,
+    caller: Caller,
 ) {
     while let Some(delivery) = rx.recv().await {
-        if permit.as_ref().is_some_and(|p| !p.valid()) {
+        if !caller.is_active().await {
             break;
         }
         let text = delivery_to_json(&delivery).to_string();
@@ -965,7 +865,7 @@ async fn handle_ws(
     }
 }
 
-struct HttpError(BrokerError);
+pub(crate) struct HttpError(pub(crate) BrokerError);
 
 impl From<BrokerError> for HttpError {
     fn from(value: BrokerError) -> Self {
@@ -975,18 +875,32 @@ impl From<BrokerError> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
+        if let BrokerError::Log(ref error) = self.0 {
+            if let Some(reason) = error.capacity() {
+                return (StatusCode::INSUFFICIENT_STORAGE, [("retry-after","5")],
+                    Json(serde_json::json!({"code":"STORAGE_CAPACITY_EXHAUSTED","error":reason,"retry_after_ms":5000}))).into_response();
+            }
+            if matches!(error, chaski_log::LogError::Fenced) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error":"storage fenced","outcome":"unknown"})),
+                )
+                    .into_response();
+            }
+        }
         let status = match self.0 {
             BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
                 StatusCode::NOT_FOUND
             }
-            BrokerError::StreamAlreadyExists { .. } | BrokerError::IdempotencyConflict { .. } => {
-                StatusCode::CONFLICT
-            }
+            BrokerError::StreamAlreadyExists { .. }
+            | BrokerError::IdempotencyConflict { .. }
+            | BrokerError::ForkConflict { .. } => StatusCode::CONFLICT,
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             // A follower or a leader without a majority is a retryable condition, not a fault.
-            BrokerError::Log(
+            BrokerError::ControlPlane(_)
+            | BrokerError::Log(
                 chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
             ) => StatusCode::SERVICE_UNAVAILABLE,
             BrokerError::Log(_) | BrokerError::Decode(_) => StatusCode::INTERNAL_SERVER_ERROR,

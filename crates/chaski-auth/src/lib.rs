@@ -16,12 +16,14 @@ pub mod error;
 pub mod governance;
 pub mod guardrails;
 pub mod identity;
+pub mod ingest;
 pub mod manager;
 pub mod mandate;
 pub mod privacy;
 pub mod provenance;
 pub mod rbac;
 pub mod sandbox;
+pub mod sealed_store;
 pub mod store;
 
 pub use audit::{
@@ -29,8 +31,8 @@ pub use audit::{
     SECURITY_AUDIT_STREAM, verify_audit_chain,
 };
 pub use egress::{
-    EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget, host_matches_pattern,
-    is_forbidden_ip,
+    EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget, check_outbound_url,
+    host_matches_pattern, is_forbidden_ip, outbound_client,
 };
 pub use error::{AuthError, AuthResult};
 pub use governance::{
@@ -43,10 +45,11 @@ pub use guardrails::{
     scan_and_redact_secrets,
 };
 pub use identity::{
-    ApiKeyRecord, ApiKeyStore, JwtClaims, JwtVerifier, Principal, PrincipalKind,
-    principal_from_mtls_subject, stamp_verified_sender,
+    ApiKeyRecord, ApiKeyStore, BROKER_IDENTITY_HEADERS, JwtClaims, JwtVerifier, Principal,
+    PrincipalKind, principal_from_mtls_subject, stamp_verified_sender, strip_forged_identity,
 };
-pub use manager::SecurityManager;
+pub use ingest::IngestError;
+pub use manager::{SchemaPiiLookup, SecurityManager, Session};
 pub use mandate::{
     CommerceAgreement, CommerceMandate, EvidenceBundle, verify_agreement_against_mandate,
     verify_mandate,
@@ -69,4 +72,5 @@ pub use sandbox::{
     ParamPredicate, PredicateAction, PredicateOp, ToolDecision, ToolEvaluationRequest,
     ToolSandboxEngine, ToolSandboxPolicy,
 };
+pub use sealed_store::SealedStore;
 pub use store::SecurityStore;

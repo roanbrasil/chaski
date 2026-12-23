@@ -1,9 +1,8 @@
 //! Opt-in, deny-by-default server boundary. Raw bearer tokens never enter the catalog.
 use axum::{
     Json, Router,
-    extract::{MatchedPath, Path, Request, State},
-    http::{Method, StatusCode},
-    middleware::Next,
+    extract::{Path, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get},
 };
@@ -19,7 +18,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 use subtle::ConstantTimeEq;
-use tonic::Status;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,10 +150,10 @@ impl Access {
             grants: RwLock::new(grants),
         })))
     }
-    fn admin(&self, token: &str) -> bool {
+    pub(crate) fn admin(&self, token: &str) -> bool {
         bool::from(self.admin.ct_eq(Sha256::digest(token).as_slice()))
     }
-    fn permit(self: &Arc<Self>, token: &str) -> Option<Permit> {
+    pub(crate) fn permit(self: &Arc<Self>, token: &str) -> Option<Permit> {
         let hash = format!("{:x}", Sha256::digest(token));
         let grant = self.grants.read().ok()?.get(&hash)?.clone();
         let permit = Permit {
@@ -164,18 +162,6 @@ impl Access {
             access: self.clone(),
         };
         permit.valid().then_some(permit)
-    }
-    pub(crate) fn grpc<T>(self: &Arc<Self>, request: &tonic::Request<T>) -> Result<Permit, Status> {
-        let token = grpc_token(request)?;
-        self.permit(token)
-            .ok_or_else(|| Status::unauthenticated("invalid stream credential"))
-    }
-    pub(crate) fn check_admin<T>(&self, request: &tonic::Request<T>) -> Result<(), Status> {
-        if self.admin(grpc_token(request)?) {
-            Ok(())
-        } else {
-            Err(Status::permission_denied("admin required"))
-        }
     }
     fn update(
         &self,
@@ -194,75 +180,15 @@ impl Access {
         Ok(())
     }
 }
-fn grpc_token<T>(req: &tonic::Request<T>) -> Result<&str, Status> {
-    let mut values = req.metadata().get_all("authorization").iter();
-    let first = values.next();
-    if values.next().is_some() {
-        return Err(Status::unauthenticated("single bearer credential required"));
-    }
-    first
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or_else(|| Status::unauthenticated("bearer token required"))
-}
-
-pub(crate) fn protect(router: Router, access: Arc<Access>) -> Router {
-    let grants = Router::new()
+/// Administration of stream grants. The boundary keeps these routes administrator-only.
+pub(crate) fn router(access: Arc<Access>) -> Router {
+    Router::new()
         .route(
             "/admin/v1/streams/{ns}/{name}/access",
             get(catalog).post(issue),
         )
         .route("/admin/v1/streams/{ns}/{name}/access/{id}", delete(revoke))
-        .with_state(access.clone());
-    router
-        .merge(grants)
-        .layer(axum::middleware::from_fn_with_state(access, authorize))
-}
-
-pub(crate) async fn authorize(
-    State(access): State<Arc<Access>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or("", MatchedPath::as_str);
-    if matches!(path, "/healthz" | "/readyz") {
-        return next.run(request).await;
-    }
-    let mut values = request.headers().get_all("authorization").iter();
-    let Some(token) = values
-        .next()
-        .filter(|_| values.next().is_none())
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if matches!(
-        path,
-        "/v1/namespaces/{ns}/streams/{stream}/events"
-            | "/v1/namespaces/{ns}/streams/{stream}/subscribe"
-            | "/ws/v1/namespaces/{ns}/streams/{stream}/subscribe"
-    ) {
-        let Some(permit) = access.permit(token) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        let publish = request.method() == Method::POST;
-        if !publish && permit.grant.role != Role::Consumer {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        request.extensions_mut().insert(permit);
-    } else if !access.admin(token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    response
+        .with_state(access)
 }
 
 async fn issue(

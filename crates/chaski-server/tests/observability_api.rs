@@ -101,6 +101,16 @@ async fn prometheus_metrics_causation_orphans_replay_diff_and_dlq_redrive_e2e() 
     assert_eq!(metrics_resp.status(), 200);
     let metrics_text = metrics_resp.text().await.unwrap();
     assert!(metrics_text.contains("chaski_uptime_seconds"));
+    assert!(metrics_text.contains("chaski_security_audit_append_failures_total 0"));
+    assert!(metrics_text.contains("chaski_security_audit_lock_wait_microseconds_total "));
+    for stage in ["handler", "validation", "broker", "extensions"] {
+        let expected =
+            format!("chaski_http_publish_duration_microseconds_count{{stage=\"{stage}\"}} 3");
+        assert!(
+            metrics_text.lines().any(|line| line == expected),
+            "{expected}"
+        );
+    }
     assert!(
         metrics_text
             .contains("chaski_stream_messages_total{namespace=\"default\",stream=\"pipeline\"} 3")

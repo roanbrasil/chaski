@@ -41,7 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (key, _) = gw
         .create_virtual_key("support-agent", "default", 500_000, 60, vec![])
-        .await;
+        .await?;
     println!("Issued virtual key: {key}");
 
     let resp = gw

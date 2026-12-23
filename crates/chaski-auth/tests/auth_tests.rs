@@ -23,7 +23,10 @@ async fn authn_api_keys_jwt_mtls_and_verified_sender_stamping() {
         roles: vec!["agent".to_owned()],
         auth_method: "api_key".to_owned(),
     };
-    let (token, rec) = sec.create_api_key(agent_principal, 0, "admin:root").await;
+    let (token, rec) = sec
+        .create_api_key(agent_principal, 0, "admin:root")
+        .await
+        .unwrap();
     assert!(token.starts_with("chk_ak_"));
 
     let verified = sec
@@ -47,7 +50,7 @@ async fn authn_api_keys_jwt_mtls_and_verified_sender_stamping() {
         Some("agent:invoice-bot")
     );
 
-    assert!(sec.revoke_api_key(&rec.key_id, "admin:root").await);
+    assert!(sec.revoke_api_key(&rec.key_id, "admin:root").await.unwrap());
     assert!(
         sec.authenticate(Some(&format!("Bearer {token}")), None)
             .await
@@ -220,4 +223,148 @@ async fn per_event_type_acls_namespace_isolation_live_policies_and_tamper_eviden
     let tampered = verify_audit_chain(&entries);
     assert!(!tampered.valid);
     assert_eq!(tampered.tampered_at_seq, Some(entries[2].seq));
+}
+
+/// Unreleased builds of `main` already saved these entries. Reading them under other names would
+/// silently open a protected broker.
+#[tokio::test]
+async fn enforcement_and_rules_saved_by_an_earlier_build_stay_active() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let path = dir.path().join("security.redb");
+    let deny = |id: &str, stream: &str, actions: &[&str]| {
+        serde_json::json!({
+            "id": id, "effect": "deny", "subjects": ["agent:*"], "actions": actions,
+            "streams": [stream]
+        })
+    };
+    {
+        let store = chaski_auth::SecurityStore::open(&path).unwrap();
+        store.put_json("auth.enforce_mode", &true).unwrap();
+        let rules = serde_json::json!({
+            "keep-out": deny("keep-out", "payroll", &["subscribe"]),
+            "deny-agent-sys-streams":
+                deny("deny-agent-sys-streams", "_sys.*", &["publish", "delete_stream"]),
+        });
+        store.put_json("auth.rbac_rules", &rules).unwrap();
+    }
+    let security = SecurityManager::open(broker, false, &path).unwrap();
+    assert!(security.is_enforcing());
+    let rules = security.list_policies().await;
+    assert!(rules.iter().any(|r| r.id == "keep-out"));
+    let system = rules.iter().find(|r| r.id == "deny-agent-sys-streams");
+    assert!(system.unwrap().actions.contains(&Action::Subscribe));
+}
+
+#[tokio::test]
+async fn audit_fifo_survives_cancelled_waiters_and_sheds_before_full() {
+    use chaski_auth::audit::AuditChain;
+    use std::task::{Context, Poll, Waker};
+    let dir = tempdir().unwrap();
+    let audit = AuditChain::new(Broker::open(dir.path()).unwrap());
+    let mut waiters = Vec::new();
+    // Poll exactly once on a single-thread runtime before the writer can drain.
+    for i in 0..256 {
+        let mut request = Box::pin(audit.append(
+            "agent", "publish", "default", "events", "event", "allow", "",
+        ));
+        let poll = request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        if i < 224 {
+            assert!(poll.is_pending());
+            if i % 3 != 0 {
+                waiters.push((i + 1, request));
+            }
+        } else {
+            assert!(matches!(poll,Poll::Ready(entry) if entry.seq==0));
+        }
+    }
+    for (seq, request) in waiters {
+        assert_eq!(request.await.seq, seq);
+    }
+    let report = audit.verify_stored_chain().await.unwrap();
+    assert!(report.valid);
+    assert_eq!(report.entries_checked, 224);
+    assert_eq!(
+        audit
+            .append(
+                "agent", "publish", "default", "events", "event", "allow", ""
+            )
+            .await
+            .seq,
+        225
+    );
+}
+
+#[tokio::test]
+async fn authorization_requires_audit_storage_and_recovers_after_repair() {
+    use chaski_auth::audit::SECURITY_AUDIT_STREAM;
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let mut cfg = chaski_log::StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+    cfg.partitions = 2;
+    cfg.schemaless = true;
+    broker.create_stream(cfg).unwrap();
+    let sec = SecurityManager::new(broker.clone(), true);
+    sec.require_audit(true);
+    let agent = Principal {
+        subject: "agent:invoice-bot".into(),
+        kind: PrincipalKind::Agent,
+        namespaces: vec!["default".into()],
+        roles: vec!["agent".into()],
+        auth_method: "api_key".into(),
+    };
+    assert!(matches!(
+        sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+            .await,
+        Err(AuthError::Storage(_))
+    ));
+    assert!(
+        broker
+            .delete_stream("default", SECURITY_AUDIT_STREAM)
+            .await
+            .unwrap()
+    );
+    sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+        .await
+        .unwrap();
+    assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 1);
+}
+
+#[tokio::test]
+async fn background_audit_does_not_hold_back_an_allowed_operation() {
+    use chaski_auth::audit::SECURITY_AUDIT_STREAM;
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    // An audit stream that refuses every entry.
+    let mut cfg = chaski_log::StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+    cfg.partitions = 2;
+    cfg.schemaless = true;
+    broker.create_stream(cfg).unwrap();
+    let sec = SecurityManager::new(broker.clone(), true);
+    let agent = Principal {
+        subject: "agent:invoice-bot".into(),
+        kind: PrincipalKind::Agent,
+        namespaces: vec!["default".into()],
+        roles: vec!["agent".into()],
+        auth_method: "api_key".into(),
+    };
+    let errors = chaski_auth::audit::audit_timing().failures;
+    sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+        .await
+        .unwrap();
+    sec.drain_audit().await;
+    assert!(chaski_auth::audit::audit_timing().failures > errors);
+    broker
+        .delete_stream("default", SECURITY_AUDIT_STREAM)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+            .await
+            .unwrap();
+    }
+    // Verification waits for the entries still in the queue.
+    assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 3);
 }

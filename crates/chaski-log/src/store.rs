@@ -21,6 +21,10 @@ pub trait Sequencer: Send + Sync {
     /// Returns `(raft_term, first_sequence)`.
     fn reserve(&self, stream: &StreamId, partition: u32, count: u64) -> (u64, u64);
 
+    /// Return an unused reservation when the partition lock still serializes writers.
+    /// Distributed sequencers retain their own ordering rules.
+    fn cancel(&self, _stream: &StreamId, _partition: u32, _first: u64, _count: u64) {}
+
     /// Initializes the next sequence for `(stream, partition)` during crash recovery.
     fn seed(&self, stream: &StreamId, partition: u32, next_sequence: u64);
 }
@@ -49,6 +53,18 @@ impl Sequencer for LocalSequencer {
         let first = *entry;
         *entry = first.saturating_add(count);
         (0, first)
+    }
+
+    fn cancel(&self, stream: &StreamId, partition: u32, first: u64, count: u64) {
+        let mut counters = self
+            .counters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(next) = counters.get_mut(&(stream.clone(), partition))
+            && first.checked_add(count) == Some(*next)
+        {
+            *next = first;
+        }
     }
 
     fn seed(&self, stream: &StreamId, partition: u32, next_sequence: u64) {

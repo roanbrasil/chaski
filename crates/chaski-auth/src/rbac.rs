@@ -10,7 +10,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::identity::{Principal, PrincipalKind};
 use crate::store::SecurityStore;
 
-const STORE_KEY_RBAC_RULES: &str = "auth.rbac_rules";
+const STORE_KEY_RULES: &str = "auth.rbac_rules";
 
 /// Broker action subject to RBAC/ACL evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -105,7 +105,7 @@ impl Default for RbacEngine {
 impl RbacEngine {
     /// Creates an [`RbacEngine`] pre-populated with Chaski's Zero-Trust default safety rules:
     /// 1. `deny-agent-approval-decided`: LLM/autonomous agents (`agent:*`) CANNOT publish `approval.decided`.
-    /// 2. `deny-agent-sys-streams`: `agent:*` CANNOT publish directly to `_sys.*` streams.
+    /// 2. `deny-agent-sys-streams`: `agent:*` CANNOT read or write `_sys.*` streams.
     /// 3. `allow-approver-hitl`: `human:*` and `role:approver` can approve HITL & publish `approval.decided`.
     /// 4. `allow-agent-standard`: `agent:*` can publish/subscribe non-system streams & manage agents.
     /// 5. `allow-admin-all`: `role:admin` has full access.
@@ -129,13 +129,12 @@ impl RbacEngine {
                 id: "deny-agent-sys-streams".to_owned(),
                 effect: Effect::Deny,
                 subjects: vec!["agent:*".to_owned(), "spiffe://*".to_owned()],
-                actions: vec![Action::Publish, Action::DeleteStream],
+                actions: vec![Action::Publish, Action::Subscribe, Action::DeleteStream],
                 namespaces: vec!["*".to_owned()],
                 streams: vec!["_sys.*".to_owned()],
                 event_types: vec!["*".to_owned()],
-                description:
-                    "Protect internal _sys.* audit and policy streams from direct agent writes."
-                        .to_owned(),
+                description: "Keep internal _sys.* audit and policy streams away from agents."
+                    .to_owned(),
             },
             AclRule {
                 id: "allow-approver-hitl".to_owned(),
@@ -194,46 +193,96 @@ impl RbacEngine {
         }
     }
 
-    /// Creates a durable [`RbacEngine`] backed by `store`, restoring persisted ACL rules
-    /// across restarts (or seeding default rules on first boot).
-    #[must_use]
-    pub fn with_store(store: Arc<SecurityStore>) -> Self {
-        let map = store
-            .get_json::<BTreeMap<String, AclRule>>(STORE_KEY_RBAC_RULES)
-            .unwrap_or_else(|| {
-                let default_engine = Self::with_default_rules();
-                default_engine.rules.into_inner()
-            });
-        Self {
-            rules: RwLock::new(map),
-            store: Some(store),
+    /// Restores the rule set saved in `store`, or starts from the defaults on first use.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if saved rules exist but cannot be read.
+    pub fn with_store(store: Arc<SecurityStore>) -> AuthResult<Self> {
+        let mut engine = Self::with_default_rules();
+        let saved: Option<BTreeMap<String, AclRule>> =
+            store.load(STORE_KEY_RULES).map_err(AuthError::Storage)?;
+        if let Some(mut saved) = saved {
+            // Earlier builds saved this default without the read restriction.
+            if let Some(rule) = saved.get_mut("deny-agent-sys-streams")
+                && rule.actions == [Action::Publish, Action::DeleteStream]
+            {
+                rule.actions.push(Action::Subscribe);
+            }
+            engine.rules = RwLock::new(saved);
         }
+        engine.store = Some(store);
+        Ok(engine)
+    }
+
+    fn save(&self, rules: &BTreeMap<String, AclRule>) -> AuthResult<()> {
+        self.store.as_ref().map_or(Ok(()), |store| {
+            store
+                .put_json(STORE_KEY_RULES, rules)
+                .map_err(AuthError::Storage)
+        })
     }
 
     /// Inserts or updates an [`AclRule`] live (zero restart).
-    pub async fn upsert_rule(&self, rule: AclRule) {
-        let snapshot = {
-            let mut guard = self.rules.write().await;
-            guard.insert(rule.id.clone(), rule);
-            self.store.is_some().then(|| guard.clone())
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_RBAC_RULES, &snap);
-        }
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the rule cannot be persisted. The active set is unchanged.
+    pub async fn upsert_rule(&self, rule: AclRule) -> AuthResult<()> {
+        let mut guard = self.rules.write().await;
+        let mut next = guard.clone();
+        next.insert(rule.id.clone(), rule);
+        self.save(&next)?;
+        *guard = next;
+        drop(guard);
+        Ok(())
     }
 
     /// Deletes an [`AclRule`] by `id`. Returns `true` if removed.
-    pub async fn delete_rule(&self, id: &str) -> bool {
-        let (removed, snapshot) = {
-            let mut guard = self.rules.write().await;
-            let removed = guard.remove(id).is_some();
-            let snap = (removed && self.store.is_some()).then(|| guard.clone());
-            (removed, snap)
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_RBAC_RULES, &snap);
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the deletion cannot be persisted.
+    pub async fn delete_rule(&self, id: &str) -> AuthResult<bool> {
+        let mut guard = self.rules.write().await;
+        let mut next = guard.clone();
+        if next.remove(id).is_none() {
+            return Ok(false);
         }
-        removed
+        self.save(&next)?;
+        *guard = next;
+        drop(guard);
+        Ok(true)
+    }
+
+    /// Evaluates read access to every event of a stream.
+    ///
+    /// A stream is delivered whole, so a rule that hides only some event types denies the read
+    /// instead of leaking the rest of the condition to the consumer.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::NamespaceViolation`] or [`AuthError::Forbidden`].
+    pub async fn authorize_stream_read(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        stream: &str,
+    ) -> AuthResult<()> {
+        let req = AuthzRequest {
+            action: Action::Subscribe,
+            namespace,
+            stream,
+            event_type: "",
+        };
+        self.authorize(principal, &req).await?;
+        for rule in self.rules.read().await.values() {
+            let mut any_type = rule.clone();
+            any_type.event_types = wildcard_vec();
+            if rule.effect == Effect::Deny && rule_matches(&any_type, principal, &req) {
+                return Err(AuthError::Forbidden(format!(
+                    "policy '{}' hides part of stream '{stream}' from '{}'",
+                    rule.id, principal.subject
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Lists all active [`AclRule`]s sorted by ID.

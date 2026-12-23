@@ -150,10 +150,13 @@ Explore the full walkthrough in the [Web Console Guide](docs/guides/web-console.
 cargo run -p chaski-cli -- server --data-dir ./data
 ```
 
-**Or via Docker:**
+**Or via Docker.** Authentication is off, so the ports are published on loopback only:
 ```bash
-docker run --rm -p 50051:50051 -p 8080:8080 ghcr.io/roanbrasil/chaski:latest
+docker run --rm -e CHASKI_ALLOW_INSECURE_LISTEN=true \
+  -p 127.0.0.1:50051:50051 -p 127.0.0.1:8080:8080 ghcr.io/roanbrasil/chaski:latest
 ```
+
+To share a broker, turn authentication on as the [security guide](docs/guides/security.md) shows.
 
 Once running, open:
 - **Web Console**: `http://127.0.0.1:8080/ui`
@@ -232,8 +235,8 @@ crates/
 ├── chaski-agents       # Agent registry, Task FSM, HITL, Sagas, DAGs, Budget Guard, Semantic Idempotency, Min Context, Storm Guard
 ├── chaski-gateway-ai   # OpenAI-compatible AI Gateway + Event-Driven Semantic Cache (GeoRadiusScope) + Guardrails
 ├── chaski-gateway-a2a  # Native A2A v1.0 gateway (server & client)
-├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (19 built-in tools + proxy)
-├── chaski-auth         # mTLS/JWT/API-key RBAC, Audit Chain, SSRF, Ed25519 Provenance & Commerce Mandates, PII AES-256-GCM & Tool Sandbox
+├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (24 built-in tools + proxy)
+├── chaski-auth         # mTLS/JWT/API-key RBAC, Audit Chain, SSRF, Guardrails, Ed25519 Provenance & Commerce Mandates, PII AES-256-GCM & Tool Sandbox
 ├── chaski-db           # Embedded redb Hybrid Vector (HNSW v2 SQ8 + MMR) + BM25 + Temporal Knowledge Graph + HippoRAG PPR
 ├── chaski-server       # Single-binary daemon + Chaski Connect + OpenAPI/AsyncAPI/LLMAPI + embedded Web Console v8
 ├── chaski-cli          # Operational CLI (`chaski`)
@@ -268,9 +271,9 @@ For `POST /v1/db/impact`, submit transitions such as `{"state":"transition","id"
 | :--- | :--- |
 | **Live Site & Gallery** | **[chaski.daath.ai](https://chaski.daath.ai/)** · [Diagrams Gallery](https://chaski.daath.ai/diagrams/) · [Architecture Boundaries](AGENT_ARCHITECTURE.md) |
 | **Getting Started & Ops** | [Quickstart & SDKs](docs/guides/quickstart.md) · [Web Console v8](docs/guides/web-console.md) · [Runtime, Docker, K8s & ARM64](docs/guides/runtime.md) · [Helm Chart](deploy/helm/chaski/) · [Systemd Unit](deploy/systemd/chaski.service) |
-| **Core & Security** | [Zero-Trust Security & Privacy](docs/guides/security.md) · [Enterprise Readiness & Evidence](docs/guides/enterprise-readiness.md) · [Delivery & Recovery (PT-BR)](docs/guides/delivery.md) · [Stream Access & Encryption](docs/guides/stream-access.md) · [RELIABILITY.md](RELIABILITY.md) |
+| **Core & Security** | [Zero-Trust Security & Privacy](docs/guides/security.md) · [Enterprise Readiness & Evidence](docs/guides/enterprise-readiness.md) · [Delivery & Recovery (PT-BR)](docs/guides/delivery.md) · [Stream Forks](docs/guides/stream-forks.md) · [Action Ledger](docs/guides/action-ledger.md) · [Stream Access & Encryption](docs/guides/stream-access.md) · [RELIABILITY.md](RELIABILITY.md) |
 | **AI-Native Design** | [Event-Driven Semantic Cache](docs/design/event-driven-semantic-cache.md) · [Semantic Contract Drift](docs/design/semantic-contract-drift.md) · [Semantic Idempotency](docs/design/semantic-idempotency.md) · [Minimum Sufficient Context](docs/design/minimum-sufficient-context.md) · [Event Storm Prevention](docs/design/event-storm-prevention.md) · [Agentic Commerce Broker](docs/design/agentic-commerce-broker.md) |
-| **Benchmarks & Strategy** | [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Latency & Storage](docs/benchmarks/latency.md) · [Reliability Comparison](docs/benchmarks/reliability.md) · [AI Strategy](AI-STRATEGY.md) · [Roadmap](docs/design/01-roadmap.md) · [Changelog](CHANGELOG.md) |
+| **Benchmarks & Strategy** | [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Kafka Comparison](docs/benchmarks/kafka-flush.md) · [Latency & Storage](docs/benchmarks/latency.md) · [Reliability Comparison](docs/benchmarks/reliability.md) · [AI Strategy](AI-STRATEGY.md) · [Roadmap](docs/design/01-roadmap.md) · [Changelog](CHANGELOG.md) |
 
 ---
 
@@ -279,5 +282,6 @@ For `POST /v1/db/impact`, submit transitions such as `{"state":"transition","id"
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 <p align="center">
-  <sub>Developed by <a href="https://daath.ai"><strong>Daath.ai</strong></a></sub>
+  <a href="https://daath.ai"><img src="assets/daath-logo.webp" alt="daath.ai logo" width="64" /></a><br/>
+  Developed by <a href="https://daath.ai">daath.ai</a>
 </p>

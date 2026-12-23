@@ -39,8 +39,24 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
         .json()
         .await
         .unwrap();
-    let token = agent_key["token"].as_str().unwrap().to_owned();
-    running.security.set_enforce_mode(true);
+    let _agent = agent_key["token"].as_str().unwrap().to_owned();
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: anonymous access must be rejected with 401.
     let unauth = client
@@ -53,7 +69,7 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
     // 2. Register v1 semantic contract for poi.status.changed.
     let reg_v1 = client
         .post(format!("{base}/v1/schemas/drift/contracts"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({
             "subject": "poi.status.changed",
             "version": 1,
@@ -85,7 +101,7 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
     // 3. Register v2 with IDENTICAL structural schema fingerprint, but breaking semantic drift.
     let reg_v2: Value = client
         .post(format!("{base}/v1/schemas/drift/contracts"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({
             "subject": "poi.status.changed",
             "version": 2,
@@ -122,7 +138,7 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
     // 4. Observe runtime payload violating range & enum vocabulary.
     let obs: Value = client
         .post(format!("{base}/v1/schemas/drift/observe"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({
             "subject": "poi.status.changed",
             "payload": { "status": "SUSPENDED_UNKNOWN", "confidence": 135.0 }
@@ -139,7 +155,7 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
     // 5. Verify stats and contract history.
     let stats: Value = client
         .get(format!("{base}/v1/schemas/drift/stats"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()
@@ -154,7 +170,7 @@ async fn semantic_contract_drift_api_enforces_auth_and_catches_structurally_iden
         .get(format!(
             "{base}/v1/schemas/drift/contracts/poi.status.changed"
         ))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()

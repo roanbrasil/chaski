@@ -9,11 +9,13 @@ services:
       dockerfile: Dockerfile
     container_name: chaski-node-1
     ports:
-      - "50051:50051"
-      - "8081:8080"
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:8081:8080"
     volumes:
       - chaski_node_1:/var/lib/chaski
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       RUST_LOG: info
       CHASKI_NODE_ID: "1"
       CHASKI_PEERS: "2=http://chaski-2:8080,3=http://chaski-3:8080"
@@ -31,11 +33,13 @@ services:
       dockerfile: Dockerfile
     container_name: chaski-node-2
     ports:
-      - "50052:50051"
-      - "8082:8080"
+      - "127.0.0.1:50052:50051"
+      - "127.0.0.1:8082:8080"
     volumes:
       - chaski_node_2:/var/lib/chaski
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       RUST_LOG: info
       CHASKI_NODE_ID: "2"
       CHASKI_PEERS: "1=http://chaski-1:8080,3=http://chaski-3:8080"
@@ -53,11 +57,13 @@ services:
       dockerfile: Dockerfile
     container_name: chaski-node-3
     ports:
-      - "50053:50051"
-      - "8083:8080"
+      - "127.0.0.1:50053:50051"
+      - "127.0.0.1:8083:8080"
     volumes:
       - chaski_node_3:/var/lib/chaski
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       RUST_LOG: info
       CHASKI_NODE_ID: "3"
       CHASKI_PEERS: "1=http://chaski-1:8080,2=http://chaski-2:8080"

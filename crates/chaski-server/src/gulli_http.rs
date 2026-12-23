@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chaski_auth::{IngestError, SecurityManager};
 use chaski_core::{Broker, normalize_namespace, now_ns};
 use chaski_db::{ChaskiDb, UpsertNodeRequest};
 use chaski_log::StreamConfig;
@@ -262,6 +263,7 @@ struct ApplyReasoningBody {
 #[derive(Clone)]
 struct GulliState {
     broker: Arc<Broker>,
+    security: Arc<SecurityManager>,
     chaskidb: Arc<ChaskiDb>,
     goals: Arc<RwLock<HashMap<String, GoalRecord>>>,
     feedback: Arc<RwLock<Vec<FeedbackRecord>>>,
@@ -270,9 +272,14 @@ struct GulliState {
 }
 
 /// Builds the Goal Watchdog, Feedback Loop, and Reasoning Policy Enforcement Axum router.
-pub fn build_gulli_router(broker: Arc<Broker>, chaskidb: Arc<ChaskiDb>) -> Router {
+pub fn build_gulli_router(
+    broker: Arc<Broker>,
+    chaskidb: Arc<ChaskiDb>,
+    security: Arc<SecurityManager>,
+) -> Router {
     let state = GulliState {
         broker,
+        security,
         chaskidb,
         goals: Arc::new(RwLock::new(HashMap::new())),
         feedback: Arc::new(RwLock::new(Vec::new())),
@@ -490,7 +497,7 @@ async fn list_feedback(
 
 async fn submit_feedback(
     State(state): State<GulliState>,
-    Json(req): Json<SubmitFeedbackRequest>,
+    Json(mut req): Json<SubmitFeedbackRequest>,
 ) -> Result<(StatusCode, Json<Value>), Response> {
     if req.lesson.trim().is_empty() {
         return Err((
@@ -498,6 +505,15 @@ async fn submit_feedback(
             Json(json!({ "error": "lesson must not be empty" })),
         )
             .into_response());
+    }
+    // Lessons are fed back to models later, so they pass the same guardrails as events.
+    let scan = state
+        .security
+        .inspect_event_payload("_sys.feedback", req.lesson.as_bytes())
+        .await
+        .map_err(|e| crate::http::ingest_error_response(&IngestError::Guardrail(e.to_string())))?;
+    if scan.redacted {
+        req.lesson = String::from_utf8_lossy(&scan.payload).into_owned();
     }
     let ns = normalize_namespace(&req.namespace);
     let id = format!("fb-{}", Uuid::now_v7());

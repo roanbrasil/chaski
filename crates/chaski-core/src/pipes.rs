@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::broker::Broker;
+use crate::durable::Durable;
 use crate::envelope::{normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
 use crate::query::{FieldFilter, eval_field_filter};
@@ -100,6 +101,7 @@ pub struct PipeForwardOutcome {
 pub struct EventPipeEngine {
     broker: Arc<Broker>,
     pipes: RwLock<HashMap<String, EventPipeRule>>,
+    durable: Durable,
 }
 
 impl std::fmt::Debug for EventPipeEngine {
@@ -115,7 +117,18 @@ impl EventPipeEngine {
         Self {
             broker,
             pipes: RwLock::new(HashMap::new()),
+            durable: Durable::default(),
         }
+    }
+
+    /// Restores the pipes saved in `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if saved pipes cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.pipes = RwLock::new(durable.load()?);
+        self.durable = durable;
+        Ok(self)
     }
 
     /// Registers a new declarative event pipe.
@@ -150,7 +163,12 @@ impl EventPipeEngine {
             enabled: true,
             forwarded_count: 0,
         };
-        self.pipes.write().await.insert(id, rule.clone());
+        let mut pipes = self.pipes.write().await;
+        let mut next = pipes.clone();
+        next.insert(id, rule.clone());
+        self.durable.save(&next)?;
+        *pipes = next;
+        drop(pipes);
         Ok(rule)
     }
 
@@ -167,8 +185,19 @@ impl EventPipeEngine {
     }
 
     /// Deletes a pipe by ID, returning `true` if it existed.
-    pub async fn delete(&self, id: &str) -> bool {
-        self.pipes.write().await.remove(id).is_some()
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
+        let mut pipes = self.pipes.write().await;
+        let mut next = pipes.clone();
+        if next.remove(id).is_none() {
+            return Ok(false);
+        }
+        self.durable.save(&next)?;
+        *pipes = next;
+        drop(pipes);
+        Ok(true)
     }
 
     /// Evaluates all enabled pipes matching `(namespace, source_stream)` against `env`,

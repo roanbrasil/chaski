@@ -2,11 +2,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chaski_core::{
-    Broker, CreateScheduleRequest, EventScheduler, TIMERS_AUDIT_STREAM, now_ns, parse_schedule_expr,
+    Broker, CreateScheduleRequest, Durable, EventScheduler, RegistryStore, TIMERS_AUDIT_STREAM,
+    now_ns, parse_schedule_expr,
 };
+use chaski_log::StreamConfig;
+use chaski_proto::v1::CloudEventEnvelope;
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -60,7 +65,8 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
     let fired1 = scheduler.tick_once(t1).await;
     assert_eq!(fired1.len(), 1);
     assert_eq!(fired1[0].run_number, 1);
-    assert_eq!(fired1[0].event_id, "orphan-scan-run-1");
+    let run_id = |n: u64| format!("orphan-scan-{}-run-{n}", sched.created_at_ns);
+    assert_eq!(fired1[0].event_id, run_id(1));
 
     // Second firing hits max_runs=2 and auto-pauses
     let t2 = t1 + 200_000_000;
@@ -79,15 +85,15 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
         .await
         .unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0].event.as_ref().unwrap().id, "orphan-scan-run-1");
-    assert_eq!(events[1].event.as_ref().unwrap().id, "orphan-scan-run-2");
+    assert_eq!(events[0].event.as_ref().unwrap().id, run_id(1));
+    assert_eq!(events[1].event.as_ref().unwrap().id, run_id(2));
 
     // Pause/resume/manual trigger & delete lifecycle
     let resumed = scheduler.resume("orphan-scan").await.unwrap();
     assert!(!resumed.paused);
     let manual = scheduler.trigger_now("orphan-scan").await.unwrap();
     assert_eq!(manual.run_number, 3);
-    assert!(scheduler.delete("orphan-scan").await);
+    assert!(scheduler.delete("orphan-scan").await.unwrap());
     assert!(scheduler.get("orphan-scan").await.is_none());
 
     // `_sys.timers` audit stream recorded created, fired x3, resumed, deleted
@@ -100,5 +106,127 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
         "expected timer lifecycle audits, got {}",
         audits.len()
     );
+    for audit in audits {
+        let data: serde_json::Value =
+            serde_json::from_slice(&audit.event.unwrap().payload).unwrap();
+        assert!(data.get("payload").is_none());
+        assert!(data.get("partition_key").is_none());
+        assert!(data.get("id").or_else(|| data.get("schedule_id")).is_some());
+    }
     let _ = now_ns();
+}
+
+/// In-memory store that can be told to fail, standing in for a full or broken disk.
+#[derive(Debug, Default)]
+struct FlakyStore {
+    broken: AtomicBool,
+    saved: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl RegistryStore for FlakyStore {
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.saved.lock().unwrap().get(key).cloned())
+    }
+
+    fn write(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err("injected storage failure".to_owned());
+        }
+        self.saved
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_was_published_but_not_counted_is_retried_without_a_duplicate() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let store = Arc::new(FlakyStore::default());
+    let start = || {
+        EventScheduler::new(Arc::clone(&broker))
+            .with_durable(Durable::new(store.clone(), "schedules"))
+            .unwrap()
+    };
+    let scheduler = start();
+    let request = |id: &str| {
+        serde_json::from_value(json!({
+            "id": id, "stream": "ticks", "event_type": "tick", "interval_ms": 100, "max_runs": 1
+        }))
+        .unwrap()
+    };
+    let created = scheduler.create(request("last-run")).await.unwrap();
+
+    store.broken.store(true, Ordering::SeqCst);
+    assert!(scheduler.create(request("other")).await.is_err());
+    assert!(scheduler.get("other").await.is_none());
+    assert!(scheduler.pause("last-run").await.is_err());
+    assert!(scheduler.delete("last-run").await.is_err());
+    // The event is stored, but the process "dies" before counting the run.
+    assert!(
+        scheduler
+            .tick_once(created.next_fire_at_ns)
+            .await
+            .is_empty()
+    );
+    drop(scheduler);
+    store.broken.store(false, Ordering::SeqCst);
+
+    let scheduler = start();
+    assert_eq!(scheduler.get("last-run").await.unwrap().run_count, 0);
+    let fired = scheduler.tick_once(created.next_fire_at_ns + 1).await;
+    assert_eq!(fired.len(), 1);
+    assert_eq!(
+        fired[0].event_id,
+        format!("last-run-{}-run-1", created.created_at_ns)
+    );
+    assert!(scheduler.get("last-run").await.unwrap().paused);
+    let events = broker.read_events("default", "ticks", 1, 10).await.unwrap();
+    assert_eq!(events.len(), 1);
+}
+
+#[tokio::test]
+async fn a_run_that_could_not_be_published_stays_due() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let scheduler = EventScheduler::new(Arc::clone(&broker));
+    let request = || {
+        serde_json::from_value(json!({
+            "id": "s", "stream": "ticks", "event_type": "tick", "interval_ms": 100, "max_runs": 1
+        }))
+        .unwrap()
+    };
+    let created = scheduler.create(request()).await.unwrap();
+    let mut stream = StreamConfig::new("default", "ticks");
+    stream.schemaless = true;
+    broker.create_stream(stream).unwrap();
+    // The run ID is taken by an event with another payload, so the broker refuses the run.
+    broker
+        .publish(
+            "default",
+            "ticks",
+            CloudEventEnvelope {
+                id: format!("s-{}-run-1", created.created_at_ns),
+                payload: "other".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        scheduler
+            .tick_once(created.next_fire_at_ns)
+            .await
+            .is_empty()
+    );
+    let kept = scheduler.get("s").await.unwrap();
+    assert_eq!((kept.run_count, kept.paused), (0, false));
+
+    // A schedule recreated under the same ID does not inherit the conflict.
+    assert!(scheduler.delete("s").await.unwrap());
+    let recreated = scheduler.create(request()).await.unwrap();
+    let fired = scheduler.tick_once(recreated.next_fire_at_ns).await;
+    assert_eq!(fired.len(), 1);
 }

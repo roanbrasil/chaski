@@ -260,6 +260,22 @@ impl SemanticIdempotencyEngine {
         }
     }
 
+    /// Forgets a new occurrence whose event was not stored, so that a retry is processed.
+    pub fn forget(&self, namespace: &str, event_id: &str) {
+        let mut store = self
+            .store
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (namespace.to_owned(), event_id.to_owned());
+        store.seen_event_ids.remove(&key);
+        store.sources_by_canonical.remove(&key);
+        for ((ns, _), records) in &mut store.by_entity {
+            if ns == namespace {
+                records.retain(|record| record.canonical_event_id != event_id);
+            }
+        }
+    }
+
     fn try_match_existing(
         &self,
         store: &mut EngineStore,

@@ -506,10 +506,27 @@ struct ResolveApprovalBody {
 }
 
 async fn resolve_approval(
+    caller: Option<axum::Extension<crate::boundary::Caller>>,
     State(state): State<AgentsState>,
     Path(approval_id): Path<String>,
-    Json(body): Json<ResolveApprovalBody>,
-) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    Json(mut body): Json<ResolveApprovalBody>,
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    if let Some(axum::Extension(caller)) = caller {
+        let approval = state
+            .tasks
+            .list_approvals("", false)
+            .await
+            .into_iter()
+            .find(|a| a.approval_id == approval_id)
+            .ok_or_else(|| {
+                AgentHttpError(AgentError::ApprovalNotFound(approval_id.clone())).into_response()
+            })?;
+        caller
+            .check_approval(&approval.namespace)
+            .await
+            .map_err(|e| crate::boundary::auth_error_response(&e))?;
+        body.decided_by = caller.actor(&body.decided_by);
+    }
     let res = state
         .tasks
         .resolve_approval(
@@ -519,7 +536,8 @@ async fn resolve_approval(
             body.comment,
             body.expected_args_sha256.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| AgentHttpError(e).into_response())?;
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 

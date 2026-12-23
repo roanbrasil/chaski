@@ -39,7 +39,23 @@ async fn storm_guard_api_enforces_auth_and_quarantines_multi_agent_event_cycle()
         .await
         .unwrap();
     let token = agent_key["token"].as_str().unwrap().to_owned();
-    running.security.set_enforce_mode(true);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: unauthenticated request must return 401.
     let unauth = client
@@ -117,7 +133,7 @@ async fn storm_guard_api_enforces_auth_and_quarantines_multi_agent_event_cycle()
     // 5. Verify stats reflect quarantined loop and saved tokens.
     let stats: Value = client
         .get(format!("{base}/v1/events/storm/stats"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()

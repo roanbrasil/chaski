@@ -1,0 +1,28 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+https://localhost:{$CONSOLE_PORT:8443} {
+	bind 127.0.0.1
+	tls {$CERT_DIR}/server.crt {$CERT_DIR}/server.key {
+		client_auth {
+			mode require_and_verify
+			trusted_ca_cert_file {$CERT_DIR}/operators.crt
+		}
+	}
+	@overview {
+		method GET HEAD
+		path /ui /ui/ /ui/logo.jpg /admin/v1/streams /admin/v1/overview /subjects /healthz /readyz /metrics
+	}
+	handle @overview {
+		reverse_proxy 127.0.0.1:{$BROKER_PORT:8080} {
+			header_up Authorization "Bearer {env.CHASKI_STREAM_ADMIN_TOKEN}"
+			header_up -Cookie
+		}
+	}
+	handle {
+		respond 403
+	}
+}

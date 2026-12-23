@@ -58,7 +58,7 @@ tonic-prost-build = "0.14"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 twox-hash = { version = "2.1", features = ["xxhash3_64"] }
-uuid = { version = "1.29", features = ["v7", "serde"] }
+uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
 
 chaski-proto = { version = "0.9.0", path = "crates/chaski-proto" }
 chaski-log = { version = "0.9.0", path = "crates/chaski-log" }

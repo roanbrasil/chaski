@@ -114,6 +114,65 @@ class ChaskiClient:
         res = self._request("GET", "/admin/v1/streams")
         return res if isinstance(res, list) else res.get("streams", [])
 
+    def fork_stream(
+        self, stream: str, name: str, *, at_sequence: int | None = None, ttl_seconds: int = 0
+    ) -> dict[str, Any]:
+        """Copy a stream, up to an event or in full. The fork is deleted after its lifetime."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/streams/{ns}/{st}/forks",
+            {"name": name, "at_sequence": at_sequence, "ttl_seconds": ttl_seconds},
+        )
+
+    def promote_fork(self, name: str) -> dict[str, Any]:
+        """Append the new events of a fork to its source. Fails with 409 if the source changed."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        st = urllib.parse.quote(name, safe="")
+        return self._request("POST", f"/admin/v1/streams/{ns}/{st}/promote", {})
+
+    def begin_action(
+        self,
+        action_id: str,
+        tool: str,
+        arguments: Any = None,
+        *,
+        lease_seconds: int = 60,
+        idempotent: bool = False,
+    ) -> dict[str, Any]:
+        """Ask before an action with external effects. Run it only if "decision" is "execute"."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        return self._request(
+            "POST",
+            f"/admin/v1/actions/{ns}",
+            {
+                "action_id": action_id,
+                "tool": tool,
+                "arguments": arguments,
+                "lease_seconds": lease_seconds,
+                "idempotent": idempotent,
+            },
+        )
+
+    def finish_action(
+        self, action_id: str, token: str, *, happened: bool, result: Any = None
+    ) -> dict[str, Any]:
+        """Report the outcome of an action. Do not call this if the outcome is unknown."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        action = urllib.parse.quote(action_id, safe="")
+        body = {"token": token, "happened": happened, "result": result}
+        return self._request("POST", f"/admin/v1/actions/{ns}/{action}/finish", body)
+
+    def resolve_action(
+        self, action_id: str, *, happened: bool, result: Any = None
+    ) -> dict[str, Any]:
+        """Settle an action whose outcome was unknown, after checking the external system."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        action = urllib.parse.quote(action_id, safe="")
+        body = {"happened": happened, "result": result}
+        return self._request("POST", f"/admin/v1/actions/{ns}/{action}/resolve", body)
+
     def publish_sealed(self, stream: str, envelope: dict[str, Any]) -> dict[str, Any]:
         """Publish a sealed body from Recipient.seal without generating a new ID."""
         if envelope.get("type") != "chaski.sealed.v1":

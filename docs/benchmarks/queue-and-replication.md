@@ -74,3 +74,102 @@ Preview and native delivery accept an optional embeddings object inside the prev
 Supply one normalized vector per unique agent in the same space as the query. Squared norm must be within 0.99–1.01 and dimensions within 2–4,096, subject to transport body limits. The caller generates vectors and attests model identity. Chaski cannot prove a supplied vector came from that model. Preview with Chaski-Matcher set to external-cosine-v1:example/geo:r2:2 to reject mismatched revisions. Existing attribute, registry and authorization checks still apply.
 
 Keep both encoders available, preview old and new revisions on the same samples, compare candidate additions and omissions, cut over new event IDs only after acceptance and retain original inputs for retries. Roll back new IDs to the previous revision if drift exceeds policy. [Qdrant migration guidance](https://qdrant.tech/documentation/tutorials-operations/embedding-model-migration/) motivates the parallel window. The included integration test uses synthetic vectors and checks cache isolation, invalid dimensions, live cutover and replay. It makes no claim about a real model's recall.
+
+## Local scheduled write trials
+
+The AMD64 release binary included the OpenAPI parameter correction on top of
+`a6300f2`. Each run used one empty single-partition stream, restricted
+loopback HTTP, a producer grant, synchronous writes, 16 clients, a 1 KiB ASCII
+payload inside JSON and two segment writers. The schedule advances even if
+previous calls are still outstanding. Each included run checked every receipt,
+ID and payload after restart. The candidate objective is 99.9% of scheduled
+writes in 100 ms. The runs below last 30 or 60 seconds. These are exploratory
+measurements on a shared host.
+
+Use a machine with SSD storage for performance acceptance. Exclude the
+microSD-backed Raspberry Pi from testing. RAM-backed trials are diagnostic
+controls only. Before each run, check both scratch directories with
+`findmnt -T` and identify their physical devices with
+`lsblk -o NAME,PKNAME,MODEL,ROTA,TRAN,SIZE`. Record host contention and
+free space. Two directories on one SSD do not establish device isolation.
+
+On the local benchmark host, the data scratch directory mapped to a Viper
+VP4300L 2 TB NVMe SSD (ext4). Combined storage placed metadata there too.
+The split layout used a Samsung SSD 970 EVO Plus 2 TB (NVMe, ext4) for
+metadata. Both drives shared the host with other workloads. The RAM control used an
+isolated container with tmpfs and a different client environment. It provides
+no power-loss durability. Timing starts at the scheduled arrival. Dispatch
+lag measures client-side waiting. Call time includes HTTP and serialization.
+Each column reports its own percentile in milliseconds.
+
+| Trace | Profile | Storage | Writes/s offered | Within 100 ms | p99 | Max | Dispatch p99 | Call p99 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| lanes63default | default | Combined | 120 | 6220/7200 | 735.39 | 825.28 | 601.08 | 385.19 |
+| lanes63lightweight | lightweight | Combined | 120 | 6186/7200 | 935.27 | 1152.60 | 801.95 | 337.31 |
+| measure63-120 | default | Combined | 120 | 2662/3600 | 1559.28 | 1655.86 | 1425.98 | 839.21 |
+| measure63-60 | default | Combined | 60 | 1726/1800 | 412.06 | 578.67 | 145.41 | 408.22 |
+| ram63 | default | RAM control | 120 | 3600/3600 | 3.48 | 10.21 | 1.12 | 2.94 |
+| quiet63-split | default | Split | 120 | 3600/3600 | 17.56 | 43.72 | 2.69 | 16.78 |
+| quiet63-same | default | Combined | 120 | 3252/3600 | 703.25 | 802.69 | 569.93 | 190.04 |
+| sep63blightweight | lightweight | Split | 120 | 7200/7200 | 17.44 | 42.77 | 2.73 | 16.98 |
+| sep63bdefault | default | Split | 120 | 7075/7200 | 437.95 | 901.19 | 304.63 | 31.91 |
+
+All included runs accepted every attempt. Two early trials used a checker
+that assumed timestamp order equaled sequence order. A third requested
+server metrics on lightweight. These runs failed before reconciliation and
+are excluded. The corrected checker matches the receipt sequence within
+each history page. During the 120/s combined trial measure63-120, five
+process-wide fsync samples and two metadata commit samples exceeded 250 ms.
+The histograms include internal writes and may overlap. They cannot attribute
+a specific slow request to a particular operation.
+
+Reproduce with the [scheduled write tool](../guides/enterprise-readiness.md#automated-checks).
+Alternate the volume layouts and repeat on dedicated hardware before selecting
+a configuration. Include sustained peak traffic and independent failure domains.
+These trials provide no guarantee about consumer completion, application side
+effects or recovery after physical power loss.
+
+### Adaptive metadata commit wait
+
+The default profile used the same release server, restricted authentication,
+two segment writers and split storage for all four trials. Each run scheduled
+3,600 synchronous writes over 30 seconds. A disabled the optional metadata
+collection delay. B allowed up to 200 microseconds after a successful grouped
+commit. The delay depends on prior commit duration and queue age. It is not
+a fixed sleep. The first run overlapped a local build on this shared host.
+
+A timely response is HTTP 202 within 100 ms of the planned arrival.
+The last column counts consecutive late or failed attempts in scheduled
+order. All latency percentiles use accepted requests. Commit counts include
+internal writes. A count alone cannot identify the cause of a stall.
+
+| Trial | Wait cap (µs) | Metadata commits | Timely | p99 (ms) | p99.9 (ms) | Max (ms) | Longest miss streak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A1 | 0 | 7037 | 3425 | 504.88 | 678.21 | 691.63 | 113 |
+| B1 | 200 | 7109 | 3455 | 777.47 | 1011.19 | 1026.13 | 145 |
+| B2 | 200 | 7168 | 3600 | 16.49 | 34.31 | 37.50 | 0 |
+| A2 | 0 | 7190 | 3600 | 15.20 | 27.72 | 34.40 | 0 |
+
+All 14,400 receipts matched after restart. Each configuration met the
+99.9% objective once and missed it once. Neither latency nor commit counts
+show a consistent benefit from enabling the wait. Keep the default at zero.
+Repeat on a dedicated host and capture device and process timing before
+attributing the long pauses to metadata commits.
+
+To repeat, set `CHASKI_BIN` to the release server and set `TMPDIR` and
+`META_PARENT` to scratch directories on separate volumes. Run from the repository root and use a new output
+directory for each repetition. The scorer exits nonzero
+when any trial misses the example deadline objective.
+
+```sh
+out=$(mktemp -d) || exit 1
+for trial in a1 b1 b2 a2; do
+  wait_us=0
+  case "$trial" in b*) wait_us=200 ;; esac
+  python3 tools/trace_write_slo.py --writers 2 --rate 120 --count 3600 \
+    --metadata-parent "$META_PARENT" --linger-us "$wait_us" \
+    --metrics "$out/$trial.prom" "$out/$trial.csv" || exit 1
+done
+python3 tools/check_write_slo.py --expected 3600 --deadline-ms 100 \
+  --required .999 "$out"/*.csv
+```

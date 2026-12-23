@@ -67,7 +67,7 @@ def check():
                     page.get_by_label("Decoding · output").fill("7.5")
                     page.get_by_text("Save chaski-echo", exact=True).click()
                     page.get_by_text("Saved for future requests.").wait_for()
-                    page.get_by_label("Chat model").select_option("gpt-4o-mini")
+                    page.get_by_label("Chat model").select_option("chaski-echo-alt")
                     assert page.get_by_label("Encoding · input").input_value() == "1"
                     page.get_by_label("Chat model").select_option("chaski-echo")
                     assert page.get_by_label("Decoding · output").input_value() == "7.5"

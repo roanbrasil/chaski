@@ -4,6 +4,8 @@ services:
     platform: linux/arm64
     restart: unless-stopped
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       CHASKI_VERSION: ${CHASKI_VERSION:-default}
     ports:
       - "127.0.0.1:8090:8080"

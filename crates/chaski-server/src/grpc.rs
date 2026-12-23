@@ -3,13 +3,9 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::stream_access::{Access, Permit};
-use bytes::Bytes;
-use chaski_auth::{
-    Action, AuthzRequest, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER, PII_SUBJECT_HEADER,
-    SecurityManager, stamp_verified_sender,
-};
-use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions};
+use crate::boundary::{Boundary, Caller, auth_error_status};
+use chaski_auth::{Action, IngestError, SecurityManager};
+use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions, normalize_namespace};
 use chaski_log::{FsyncPolicy, StreamConfig};
 use chaski_proto::v1::admin_service_server::AdminService;
 use chaski_proto::v1::broker_service_server::BrokerService;
@@ -21,7 +17,6 @@ use chaski_proto::v1::{
     PublishRequest, PublishResponse, RequestMessage, ResetCursorRequest, ResetCursorResponse,
     ResponseMessage, StartPosition, StreamInfo, SubscribeRequest,
 };
-use chaski_schema::SchemaRegistry;
 use futures::Stream;
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
@@ -31,183 +26,70 @@ use tonic::{Request, Response, Status, Streaming};
 /// gRPC implementation of `chaski.v1.BrokerService`.
 #[derive(Debug, Clone)]
 pub struct GrpcBrokerService {
-    pub(crate) access: Option<Arc<Access>>,
-    pub(crate) security: Option<Arc<SecurityManager>>,
-    pub(crate) schema_registry: Option<Arc<SchemaRegistry>>,
+    boundary: Arc<Boundary>,
+    security: Arc<SecurityManager>,
     broker: Arc<Broker>,
 }
 
 impl GrpcBrokerService {
-    /// Creates a new [`GrpcBrokerService`].
-    #[must_use]
-    pub const fn new(broker: Arc<Broker>) -> Self {
+    /// Creates a new [`GrpcBrokerService`] behind the shared authentication boundary.
+    pub(crate) const fn new(
+        broker: Arc<Broker>,
+        security: Arc<SecurityManager>,
+        boundary: Arc<Boundary>,
+    ) -> Self {
         Self {
+            boundary,
+            security,
             broker,
-            access: None,
-            security: None,
-            schema_registry: None,
         }
-    }
-    fn permit<T>(&self, req: &Request<T>) -> Result<Option<Permit>, Status> {
-        self.access.as_ref().map(|a| a.grpc(req)).transpose()
-    }
-
-    async fn enforce_subscribe_security(
-        &self,
-        permit: Option<&Permit>,
-        metadata: &tonic::metadata::MetadataMap,
-        ns: &str,
-        stream: &str,
-    ) -> Result<(), Status> {
-        let Some(security) = self.security.as_ref() else {
-            return Ok(());
-        };
-        if !security.is_enforcing() {
-            return Ok(());
-        }
-        let principal = if let Some(p) = permit {
-            p.principal()
-        } else {
-            let auth_header = metadata.get("authorization").and_then(|v| v.to_str().ok());
-            let mtls_subject = metadata
-                .get("x-client-cert-subject")
-                .and_then(|v| v.to_str().ok());
-            security
-                .authenticate(auth_header, mtls_subject)
-                .await
-                .map_err(|e| Status::unauthenticated(e.to_string()))?
-        };
-        security
-            .authorize(
-                &principal,
-                &AuthzRequest {
-                    action: Action::Subscribe,
-                    namespace: ns,
-                    stream,
-                    event_type: "*",
-                },
-            )
-            .await
-            .map_err(|e| Status::permission_denied(e.to_string()))?;
-        Ok(())
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn enforce_publish_security(
-    security: Option<&Arc<SecurityManager>>,
-    schema_registry: Option<&Arc<SchemaRegistry>>,
-    permit: Option<&Permit>,
-    auth_header: Option<&str>,
-    mtls_subject: Option<&str>,
+/// Applies the same admission controls as the HTTP publish route.
+async fn admit(
+    security: &SecurityManager,
+    caller: &Caller,
     ns: &str,
     stream: &str,
     event: &mut v1::CloudEventEnvelope,
 ) -> Result<(), Status> {
-    let Some(security) = security else {
-        return Ok(());
-    };
-    let eff_ns = if ns.trim().is_empty() { "default" } else { ns };
-
-    // 1. Enforce AuthN/AuthZ + verified sender stamping (aligned with HTTP `publish_event`)
-    let principal = if let Some(p) = permit {
-        p.principal()
+    caller
+        .check_publish(ns, stream)
+        .map_err(|err| auth_error_status(&err))?;
+    security
+        .admit_event(
+            &caller.principal(),
+            &normalize_namespace(ns),
+            stream,
+            event,
+            true,
+        )
+        .await
+        .map_err(|err| match err {
+            IngestError::Denied(err) => auth_error_status(&err),
+            IngestError::Guardrail(msg) | IngestError::Unprotected(msg) => {
+                Status::invalid_argument(msg)
+            }
+            IngestError::Provenance(msg) => Status::permission_denied(msg),
+            IngestError::Erased(msg) => Status::failed_precondition(msg),
+        })?;
+    if caller.is_active().await {
+        Ok(())
     } else {
-        security
-            .authenticate(auth_header, mtls_subject)
-            .await
-            .map_err(|e| Status::unauthenticated(e.to_string()))?
-    };
-    security
-        .authorize_publish(&principal, eff_ns, stream, &event.event_type)
-        .await
-        .map_err(|e| Status::permission_denied(e.to_string()))?;
-    if principal.auth_method != "anonymous" {
-        stamp_verified_sender(event, &principal);
+        Err(Status::permission_denied("credential expired or revoked"))
     }
-
-    // 2. Data-Plane Guardrails (secrets + prompt injection)
-    let scan = security
-        .inspect_event_payload(stream, &event.payload)
-        .await
-        .map_err(|v| Status::invalid_argument(v.to_string()))?;
-    if scan.redacted {
-        event.payload = Bytes::from(scan.payload);
-        event
-            .headers
-            .insert("x-chaski-secrets-redacted".to_owned(), "true".to_owned());
-    }
-
-    // 3. Ed25519 Event Provenance & Delegation verification
-    security
-        .verify_event_provenance(eff_ns, stream, event)
-        .await
-        .map_err(|e| Status::permission_denied(e.to_string()))?;
-
-    // 4. Automatic PII field-level AES-256-GCM envelope encryption (LGPD/GDPR)
-    let mut pii_fields = schema_registry.map_or_else(Vec::new, |reg| {
-        crate::http::resolve_schema_pii_fields(reg, eff_ns, stream)
-    });
-    if let Some(extra) = event.headers.get(PII_FIELDS_HEADER) {
-        for f in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if !pii_fields.iter().any(|existing| existing == f) {
-                pii_fields.push(f.to_owned());
-            }
-        }
-    }
-    if !pii_fields.is_empty() {
-        let subject = event
-            .headers
-            .get(PII_SUBJECT_HEADER)
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| event.partition_key.clone());
-        if !subject.trim().is_empty()
-            && let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&event.payload)
-        {
-            let count = security
-                .privacy()
-                .encrypt_pii_fields(&subject, &mut json_val, &pii_fields)
-                .await
-                .map_err(|e| Status::failed_precondition(e.to_string()))?;
-            if count > 0
-                && let Ok(enc_bytes) = serde_json::to_vec(&json_val)
-            {
-                event.payload = Bytes::from(enc_bytes);
-                event
-                    .headers
-                    .insert(PII_ENCRYPTED_HEADER.to_owned(), "true".to_owned());
-                event.headers.insert(PII_SUBJECT_HEADER.to_owned(), subject);
-            }
-        }
-    }
-
-    Ok(())
 }
 
-fn check_publish(
-    permit: Option<&Permit>,
-    ns: &str,
-    name: &str,
-    event: &mut v1::CloudEventEnvelope,
-) -> Result<(), Status> {
-    if let Some(p) = permit {
-        if !p.producer(ns, name)
-            || matches!(event.event_type.as_str(), "approval.decided")
-            || event.event_type.starts_with("hitl.decision.")
-        {
-            return Err(Status::permission_denied("producer grant required"));
-        }
-        chaski_auth::stamp_verified_sender(event, &p.principal());
+/// Checked on every control message: a bidirectional stream may outlive its credential.
+async fn check_consume(caller: &Caller, ns: &str, stream: &str, group: &str) -> Result<(), Status> {
+    if !caller.is_active().await {
+        return Err(Status::permission_denied("credential expired or revoked"));
     }
-    Ok(())
-}
-
-fn check_consume(permit: Option<&Permit>, ns: &str, name: &str, group: &str) -> Result<(), Status> {
-    if permit.is_some_and(|p| !p.consumer(ns, name, group)) {
-        return Err(Status::permission_denied("consumer group grant required"));
-    }
-    Ok(())
+    caller
+        .check_consume(ns, stream, group)
+        .await
+        .map_err(|err| auth_error_status(&err))
 }
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -223,28 +105,14 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<PublishRequest>,
     ) -> Result<Response<PublishResponse>, Status> {
-        let permit = self.permit(&request)?;
-        let auth_hdr = request
-            .metadata()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let mtls_hdr = request
-            .metadata()
-            .get("x-client-cert-subject")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
         let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
-        check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)?;
-        enforce_publish_security(
-            self.security.as_ref(),
-            self.schema_registry.as_ref(),
-            permit.as_ref(),
-            auth_hdr.as_deref(),
-            mtls_hdr.as_deref(),
+        admit(
+            &self.security,
+            &caller,
             &req.namespace,
             &req.stream,
             &mut event,
@@ -274,21 +142,10 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<PublishRequest>>,
     ) -> Result<Response<Self::PublishStreamStream>, Status> {
-        let permit = self.permit(&request)?;
-        let auth_hdr = request
-            .metadata()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        let mtls_hdr = request
-            .metadata()
-            .get("x-client-cert-subject")
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
+        let caller = self.boundary.grpc(&request).await?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
-        let security = self.security.clone();
-        let schema_registry = self.schema_registry.clone();
+        let security = Arc::clone(&self.security);
         let (tx, rx) = mpsc::channel(128);
 
         tokio::spawn(async move {
@@ -302,22 +159,7 @@ impl BrokerService for GrpcBrokerService {
                             break;
                         };
                         if let Err(err) =
-                            check_publish(permit.as_ref(), &req.namespace, &req.stream, &mut event)
-                        {
-                            let _ = tx.send(Err(err)).await;
-                            break;
-                        }
-                        if let Err(err) = enforce_publish_security(
-                            security.as_ref(),
-                            schema_registry.as_ref(),
-                            permit.as_ref(),
-                            auth_hdr.as_deref(),
-                            mtls_hdr.as_deref(),
-                            &req.namespace,
-                            &req.stream,
-                            &mut event,
-                        )
-                        .await
+                            admit(&security, &caller, &req.namespace, &req.stream, &mut event).await
                         {
                             let _ = tx.send(Err(err)).await;
                             break;
@@ -364,17 +206,9 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
-        let permit = self.permit(&request)?;
-        let metadata = request.metadata().clone();
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
-        self.enforce_subscribe_security(permit.as_ref(), &metadata, &req.namespace, &req.stream)
-            .await?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let opts = sub_req_to_opts(req);
         let mut rx = self.broker.subscribe(opts).await.map_err(map_broker_err)?;
         let (tx, out_rx) = mpsc::channel(128);
@@ -383,9 +217,11 @@ impl BrokerService for GrpcBrokerService {
             while let Some(delivery) =
                 tokio::select! { () = tx.closed() => None, delivery=rx.recv()=>delivery }
             {
-                if permit.as_ref().is_some_and(|p| !p.valid()) {
+                if !caller.is_active().await {
                     let _ = tx
-                        .send(Err(Status::permission_denied("grant expired or revoked")))
+                        .send(Err(Status::permission_denied(
+                            "credential expired or revoked",
+                        )))
                         .await;
                     break;
                 }
@@ -402,7 +238,7 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<Streaming<ClientControl>>,
     ) -> Result<Response<Self::SubscribeBidiStream>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
         let (tx, out_rx) = mpsc::channel(128);
@@ -414,11 +250,13 @@ impl BrokerService for GrpcBrokerService {
                 match ctrl.control {
                     Some(v1::client_control::Control::Subscribe(sub_req)) => {
                         if let Err(err) = check_consume(
-                            permit.as_ref(),
+                            &caller,
                             &sub_req.namespace,
                             &sub_req.stream,
                             &sub_req.consumer_group,
-                        ) {
+                        )
+                        .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -428,14 +266,14 @@ impl BrokerService for GrpcBrokerService {
                         match broker.subscribe(sub_req_to_opts(sub_req)).await {
                             Ok(mut rx) => {
                                 let tx_clone = tx.clone();
-                                let permit = permit.clone();
+                                let caller = caller.clone();
                                 forward_task = Some(tokio::spawn(async move {
                                     while let Some(delivery) = tokio::select! { () = tx_clone.closed() => None, delivery=rx.recv()=>delivery }
                                     {
-                                        if permit.as_ref().is_some_and(|p| !p.valid()) {
+                                        if !caller.is_active().await {
                                             let _ = tx_clone
                                                 .send(Err(Status::permission_denied(
-                                                    "grant expired or revoked",
+                                                    "credential expired or revoked",
                                                 )))
                                                 .await;
                                             break;
@@ -453,12 +291,10 @@ impl BrokerService for GrpcBrokerService {
                         }
                     }
                     Some(v1::client_control::Control::Ack(ack)) => {
-                        if let Err(err) = check_consume(
-                            permit.as_ref(),
-                            &ack.namespace,
-                            &ack.stream,
-                            &ack.consumer_group,
-                        ) {
+                        if let Err(err) =
+                            check_consume(&caller, &ack.namespace, &ack.stream, &ack.consumer_group)
+                                .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -473,11 +309,13 @@ impl BrokerService for GrpcBrokerService {
                     }
                     Some(v1::client_control::Control::Nack(nack)) => {
                         if let Err(err) = check_consume(
-                            permit.as_ref(),
+                            &caller,
                             &nack.namespace,
                             &nack.stream,
                             &nack.consumer_group,
-                        ) {
+                        )
+                        .await
+                        {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
@@ -504,14 +342,9 @@ impl BrokerService for GrpcBrokerService {
     }
 
     async fn ack(&self, request: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let acknowledged = self
             .broker
             .ack_async(
@@ -526,14 +359,9 @@ impl BrokerService for GrpcBrokerService {
     }
 
     async fn nack(&self, request: Request<NackRequest>) -> Result<Response<NackResponse>, Status> {
-        let permit = self.permit(&request)?;
+        let caller = self.boundary.grpc(&request).await?;
         let req = request.into_inner();
-        check_consume(
-            permit.as_ref(),
-            &req.namespace,
-            &req.stream,
-            &req.consumer_group,
-        )?;
+        check_consume(&caller, &req.namespace, &req.stream, &req.consumer_group).await?;
         let out = self
             .broker
             .nack(
@@ -556,16 +384,24 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<ResponseMessage>, Status> {
-        let permit = self.permit(&request)?;
-        if permit.is_some() {
+        let caller = self.boundary.grpc(&request).await?;
+        if caller.is_stream_grant() {
             return Err(Status::permission_denied(
                 "dynamic reply streams require separate authorization",
             ));
         }
         let req = request.into_inner();
-        let event = req
+        let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+        admit(
+            &self.security,
+            &caller,
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let reply = self
             .broker
             .request(&req.namespace, &req.stream, event, req.timeout_ms)
@@ -581,16 +417,24 @@ impl BrokerService for GrpcBrokerService {
         &self,
         request: Request<RequestMessage>,
     ) -> Result<Response<Self::RequestStreamStream>, Status> {
-        let permit = self.permit(&request)?;
-        if permit.is_some() {
+        let caller = self.boundary.grpc(&request).await?;
+        if caller.is_stream_grant() {
             return Err(Status::permission_denied(
                 "dynamic reply streams require separate authorization",
             ));
         }
         let req = request.into_inner();
-        let event = req
+        let mut event = req
             .event
             .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+        admit(
+            &self.security,
+            &caller,
+            &req.namespace,
+            &req.stream,
+            &mut event,
+        )
+        .await?;
         let mut rx = self
             .broker
             .request_stream(&req.namespace, &req.stream, event, req.timeout_ms)
@@ -600,6 +444,14 @@ impl BrokerService for GrpcBrokerService {
         let (tx, out_rx) = mpsc::channel(64);
         tokio::spawn(async move {
             while let Some((env, is_final)) = rx.recv().await {
+                if !caller.is_active().await {
+                    let _ = tx
+                        .send(Err(Status::permission_denied(
+                            "credential expired or revoked",
+                        )))
+                        .await;
+                    break;
+                }
                 if tx
                     .send(Ok(ResponseMessage {
                         event: Some(env),
@@ -620,14 +472,14 @@ impl BrokerService for GrpcBrokerService {
 /// gRPC implementation of `chaski.v1.AdminService`.
 #[derive(Debug, Clone)]
 pub struct GrpcAdminService {
+    boundary: Arc<Boundary>,
     broker: Arc<Broker>,
 }
 
 impl GrpcAdminService {
-    /// Creates a new [`GrpcAdminService`].
-    #[must_use]
-    pub const fn new(broker: Arc<Broker>) -> Self {
-        Self { broker }
+    /// Creates a new [`GrpcAdminService`] behind the shared authentication boundary.
+    pub(crate) const fn new(broker: Arc<Broker>, boundary: Arc<Boundary>) -> Self {
+        Self { boundary, broker }
     }
 }
 
@@ -637,6 +489,15 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<CreateStreamRequest>,
     ) -> Result<Response<StreamInfo>, Status> {
+        let (ns, name) = request
+            .get_ref()
+            .config
+            .as_ref()
+            .map(|cfg| (cfg.namespace.clone(), cfg.name.clone()))
+            .unwrap_or_default();
+        self.boundary
+            .grpc_admin(&request, Action::CreateStream, &ns, &name)
+            .await?;
         let proto_cfg = request
             .into_inner()
             .config
@@ -654,6 +515,14 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<GetStreamRequest>,
     ) -> Result<Response<StreamInfo>, Status> {
+        self.boundary
+            .grpc_admin(
+                &request,
+                Action::Subscribe,
+                &request.get_ref().namespace,
+                &request.get_ref().name,
+            )
+            .await?;
         let req = request.into_inner();
         let summary = self
             .broker
@@ -667,6 +536,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ListStreamsRequest>,
     ) -> Result<Response<ListStreamsResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "streams")
+            .await?;
         let req = request.into_inner();
         let summaries = self
             .broker
@@ -682,6 +554,14 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<DeleteStreamRequest>,
     ) -> Result<Response<DeleteStreamResponse>, Status> {
+        self.boundary
+            .grpc_admin(
+                &request,
+                Action::DeleteStream,
+                &request.get_ref().namespace,
+                &request.get_ref().name,
+            )
+            .await?;
         let req = request.into_inner();
         let deleted = self
             .broker
@@ -695,6 +575,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<CompactStreamRequest>,
     ) -> Result<Response<CompactStreamResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "compact_stream")
+            .await?;
         let req = request.into_inner();
         let stats = self
             .broker
@@ -711,6 +594,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<GetConsumerGroupRequest>,
     ) -> Result<Response<ConsumerGroupInfo>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "get_consumer_group")
+            .await?;
         let req = request.into_inner();
         let summary = self
             .broker
@@ -729,6 +615,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ListConsumerGroupsRequest>,
     ) -> Result<Response<ListConsumerGroupsResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "list_consumer_groups")
+            .await?;
         let req = request.into_inner();
         let groups = self
             .broker
@@ -752,6 +641,9 @@ impl AdminService for GrpcAdminService {
         &self,
         request: Request<ResetCursorRequest>,
     ) -> Result<Response<ResetCursorResponse>, Status> {
+        self.boundary
+            .grpc_admin(&request, Action::Admin, "*", "reset_cursor")
+            .await?;
         let req = request.into_inner();
         self.broker
             .reset_cursor(
@@ -842,6 +734,14 @@ fn summary_to_proto(summary: StreamSummary) -> StreamInfo {
 
 #[allow(clippy::needless_pass_by_value)]
 fn map_broker_err(err: BrokerError) -> Status {
+    if let BrokerError::Log(ref e) = err {
+        if let Some(reason) = e.capacity() {
+            return Status::resource_exhausted(reason);
+        }
+        if matches!(e, chaski_log::LogError::Fenced) {
+            return Status::unavailable("storage fenced, outcome unknown");
+        }
+    }
     match err {
         BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
             Status::not_found(err.to_string())
@@ -853,7 +753,9 @@ fn map_broker_err(err: BrokerError) -> Status {
             Status::invalid_argument(err.to_string())
         }
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
-        BrokerError::Log(
+        BrokerError::ForkConflict { .. } => Status::failed_precondition(err.to_string()),
+        BrokerError::ControlPlane(_)
+        | BrokerError::Log(
             chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
         ) => Status::unavailable(err.to_string()),
         BrokerError::Log(_) | BrokerError::Decode(_) => Status::internal(err.to_string()),

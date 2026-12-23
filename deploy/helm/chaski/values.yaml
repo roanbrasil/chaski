@@ -3,7 +3,8 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/roanbrasil/chaski
-  tag: "latest"
+  # Defaults to the chart appVersion. Pin a digest in production.
+  tag: ""
   pullPolicy: IfNotPresent
 
 service:
@@ -15,15 +16,6 @@ persistence:
   enabled: true
   size: 10Gi
 
-security:
-  # Require an existing Kubernetes Secret providing CHASKI_STREAM_ADMIN_TOKEN.
-  # Set requireAuth: false only for ephemeral local dev clusters.
-  requireAuth: true
-  existingSecret: ""
-  adminTokenKey: "admin-token"
-  masterKekKey: "master-kek-b64"
-  trustMtlsProxyHeader: false
-
 resources:
   requests:
     cpu: 250m
@@ -31,3 +23,11 @@ resources:
   limits:
     cpu: 2
     memory: 2Gi
+
+# Pods allowed to reach the broker. Empty selectors admit only the release namespace.
+networkPolicy:
+  enabled: true
+  from: []
+
+# Provision externally. Both keys are required before the pod starts.
+existingSecret: chaski-credentials

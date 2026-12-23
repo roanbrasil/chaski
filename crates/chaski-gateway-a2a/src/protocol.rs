@@ -1,5 +1,6 @@
 //! A2A `v1.0` canonical wire types, Agent Card, Task state mapping, and JSON-RPC 2.0 envelopes.
 
+use chaski_core::normalize_namespace;
 use std::collections::BTreeMap;
 
 use chaski_agents::{TaskArtifact, TaskRecord, TaskState};
@@ -371,6 +372,19 @@ pub struct SendMessageParams {
     /// Optional push notification config to attach immediately.
     #[serde(default)]
     pub push_notification_config: Option<PushNotificationConfig>,
+}
+
+impl SendMessageParams {
+    /// Namespace the task will be created in.
+    #[must_use]
+    pub fn target_namespace(&self) -> String {
+        normalize_namespace(
+            self.namespace
+                .as_deref()
+                .or(self.message.context_id.as_deref())
+                .unwrap_or("default"),
+        )
+    }
 }
 
 /// Push notification webhook configuration for an A2A task.

@@ -41,7 +41,23 @@ async fn semantic_cache_invalidation_api_enforces_auth_and_handles_implicit_spat
         .unwrap();
     let agent_token = agent_key["token"].as_str().unwrap().to_owned();
 
-    running.security.set_enforce_mode(true);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: unauthenticated request must return 401.
     let unauth = client
@@ -162,7 +178,7 @@ async fn semantic_cache_invalidation_api_enforces_auth_and_handles_implicit_spat
     // 7. Stats & decision audit log reflect exact scientific metrics.
     let stats: Value = client
         .get(format!("{base}/v1/ai/cache/stats"))
-        .bearer_auth(&agent_token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()
@@ -177,7 +193,7 @@ async fn semantic_cache_invalidation_api_enforces_auth_and_handles_implicit_spat
 
     let decisions: Value = client
         .get(format!("{base}/v1/ai/cache/decisions"))
-        .bearer_auth(&agent_token)
+        .bearer_auth(&admin)
         .send()
         .await
         .unwrap()

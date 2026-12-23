@@ -26,10 +26,21 @@ fn add_op(
         .entry(path.to_owned())
         .or_insert_with(|| Value::Object(serde_json::Map::new()));
     if let Some(obj) = entry.as_object_mut() {
+        let parameters: Vec<_> = path
+            .split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once('}'))
+            .map(|(name, _)| {
+                json!({
+                    "name": name, "in": "path", "required": true, "schema": {"type": "string"}
+                })
+            })
+            .collect();
         obj.insert(
             method.to_owned(),
             json!({
                 "tags": [tag],
+                "parameters": parameters,
                 "summary": summary,
                 "responses": { status: { "description": "OK" } }
             }),
@@ -159,20 +170,6 @@ async fn openapi_spec() -> Json<Value> {
             "Schema Registry & CDC",
             "List schema subjects (Confluent-compatible)",
             "200",
-        ),
-        (
-            "/contracts",
-            "get",
-            "Schema Registry & CDC",
-            "List Consumer-Driven Contracts (CDC)",
-            "200",
-        ),
-        (
-            "/contracts",
-            "post",
-            "Schema Registry & CDC",
-            "Register Consumer-Driven Contract",
-            "201",
         ),
         (
             "/admin/v1/agents",
@@ -1218,7 +1215,7 @@ async fn openapi_spec() -> Json<Value> {
             "202",
         ),
     ];
-    for (p, m, tag, summary, status) in ops {
+    for &(p, m, tag, summary, status) in ops.iter().chain(crate::openapi_ops::OPERATIONS) {
         add_op(&mut paths, p, m, tag, summary, status);
     }
 
@@ -1264,6 +1261,7 @@ async fn openapi_spec() -> Json<Value> {
         }
     }
 
+    describe_authentication(&mut paths);
     Json(json!({
         "openapi": "3.1.0",
         "info": {
@@ -1275,8 +1273,38 @@ async fn openapi_spec() -> Json<Value> {
                 "url": "https://www.apache.org/licenses/LICENSE-2.0"
             }
         },
+        "security": [{ "bearer": [] }],
+        "components": { "securitySchemes": { "bearer": {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "API key (chk_ak_...), JWT, stream grant or administrator token. Required on every operation once enforcement is on. An open broker accepts requests without it."
+        }}},
         "paths": Value::Object(paths)
     }))
+}
+
+/// Marks the operations that take no bearer credential and documents the refusals of the others.
+fn describe_authentication(paths: &mut serde_json::Map<String, Value>) {
+    for (path, methods) in paths {
+        let Some(methods) = methods.as_object_mut() else {
+            continue;
+        };
+        let open = crate::boundary::is_public(path) || crate::boundary::has_own_secret(path);
+        for operation in methods.values_mut().filter(|op| op.is_object()) {
+            if open {
+                operation["security"] = json!([]);
+                continue;
+            }
+            for (status, description) in [
+                ("401", "Missing or invalid credential"),
+                ("403", "The credential does not allow this operation"),
+            ] {
+                if operation["responses"][status].is_null() {
+                    operation["responses"][status] = json!({ "description": description });
+                }
+            }
+        }
+    }
 }
 
 const DOCS_HTML: &str = r#"<!doctype html>

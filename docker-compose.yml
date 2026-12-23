@@ -7,6 +7,8 @@ services:
     volumes:
       - chaski_data:/var/lib/chaski
     environment:
+      CHASKI_STREAM_ADMIN_TOKEN: ${CHASKI_STREAM_ADMIN_TOKEN:?set the administrator secret}
+      CHASKI_MASTER_KEK_B64: ${CHASKI_MASTER_KEK_B64:?set the persistent external key}
       RUST_LOG: info
       CHASKI_VERSION: ${CHASKI_VERSION:-default}
     restart: unless-stopped
@@ -17,6 +19,8 @@ services:
       - "127.0.0.1:9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Scrapes get 401 until this names a file with the metrics key.
+      - ${CHASKI_METRICS_KEY_FILE:-/dev/null}:/etc/prometheus/chaski-metrics-key:ro
     depends_on:
       - chaski
 

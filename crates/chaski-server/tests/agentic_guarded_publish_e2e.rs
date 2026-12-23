@@ -44,7 +44,23 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
         .await
         .unwrap();
     let token = agent_key["token"].as_str().unwrap().to_owned();
-    running.security.set_enforce_mode(true);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: anonymous guarded publish must return 401.
     let unauth = client
@@ -62,7 +78,7 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
     // 2. Register a SemanticContract for `poi.events` via the shared drift detector.
     let reg = client
         .post(format!("{base}/v1/schemas/drift/contracts"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({
             "subject": "poi.events",
             "version": 1,
@@ -255,7 +271,7 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
     // Online threshold adaptation endpoint works.
     let fb: Value = client
         .post(format!("{base}/v1/ai/cache/feedback"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({ "hit_was_correct": false }))
         .send()
         .await

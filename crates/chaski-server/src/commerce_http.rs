@@ -38,37 +38,7 @@ pub fn build_commerce_router(security: Arc<SecurityManager>) -> Router {
             "/v1/commerce/evidence/verify",
             post(verify_evidence_handler),
         )
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_auth_when_enforcing,
-        ))
         .with_state(state)
-}
-
-async fn require_auth_when_enforcing(
-    State(state): State<CommerceState>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if !state.security.is_enforcing() {
-        return next.run(req).await;
-    }
-    let auth_hdr = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
-    let mtls_hdr = req
-        .headers()
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-    match state.security.authenticate(auth_hdr, mtls_hdr).await {
-        Ok(_) => next.run(req).await,
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": err.to_string(), "code": "unauthorized" })),
-        )
-            .into_response(),
-    }
 }
 
 fn map_auth_err(err: &AuthError) -> Response {

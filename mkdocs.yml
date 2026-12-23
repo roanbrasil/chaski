@@ -88,6 +88,8 @@ nav:
       - Latência, armazenamento e compressão: benchmarks/latency.md
       - Reliable storage and broker comparison: benchmarks/reliability.md
       - Write queue, replication and vector migration: benchmarks/queue-and-replication.md
+      - Kafka and Chaski on SSD storage: benchmarks/kafka-flush.md
+      - Durable audit batches: benchmarks/audit-batches.md
       - Core Architecture: design/00-architecture.md
       - Agentic Commerce Broker: design/agentic-commerce-broker.md
       - Event-Driven Semantic Cache Invalidation: design/event-driven-semantic-cache.md

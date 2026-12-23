@@ -220,7 +220,8 @@ async fn chaos_15_scenarios_with_controls() {
     let gw_budget = Arc::new(AiGateway::new(None));
     let (vkey, _) = gw_budget
         .create_virtual_key("fanout-agent", "default", 1_000, 0, vec![])
-        .await;
+        .await
+        .unwrap();
     let mut handles = Vec::new();
     for _ in 0..4 {
         let gw = Arc::clone(&gw_budget);

@@ -127,8 +127,21 @@ pub struct EvalReport {
 ///
 /// # Errors
 /// Returns [`BrokerError`] if either stream cannot be read or arguments are invalid.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub async fn run_eval_compare(
+    broker: &Broker,
+    req: &EvalCompareRequest,
+) -> BrokerResult<EvalReport> {
+    let report = compare_streams(broker, req).await?;
+    archive_report(broker, &report).await;
+    Ok(report)
+}
+
+/// Compares the streams without archiving the report, for callers that may only read.
+///
+/// # Errors
+/// Returns [`BrokerError`] if streams are missing or requests are invalid.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub async fn compare_streams(
     broker: &Broker,
     req: &EvalCompareRequest,
 ) -> BrokerResult<EvalReport> {
@@ -230,7 +243,7 @@ pub async fn run_eval_compare(
     };
 
     let report = EvalReport {
-        eval_id: eval_id.clone(),
+        eval_id,
         name,
         namespace: ns.clone(),
         baseline_stream: req.baseline_stream.clone(),
@@ -247,24 +260,28 @@ pub async fn run_eval_compare(
         evaluated_at_ns: now_ns(),
     };
 
-    // Persist audit report to `_sys.evals`.
-    let mut cfg = StreamConfig::new(ns.clone(), EVALS_AUDIT_STREAM.to_owned());
+    Ok(report)
+}
+
+/// Persists the report to `_sys.evals`.
+async fn archive_report(broker: &Broker, report: &EvalReport) {
+    let mut cfg = StreamConfig::new(report.namespace.clone(), EVALS_AUDIT_STREAM.to_owned());
     cfg.schemaless = true;
     let _ = broker.create_stream(cfg);
 
-    if let Ok(bytes) = serde_json::to_vec(&report) {
+    if let Ok(bytes) = serde_json::to_vec(report) {
         let env = CloudEventEnvelope {
-            id: eval_id,
+            id: report.eval_id.clone(),
             source: "chaski://eval-harness".to_owned(),
             event_type: EVAL_COMPLETED_EVENT_TYPE.to_owned(),
             datacontenttype: "application/json".to_owned(),
             payload: Bytes::from(bytes),
             ..Default::default()
         };
-        let _ = broker.publish(&ns, EVALS_AUDIT_STREAM, env).await;
+        let _ = broker
+            .publish(&report.namespace, EVALS_AUDIT_STREAM, env)
+            .await;
     }
-
-    Ok(report)
 }
 
 /// Lists historical [`EvalReport`]s persisted on `_sys.evals` (most recent last).

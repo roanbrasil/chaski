@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chaski_agents::{AgentCard, AgentRegistry, CapabilitySpec};
+use chaski_auth::outbound_client;
 use chaski_core::{normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,7 +18,7 @@ use crate::error::{A2aError, A2aResult};
 use crate::protocol::{
     A2A_PROTOCOL_VERSION, A2aAgentCard, A2aRpcRequest, A2aRpcResponse, A2aTask, SendMessageParams,
 };
-use crate::ssrf::{build_pinned_http_client, validate_a2a_url};
+use crate::ssrf::validate_a2a_url;
 
 /// Configuration for federating an external A2A `v1.0` agent into Chaski.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,8 +80,7 @@ pub struct HttpA2aTransport {
     name: String,
     base_url: String,
     auth_token: Option<String>,
-    allow_private_urls: bool,
-    timeout: Duration,
+    client: reqwest::Client,
 }
 
 impl HttpA2aTransport {
@@ -89,12 +89,19 @@ impl HttpA2aTransport {
     /// # Errors
     /// Returns [`A2aError::Remote`] if the HTTP client cannot be created.
     pub fn new(config: &RemoteA2aConfig) -> A2aResult<Self> {
+        let client = outbound_client(
+            Duration::from_millis(config.timeout_ms.max(100)),
+            config.allow_private_urls,
+        )
+        .map_err(|e| A2aError::Remote {
+            agent: config.name.clone(),
+            message: format!("failed to build HTTP client: {e}"),
+        })?;
         Ok(Self {
             name: config.name.clone(),
             base_url: config.base_url.trim_end_matches('/').to_owned(),
             auth_token: config.auth_token.clone(),
-            allow_private_urls: config.allow_private_urls,
-            timeout: Duration::from_millis(config.timeout_ms.max(100)),
+            client,
         })
     }
 }
@@ -103,8 +110,7 @@ impl HttpA2aTransport {
 impl RemoteA2aTransport for HttpA2aTransport {
     async fn fetch_agent_card(&self) -> A2aResult<A2aAgentCard> {
         let url = format!("{}/.well-known/agent-card.json", self.base_url);
-        let client = build_pinned_http_client(&url, self.allow_private_urls, self.timeout).await?;
-        let mut req = client.get(&url);
+        let mut req = self.client.get(&url);
         if let Some(tok) = &self.auth_token {
             req = req.header("Authorization", tok);
         }
@@ -128,14 +134,13 @@ impl RemoteA2aTransport for HttpA2aTransport {
 
     async fn send_message(&self, params: SendMessageParams) -> A2aResult<A2aTask> {
         let url = format!("{}/a2a", self.base_url);
-        let client = build_pinned_http_client(&url, self.allow_private_urls, self.timeout).await?;
         let body = A2aRpcRequest {
             jsonrpc: "2.0".to_owned(),
             id: Some(Value::String(Uuid::now_v7().to_string())),
             method: "message/send".to_owned(),
             params: Some(serde_json::to_value(params)?),
         };
-        let mut req = client.post(&url).json(&body);
+        let mut req = self.client.post(&url).json(&body);
         if let Some(tok) = &self.auth_token {
             req = req.header("Authorization", tok);
         }

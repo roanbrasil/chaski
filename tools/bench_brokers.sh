@@ -12,7 +12,7 @@ python3 -m grpc_tools.protoc -Icrates/chaski-proto/proto/chaski/v1 --python_out=
 printf 'jetstream { store_dir: "/data", sync_interval: always }\n' >"$lab/server.conf"
 chmod 644 "$lab/server.conf"
 deploy/package-binary.sh "${CHASKI_BIN:-target/release/chaski-server}" chaski-bench:local "${PLATFORM:-linux/amd64}"
-ids+=("$(docker run -d -p 127.0.0.1:39861:50051 -e CHASKI_GRPC_ADDR=0.0.0.0:50051 -e CHASKI_DATA_DIR=/var/lib/chaski -e CHASKI_VERSION=lightweight --entrypoint /usr/local/bin/chaski chaski-bench:local)")
+ids+=("$(docker run -d -p 127.0.0.1:39861:50051 -e CHASKI_GRPC_ADDR=0.0.0.0:50051 -e CHASKI_DATA_DIR=/var/lib/chaski -e CHASKI_VERSION=lightweight -e CHASKI_ALLOW_INSECURE_LISTEN=true --entrypoint /usr/local/bin/chaski chaski-bench:local)")
 ids+=("$(docker create -p 127.0.0.1:39862:4222 -v /data "${NATS_IMAGE:-nats:2.15.3}" -c /server.conf)")
 docker cp "$lab/server.conf" "${ids[1]}:/server.conf"
 docker start "${ids[1]}" >/dev/null

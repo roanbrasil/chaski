@@ -36,27 +36,39 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     let base = format!("http://{}", running.http_addr);
     let client = reqwest::Client::new();
 
-    // 0. Bootstrap an admin key before enabling strict Zero-Trust enforcement
+    // 1. Enforcement cannot be switched on by a caller without a working administrator key.
+    let refused = client
+        .post(format!("{base}/admin/v1/auth/enforce"))
+        .json(&json!({ "enforce": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
     let admin_key: Value = client
         .post(format!("{base}/admin/v1/auth/keys"))
-        .json(&json!({
-            "subject": "admin:root",
-            "kind": "admin",
-            "namespaces": ["*"],
-            "roles": ["admin"]
-        }))
+        .json(&json!({ "subject": "admin:root", "kind": "admin", "roles": ["admin"] }))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let admin_token = admin_key["token"].as_str().unwrap().to_owned();
-
-    // 1. Enable strict Zero-Trust enforcement mode
+    let anonymous = client;
+    let client = reqwest::Client::builder()
+        .default_headers(
+            [(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {}", admin_key["token"].as_str().unwrap())
+                    .parse()
+                    .unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .build()
+        .unwrap();
     let enf: Value = client
         .post(format!("{base}/admin/v1/auth/enforce"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .json(&json!({ "enforce": true }))
         .send()
         .await
@@ -66,17 +78,8 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
         .unwrap();
     assert_eq!(enf["enforce_mode"], true);
 
-    // 1b. Unauthenticated admin mutations must now be rejected with 401
-    let unauth_admin = client
-        .post(format!("{base}/admin/v1/auth/enforce"))
-        .json(&json!({ "enforce": false }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth_admin.status(), 401);
-
     // 2. Unauthenticated publish -> 401 Unauthorized
-    let unauth = client
+    let unauth = anonymous
         .post(format!(
             "{base}/v1/namespaces/default/streams/orders/events"
         ))
@@ -92,7 +95,6 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     // 3. Issue API keys for `agent:bot-1` and `human:alice` (approver)
     let bot_key: Value = client
         .post(format!("{base}/admin/v1/auth/keys"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .json(&json!({
             "subject": "agent:bot-1",
             "kind": "agent",
@@ -110,7 +112,6 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
 
     let alice_key: Value = client
         .post(format!("{base}/admin/v1/auth/keys"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .json(&json!({
             "subject": "human:alice",
             "kind": "human",
@@ -193,7 +194,6 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     // 8. Live Policy-as-Events: block `order.deleted` at runtime without restart!
     let pol = client
         .post(format!("{base}/admin/v1/auth/policies"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .json(&json!({
             "actor": "human:alice",
             "reason": "Freeze order deletions",
@@ -229,7 +229,6 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     // 9. Verify tamper-evident hash chain via `/admin/v1/auth/audit/verify`
     let verify: Value = client
         .get(format!("{base}/admin/v1/auth/audit/verify"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .send()
         .await
         .unwrap()
@@ -242,7 +241,6 @@ async fn zero_trust_auth_per_event_acl_live_policy_and_audit_verify_e2e() {
     // 10. Revoke `agent:bot-1` key -> subsequent publish returns 401 Unauthorized
     let rev = client
         .delete(format!("{base}/admin/v1/auth/keys/{bot_key_id}"))
-        .header("Authorization", format!("Bearer {admin_token}"))
         .send()
         .await
         .unwrap();

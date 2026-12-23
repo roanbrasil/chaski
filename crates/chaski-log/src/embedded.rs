@@ -1,6 +1,6 @@
 //! Embedded filesystem-backed [`LogStore`] implementation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -19,6 +19,10 @@ type PartitionKey = (StreamId, u32);
 /// Embedded Rust [`LogStore`] storing append-only segments under `<data_dir>/streams/`.
 pub struct EmbeddedLogStore {
     root_dir: PathBuf,
+    /// Forks being copied, outside the namespaces.
+    pending_forks: PathBuf,
+    sync_pass: Arc<Mutex<()>>,
+    capacity: crate::capacity::Capacity,
     options: SegmentOptions,
     sequencer: Arc<dyn Sequencer>,
     partitions: RwLock<HashMap<PartitionKey, Arc<Mutex<PartitionLog>>>>,
@@ -42,7 +46,11 @@ impl EmbeddedLogStore {
     pub fn open(data_dir: impl AsRef<Path>) -> LogResult<Self> {
         Self::open_with_options(
             data_dir,
-            SegmentOptions::default(),
+            SegmentOptions {
+                drop_damaged_records: std::env::var("CHASKI_DROP_DAMAGED_RECORDS")
+                    .is_ok_and(|v| v == "true" || v == "1"),
+                ..SegmentOptions::default()
+            },
             Arc::new(LocalSequencer::new()),
         )
     }
@@ -58,8 +66,17 @@ impl EmbeddedLogStore {
     ) -> LogResult<Self> {
         let root_dir = data_dir.as_ref().join("streams");
         std::fs::create_dir_all(&root_dir)?;
+        let capacity = crate::capacity::Capacity::load()?;
+        let mut options = options;
+        if capacity.has_quotas() {
+            // Quotas count file sizes.
+            options.reserve_bytes = 0;
+        }
         Ok(Self {
             root_dir,
+            pending_forks: data_dir.as_ref().join("pending-forks"),
+            capacity,
+            sync_pass: Arc::default(),
             options,
             sequencer,
             partitions: RwLock::new(HashMap::new()),
@@ -70,17 +87,43 @@ impl EmbeddedLogStore {
     /// and graceful shutdown).
     ///
     /// # Errors
-    /// Returns [`crate::LogError::Io`] if any partition fails to `sync_data`.
+    /// Returns the first [`crate::LogError::Io`] after trying every partition, so one failing
+    /// partition does not leave the others unsynced.
     pub async fn sync_all_dirty(&self) -> LogResult<()> {
+        // One consumer of each writeback error cursor. Once begun, finish even
+        // when a caller drops its flush future during the blocking I/O.
+        let pass = self.sync_pass.clone().lock_owned().await;
         let handles: Vec<Arc<Mutex<PartitionLog>>> = {
             let map = self.partitions.read().await;
             map.values().cloned().collect()
         };
-        for handle in handles {
-            let mut log = handle.lock().await;
-            log.sync_if_dirty()?;
-        }
-        Ok(())
+        tokio::spawn(async move {
+            let _pass = pass;
+            let mut result = Ok(());
+            for handle in handles {
+                let synced = Self::sync_partition(&handle).await;
+                if result.is_ok() {
+                    result = synced;
+                }
+            }
+            result
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Syncs without holding the partition, so publishing does not wait for the disk.
+    async fn sync_partition(handle: &Mutex<PartitionLog>) -> LogResult<()> {
+        let Some(sync) = handle.lock().await.begin_sync()? else {
+            return Ok(());
+        };
+        let (sync, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = sync.run();
+            (sync, outcome)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        handle.lock().await.finish_sync(&sync, outcome)
     }
 
     async fn get_or_open_partition(
@@ -110,6 +153,166 @@ impl EmbeddedLogStore {
         Ok(handle)
     }
 
+    /// Copies `source` for a fork with identity `token`, up to `at` or in full. The copy is not a
+    /// stream before [`Self::install_fork`]. Returns the last sequence of each partition.
+    ///
+    /// # Errors
+    /// Returns storage or capacity errors. Nothing is left behind then.
+    pub async fn prepare_fork(
+        &self,
+        source: &StreamId,
+        target: &StreamId,
+        partitions: u32,
+        at: Option<u64>,
+        token: &str,
+    ) -> LogResult<BTreeMap<u32, u64>> {
+        let stage = self.pending_forks.join(token);
+        let copied = async {
+            let _ticket = self.capacity.admit(&self.root_dir, target, &[])?;
+            let mut ends = BTreeMap::new();
+            for partition in 0..partitions {
+                let handle = self.get_or_open_partition(source, partition).await?;
+                let dir = stage.join(format!("p{partition:04}"));
+                let copy = handle.lock().await.begin_fork(&dir, at)?;
+                let end = tokio::task::spawn_blocking(move || copy.finish())
+                    .await
+                    .map_err(std::io::Error::other)??;
+                ends.insert(partition, end);
+            }
+            #[cfg(unix)]
+            std::fs::File::open(&stage)?.sync_all()?;
+            Ok(ends)
+        }
+        .await;
+        if copied.is_err() {
+            self.discard_fork(token);
+        }
+        copied
+    }
+
+    /// Turns a prepared copy into the data of `target`, together with `register`, which creates
+    /// the stream. After a crash in between, [`Self::recover_forks`] completes it.
+    ///
+    /// # Errors
+    /// Returns the error of `register` or of the filesystem.
+    pub async fn install_fork<T>(
+        &self,
+        target: &StreamId,
+        token: &str,
+        register: impl FnOnce() -> LogResult<T>,
+    ) -> LogResult<T> {
+        // Nobody can open the partitions of the new stream before they are in place.
+        let _partitions = self.partitions.write().await;
+        let result = if self.stream_dir(target).exists() {
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
+        } else {
+            register()
+        };
+        match result {
+            Ok(value) => {
+                self.place_fork(target, token)?;
+                Ok(value)
+            }
+            Err(err) => {
+                self.discard_fork(token);
+                Err(err)
+            }
+        }
+    }
+
+    fn place_fork(&self, target: &StreamId, token: &str) -> LogResult<()> {
+        let dir = self.stream_dir(target);
+        let parent = self.root_dir.join(&target.namespace);
+        std::fs::create_dir_all(&parent)?;
+        std::fs::rename(self.pending_forks.join(token), dir)?;
+        #[cfg(unix)]
+        for dir in [&parent, &self.root_dir] {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn discard_fork(&self, token: &str) {
+        let _ = std::fs::remove_dir_all(self.pending_forks.join(token));
+    }
+
+    /// Completes forks interrupted after their stream was created, and removes the other copies.
+    /// `find` returns the stream with a given identity.
+    ///
+    /// # Errors
+    /// Returns filesystem errors.
+    pub fn recover_forks(&self, find: impl Fn(&str) -> Option<StreamId>) -> LogResult<()> {
+        let entries = match std::fs::read_dir(&self.pending_forks) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let token = entry?.file_name().to_string_lossy().into_owned();
+            match find(&token) {
+                Some(target) => self.place_fork(&target, &token)?,
+                None => self.discard_fork(&token),
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `batch` only if `next_sequence` is still the next one. Returns `None` otherwise.
+    ///
+    /// # Errors
+    /// Returns the errors of [`LogStore::append`].
+    pub async fn append_if_next(
+        &self,
+        stream: &StreamId,
+        partition: u32,
+        next_sequence: u64,
+        fsync: FsyncPolicy,
+        batch: &[LogRecord],
+    ) -> LogResult<Option<AppendReceipt>> {
+        let handle = self.get_or_open_partition(stream, partition).await?;
+        let mut log = handle.lock().await;
+        if log.next_sequence() != next_sequence {
+            return Ok(None);
+        }
+        self.append_locked(&mut log, stream, partition, fsync, batch)
+            .map(Some)
+    }
+
+    fn append_locked(
+        &self,
+        log: &mut PartitionLog,
+        stream: &StreamId,
+        partition: u32,
+        fsync: FsyncPolicy,
+        batch: &[LogRecord],
+    ) -> LogResult<AppendReceipt> {
+        let _ticket = self.capacity.admit(&self.root_dir, stream, batch)?;
+        let fsync = if self.capacity.force_sync() {
+            FsyncPolicy::Always
+        } else {
+            fsync
+        };
+        let count = batch.len() as u64;
+        let (raft_term, first_sequence) = self.sequencer.reserve(stream, partition, count);
+        let last_ts = batch.last().map_or(0, |r| r.timestamp_ns);
+        let last_sequence = log
+            .append_batch(raft_term, first_sequence, fsync, batch)
+            .inspect_err(|err| {
+                if !matches!(err, crate::LogError::Fenced) {
+                    self.sequencer
+                        .cancel(stream, partition, first_sequence, count);
+                }
+            })?;
+
+        Ok(AppendReceipt {
+            partition,
+            raft_term,
+            first_sequence,
+            last_sequence,
+            timestamp_ns: last_ts,
+        })
+    }
+
     fn stream_dir(&self, stream: &StreamId) -> PathBuf {
         self.root_dir.join(&stream.namespace).join(&stream.name)
     }
@@ -130,19 +333,7 @@ impl LogStore for EmbeddedLogStore {
     ) -> LogResult<AppendReceipt> {
         let handle = self.get_or_open_partition(stream, partition).await?;
         let mut log = handle.lock().await;
-
-        let count = batch.len() as u64;
-        let (raft_term, first_sequence) = self.sequencer.reserve(stream, partition, count);
-        let last_ts = batch.last().map_or(0, |r| r.timestamp_ns);
-        let last_sequence = log.append_batch(raft_term, first_sequence, fsync, &batch)?;
-
-        Ok(AppendReceipt {
-            partition,
-            raft_term,
-            first_sequence,
-            last_sequence,
-            timestamp_ns: last_ts,
-        })
+        self.append_locked(&mut log, stream, partition, fsync, &batch)
     }
 
     async fn read(
@@ -213,5 +404,45 @@ impl LogStore for EmbeddedLogStore {
             std::fs::remove_dir_all(dir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_flush_finishes_before_the_next_sync_pass() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(EmbeddedLogStore::open(dir.path())?);
+        let stream = StreamId::new("default", "orders");
+        let record = LogRecord {
+            key: bytes::Bytes::new(),
+            headers: bytes::Bytes::new(),
+            payload: bytes::Bytes::from_static(b"order"),
+            timestamp_ns: 1,
+            ttl_ms: 0,
+            deliver_at_ns: 0,
+        };
+        store
+            .append(&stream, 0, FsyncPolicy::Os, vec![record])
+            .await?;
+        let handle = store.get_or_open_partition(&stream, 0).await?;
+        let guard = handle.lock().await;
+        let flushing = Arc::clone(&store);
+        let task = tokio::spawn(async move { flushing.sync_all_dirty().await });
+        // The current-thread executor polls the caller through its first
+        // suspension. The worker cannot finish until we release the partition.
+        while store.sync_pass.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(store.sync_pass.try_lock().is_err());
+        drop(guard);
+        let pass = store.sync_pass.lock().await;
+        assert!(handle.lock().await.begin_sync()?.is_none());
+        drop(pass);
+        store.sync_all_dirty().await
     }
 }

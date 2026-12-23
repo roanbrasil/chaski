@@ -220,6 +220,23 @@ pub struct TaskManager {
     approvals: RwLock<HashMap<String, ApprovalRequest>>,
 }
 
+/// Tasks kept in memory before finished ones are forgotten.
+const MAX_TASKS: usize = 20_000;
+
+/// Drops the oldest finished tasks until a tenth of the capacity is free. Unfinished tasks stay.
+fn forget_oldest_finished(map: &mut HashMap<String, TaskRecord>) {
+    let mut finished: Vec<(i64, String)> = map
+        .values()
+        .filter(|task| task.state.is_terminal())
+        .map(|task| (task.updated_at_ns, task.task_id.clone()))
+        .collect();
+    finished.sort_unstable();
+    let excess = map.len().saturating_sub(MAX_TASKS / 10 * 9);
+    for (_, id) in finished.into_iter().take(excess) {
+        map.remove(&id);
+    }
+}
+
 impl TaskManager {
     /// Creates an empty [`TaskManager`].
     #[must_use]
@@ -258,6 +275,9 @@ impl TaskManager {
         };
 
         let mut map = self.tasks.write().await;
+        if map.len() >= MAX_TASKS {
+            forget_oldest_finished(&mut map);
+        }
         if let Some(pid) = parent_task_id
             && let Some(parent) = map.get_mut(&pid)
         {
