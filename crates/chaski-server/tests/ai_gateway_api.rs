@@ -167,7 +167,7 @@ async fn pricing_overrides_fallback_and_cache() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(!server.ai_gateway.prices().await.contains_key("chaski-echo"));
+    assert!(!server.ai_gateway.prices().contains_key("chaski-echo"));
     let _ = tx.send(());
     server.handle.await.unwrap().unwrap();
 }

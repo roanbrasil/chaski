@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{
-    AgentCard, AgentError, AgentRegistry, CosineSemanticRouter, KvStore, ObjectStore,
+    AgentCard, AgentError, AgentRegistry, CosineSemanticRouter, ObjectStore, ReplicatedKv,
     RoutingStrategy, TaskManager, TaskState,
 };
 use chaski_core::now_ns;
@@ -20,7 +20,7 @@ struct AgentsState {
     preview: Arc<crate::subscription_preview::PreviewCache>,
     registry: Arc<AgentRegistry>,
     tasks: Arc<TaskManager>,
-    kv: Arc<KvStore>,
+    kv: Arc<ReplicatedKv>,
     objects: Arc<ObjectStore>,
 }
 
@@ -28,7 +28,7 @@ struct AgentsState {
 pub fn build_agents_router(
     registry: Arc<AgentRegistry>,
     tasks: Arc<TaskManager>,
-    kv: Arc<KvStore>,
+    kv: Arc<ReplicatedKv>,
     objects: Arc<ObjectStore>,
 ) -> Router {
     let state = AgentsState {
@@ -567,7 +567,8 @@ async fn kv_put(
     Path((ns, key)): Path<(String, String)>,
     Json(body): Json<KvPutBody>,
 ) -> Result<Json<serde_json::Value>, AgentHttpError> {
-    let entry = state.kv.put(&ns, &key, body.value, body.expected_version)?;
+    let put = state.kv.put(&ns, &key, body.value, body.expected_version);
+    let entry = put.await?;
     Ok(Json(serde_json::to_value(entry).unwrap_or_default()))
 }
 
@@ -575,7 +576,7 @@ async fn kv_delete(
     State(state): State<AgentsState>,
     Path((ns, key)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, AgentHttpError> {
-    let deleted = state.kv.delete(&ns, &key)?;
+    let deleted = state.kv.delete(&ns, &key).await?;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -608,7 +609,11 @@ impl From<AgentError> for AgentHttpError {
 
 impl IntoResponse for AgentHttpError {
     fn into_response(self) -> Response {
-        let status = match self.0 {
+        let error = match self.0 {
+            AgentError::Broker(error) => return crate::http::HttpError(error).into_response(),
+            error => error,
+        };
+        let status = match error {
             AgentError::AgentNotFound(_)
             | AgentError::TaskNotFound(_)
             | AgentError::ApprovalNotFound(_)
@@ -623,13 +628,14 @@ impl IntoResponse for AgentHttpError {
             | AgentError::CasConflict { .. }
             | AgentError::ApprovalArgsMismatch { .. } => StatusCode::CONFLICT,
             AgentError::InterceptorRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-            AgentError::Store(_) | AgentError::Io(_) | AgentError::Serialization(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            AgentError::Broker(_)
+            | AgentError::Store(_)
+            | AgentError::Io(_)
+            | AgentError::Serialization(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
             status,
-            Json(serde_json::json!({ "error": self.0.to_string() })),
+            Json(serde_json::json!({ "error": error.to_string() })),
         )
             .into_response()
     }
