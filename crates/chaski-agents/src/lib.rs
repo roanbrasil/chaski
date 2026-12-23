@@ -16,6 +16,7 @@ pub mod semantic;
 pub mod semantic_effect;
 pub mod semantic_idempotency;
 pub mod state;
+pub mod storm_guard;
 pub mod tasks;
 
 pub use budget::{
@@ -61,6 +62,10 @@ pub use semantic_idempotency::{
     SemanticEventCandidate, SemanticIdempotencyEngine, SemanticIdempotencyStats,
 };
 pub use state::{KvEntry, KvStore, ObjectStore};
+pub use storm_guard::{
+    CausalEventStep, EventStormGuard, StormGuardConfig, StormGuardStats, StormVerdict,
+    StormViolationKind,
+};
 pub use tasks::{
     ApprovalRequest, ApprovalStatus, SteeringSignal, TaskArtifact, TaskManager, TaskRecord,
     TaskState, hash_json_args,

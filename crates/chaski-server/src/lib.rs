@@ -40,6 +40,7 @@ mod semantic_delivery;
 pub mod semantic_drift_http;
 pub mod semantic_idempotency_http;
 pub mod snapshot_http;
+pub mod storm_guard_http;
 mod stream_access;
 mod subscription_preview;
 pub mod ui;
@@ -500,6 +501,9 @@ where
         .merge(context_selector_http::build_context_selector_router(
             Arc::clone(&sec_for_task),
         ))
+        .merge(storm_guard_http::build_storm_guard_router(Arc::clone(
+            &sec_for_task,
+        )))
         .merge(cluster_http::build_cluster_router(
             raft_for_task,
             raft_transport_for_task,
