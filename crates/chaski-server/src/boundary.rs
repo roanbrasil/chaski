@@ -175,6 +175,30 @@ impl Caller {
             .await
     }
 
+    /// Whether the caller may publish events of all these types to `stream`.
+    pub(crate) async fn check_event_types(
+        &self,
+        ns: &str,
+        stream: &str,
+        event_types: &std::collections::BTreeSet<String>,
+    ) -> AuthResult<()> {
+        self.check_publish(ns, stream)?;
+        for event_type in event_types {
+            self.security
+                .authorize(
+                    &self.principal(),
+                    &AuthzRequest {
+                        action: Action::Publish,
+                        namespace: ns,
+                        stream,
+                        event_type,
+                    },
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Resolving a human approval is evaluated as the `approval.decided` event it stands for.
     pub(crate) async fn check_approval(&self, ns: &str) -> AuthResult<()> {
         self.require_credential()?;
@@ -453,6 +477,8 @@ fn is_checked_by_handler(method: &Method, path: &str) -> bool {
             path,
             "/v1/namespaces/{ns}/streams/{stream}/query"
                 | "/v1/namespaces/{ns}/streams/{stream}/outbox/flush"
+                | "/admin/v1/streams/{ns}/{name}/forks"
+                | "/admin/v1/streams/{ns}/{name}/promote"
                 | "/mcp"
                 | "/a2a"
                 | "/admin/v1/cluster/forward/streams/{ns}/{stream}/events"

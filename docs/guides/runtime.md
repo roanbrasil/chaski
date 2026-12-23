@@ -230,7 +230,7 @@ the disk is synced in the background. Everything stricter is opt-in.
 | Level | How to enable | A publication waits for | A power loss can lose |
 |---|---|---|---|
 | Default | Nothing to set | The write | Events of about the last 10 ms, or more on a slow disk, and the audit entries of that time |
-| Synced events | `sync_on_publish` on the stream | The sync of the event and its receipt | The newest audit entries |
+| Synced events | `sync_on_publish` on the stream | One sync, shared with other waiting events | The newest audit entries |
 | Synced audit | `CHASKI_AUDIT_DURABILITY=required`, with enforcement on | The sync of the audit entry | Events, unless the stream is synced too |
 | Restricted profile | `CHASKI_SECURITY_PROFILE=restricted`, plus `sync_on_publish` | Both | Nothing acknowledged |
 
@@ -241,6 +241,12 @@ After a restart the broker compares deduplication receipts with the log. A
 retry of an event that survived is still recognized, and an event that was lost
 can be published again. Consumer groups that had read lost events move back to
 the end of the log.
+
+With `sync_on_publish`, only the event is synced. Its receipt is rebuilt from
+the log after a power loss. The broker also keeps up to 1 MiB of zeros ahead of
+consecutive synced events, because overwriting them needs no update of the file
+size and makes each sync faster. They are cut off when the segment or the broker
+closes. Streams under a storage quota do not use them.
 
 With background audit, an operation is allowed even if its entry cannot be
 stored. Alert on `chaski_security_audit_append_failures_total`.

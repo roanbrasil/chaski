@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
+- With `sync_on_publish`, an event needs one disk sync instead of two, and consecutive syncs are faster because the space is written ahead. Versions before this one treat that space as a damaged end after a crash, and cut it off.
 - The background sync no longer holds the partition, so publishing goes on while the disk works.
 - After a power loss, a consumer group ahead of the log no longer skips new events, and an event that was lost can be published again.
 - After a failed disk sync, the partition refuses writes until the broker restarts.
@@ -46,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
 
 ### Added
+- [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
 - The web console has a sign-in page.

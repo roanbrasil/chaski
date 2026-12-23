@@ -66,4 +66,15 @@ pub enum BrokerError {
         /// SHA-256 of the conflicting payload.
         actual_sha256: String,
     },
+
+    /// A fork cannot be promoted, because its source changed.
+    #[error("fork {fork} cannot be promoted to {source_stream}: {reason}")]
+    ForkConflict {
+        /// The fork.
+        fork: String,
+        /// The stream it came from.
+        source_stream: String,
+        /// What changed.
+        reason: String,
+    },
 }

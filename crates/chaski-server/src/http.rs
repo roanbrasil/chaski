@@ -109,10 +109,18 @@ impl AppState {
 
 fn broker_router(state: AppState) -> Router {
     let schemas = Arc::clone(&state.schema_registry);
+    let streams = Arc::clone(&state.broker);
     state
         .security
         .set_schema_pii_lookup(Arc::new(move |ns, stream| {
-            resolve_schema_pii_fields(&schemas, ns, stream)
+            // A fork carries the personal data of the stream it came from.
+            streams.stream_metadata(ns, stream).map_or_else(
+                |_| resolve_schema_pii_fields(&schemas, ns, stream),
+                |found| {
+                    let owner = found.schema_stream();
+                    resolve_schema_pii_fields(&schemas, &owner.namespace, &owner.name)
+                },
+            )
         }));
     Router::new()
         .route("/healthz", get(healthz))
@@ -884,9 +892,9 @@ impl IntoResponse for HttpError {
             BrokerError::StreamNotFound { .. } | BrokerError::DeliveryNotFound(_) => {
                 StatusCode::NOT_FOUND
             }
-            BrokerError::StreamAlreadyExists { .. } | BrokerError::IdempotencyConflict { .. } => {
-                StatusCode::CONFLICT
-            }
+            BrokerError::StreamAlreadyExists { .. }
+            | BrokerError::IdempotencyConflict { .. }
+            | BrokerError::ForkConflict { .. } => StatusCode::CONFLICT,
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,

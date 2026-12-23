@@ -122,6 +122,35 @@ pub struct StreamMetadata {
     pub config: StreamConfig,
     /// Creation timestamp in nanoseconds since Unix epoch.
     pub created_at_ns: i64,
+    /// Where the stream was forked from, if it is a fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<ForkOrigin>,
+}
+
+/// The point at which a fork left its source stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkOrigin {
+    /// Source stream.
+    pub source: StreamId,
+    /// Identity of the source stream, which its name alone does not prove.
+    pub source_stream_id: String,
+    /// The stream that was not a fork itself. Its schemas apply to the fork.
+    pub root: StreamId,
+    /// Last inherited sequence of each partition.
+    pub ends: std::collections::BTreeMap<u32, u64>,
+    /// When the fork is deleted, in nanoseconds since the Unix epoch. `0` keeps it.
+    #[serde(default)]
+    pub expires_at_ns: i64,
+}
+
+impl StreamMetadata {
+    /// The stream whose schemas apply to this one.
+    #[must_use]
+    pub fn schema_stream(&self) -> StreamId {
+        self.fork
+            .as_ref()
+            .map_or_else(|| self.config.id(), |fork| fork.root.clone())
+    }
 }
 
 /// Input record submitted to [`crate::LogStore::append`].

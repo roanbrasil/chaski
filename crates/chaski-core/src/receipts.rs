@@ -1,8 +1,9 @@
-//! Keeps deduplication receipts and the log in agreement when a stream syncs in the background.
-use std::collections::{BTreeMap, HashSet};
+//! Keeps deduplication receipts and the log in agreement. Receipts are not synced when an event is
+//! published: after a crash they are rebuilt from the log.
+use std::collections::BTreeMap;
 
 use chaski_log::meta::settle::{Recovery, partition_key};
-use chaski_log::{FsyncPolicy, IdempotencyRecord, LogStore, StreamId};
+use chaski_log::{IdempotencyRecord, LogStore, StreamId};
 
 use crate::broker::{Broker, MAX_READ_BYTES, SECURITY_AUDIT_STREAM, sha256_hex};
 use crate::envelope::stored_record_to_envelope;
@@ -11,6 +12,11 @@ use crate::error::BrokerResult;
 /// Records checked before the last settled one. A publish holds one of 128 locks from the append
 /// to the receipt, so only that many events can be waiting for a receipt.
 const IN_FLIGHT_MARGIN: u64 = 256;
+
+/// Background sync rounds, of 10 ms each, between two settlements.
+pub(crate) const SETTLE_TICKS: u16 = 1000;
+/// Settle early at this many receipts, to bound memory and the work of a restart.
+pub(crate) const MAX_UNSETTLED: usize = 50_000;
 
 impl Broker {
     /// Syncs the log, then makes the receipts of the synced events durable.
@@ -37,7 +43,6 @@ impl Broker {
     }
 
     async fn recover_receipts(&self) -> BrokerResult<()> {
-        let noted: HashSet<String> = self.meta.unsettled_partitions()?.into_iter().collect();
         let mut found = Recovery {
             receipts: Vec::new(),
             ends: BTreeMap::new(),
@@ -51,9 +56,6 @@ impl Broker {
             }
             for partition in 0..config.partitions {
                 let key = partition_key(&id, partition);
-                if matches!(config.fsync_policy, FsyncPolicy::Always) && !noted.contains(&key) {
-                    continue;
-                }
                 // One damaged partition must not stop publishing to the others.
                 match self
                     .compare_partition(&id, partition, &key, &mut found)

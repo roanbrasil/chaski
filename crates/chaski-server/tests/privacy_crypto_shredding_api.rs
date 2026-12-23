@@ -119,6 +119,47 @@ async fn schema_pii_envelope_encryption_and_crypto_shredding_e2e() {
             .starts_with(STRING_ENVELOPE_PREFIX)
     );
 
+    // A fork validates and encrypts like its source, also after a promotion
+    let post = async |path: &str, body: Value| {
+        let url = format!("{base}{path}");
+        let response = client.post(url).json(&body).send().await.unwrap();
+        (response.status(), response.json::<Value>().await.unwrap())
+    };
+    let streams = "/admin/v1/streams/default";
+    let (status, body) = post(
+        &format!("{streams}/customers/forks"),
+        json!({ "name": "trial" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let events = "/v1/namespaces/default/streams/trial/events";
+    let invalid = json!({ "event_type": "customer.registered", "payload": { "email": 1 } });
+    assert_eq!(
+        post(events, invalid).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let customer = json!({ "event_type": "customer.registered", "partition_key": "cust-43",
+                           "payload": { "order_id": "ord-101", "email": "bob@example.com" } });
+    let (status, body) = post(events, customer).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = post(&format!("{streams}/trial/promote"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (stream, query, plain) in [
+        ("trial", "", false),
+        ("customers", "", false),
+        ("customers", "?decrypt_pii=true", true),
+    ] {
+        let url = format!("{base}/v1/namespaces/default/streams/{stream}/events{query}");
+        let read: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+        let email = read["events"][1]["payload"]["email"].as_str().unwrap();
+        assert_eq!(
+            email == "bob@example.com",
+            plain,
+            "{stream}{query}: {email}"
+        );
+        assert_eq!(email.starts_with(STRING_ENVELOPE_PREFIX), !plain);
+    }
+
     // 5. Authorized read with `?decrypt_pii=true` transparently restores plaintext
     let dec: Value = client
         .get(format!(

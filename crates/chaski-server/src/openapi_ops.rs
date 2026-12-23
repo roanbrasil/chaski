@@ -452,6 +452,20 @@ pub(crate) const OPERATIONS: &[(&str, &str, &str, &str, &str)] = &[
         "200",
     ),
     (
+        "/admin/v1/streams/{ns}/{name}/forks",
+        "post",
+        "Streams & Query",
+        "Fork a stream: name, optional at_sequence and ttl_seconds",
+        "201",
+    ),
+    (
+        "/admin/v1/streams/{ns}/{name}/promote",
+        "post",
+        "Streams & Query",
+        "Append the events of a fork to its source, or 409 if the source moved on",
+        "200",
+    ),
+    (
         "/admin/v1/tasks/{task_id}",
         "get",
         "Agents, Tasks & HITL",

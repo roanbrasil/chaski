@@ -168,12 +168,21 @@ impl MetaStore {
         config: StreamConfig,
         created_at_ns: i64,
     ) -> LogResult<StreamMetadata> {
-        let key = config.id().key();
-        let meta = StreamMetadata {
+        self.insert_stream(StreamMetadata {
             stream_id: uuid::Uuid::now_v7().to_string(),
-            config: config.clone(),
+            config,
             created_at_ns,
-        };
+            fork: None,
+        })
+    }
+
+    /// Persists a new stream, which may be a fork.
+    ///
+    /// # Errors
+    /// Returns [`LogError::StreamAlreadyExists`] or [`LogError::Meta`].
+    pub fn insert_stream(&self, meta: StreamMetadata) -> LogResult<StreamMetadata> {
+        let config = &meta.config;
+        let key = config.id().key();
         let encoded = serde_json::to_string(&meta)?;
 
         let write_txn = self
@@ -190,8 +199,8 @@ impl MetaStore {
                 .is_some()
             {
                 return Err(LogError::StreamAlreadyExists {
-                    namespace: config.namespace,
-                    name: config.name,
+                    namespace: config.namespace.clone(),
+                    name: config.name.clone(),
                 });
             }
             table
@@ -199,6 +208,18 @@ impl MetaStore {
                 .map_err(|e| LogError::Meta(e.to_string()))?;
         }
         settle::track(&write_txn, &config.id(), 0..config.partitions)?;
+        if let Some(fork) = &meta.fork {
+            // The receipts of inherited events are those of the source.
+            let mut settled = write_txn.open_table(settle::SETTLED).map_err(meta_error)?;
+            for (partition, end) in &fork.ends {
+                settled
+                    .insert(
+                        settle::partition_key(&config.id(), *partition).as_str(),
+                        *end,
+                    )
+                    .map_err(meta_error)?;
+            }
+        }
         write_txn
             .commit()
             .map_err(|e| LogError::Meta(e.to_string()))?;

@@ -1,6 +1,9 @@
 //! Append-only segment files (`.seg`), sparse offset indexes (`.idx`),
 //! timestamp indexes (`.tix`), crash recovery, retention, and key compaction.
 
+pub mod fork;
+mod reserve;
+
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -20,7 +23,7 @@ const SEGMENT_VERSION: u16 = 1;
 /// Fixed segment file header size in bytes.
 const SEGMENT_HEADER_LEN: usize = 32;
 /// Fixed record envelope prefix size (excluding `record_len` + `crc32` = 8 bytes):
-/// `flags(2) + reserved(2) + term(8) + seq(8) + ts(8) + ttl(8) + deliver_at(8) + key_len(4) + hdr_len(4) + pay_len(4) = 56`.
+/// `flags(2) + position in batch(2) + term(8) + seq(8) + ts(8) + ttl(8) + deliver_at(8) + key_len(4) + hdr_len(4) + pay_len(4) = 56`.
 const RECORD_META_LEN: usize = 56;
 /// Maximum allowed single record frame size (64 MiB).
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -39,6 +42,9 @@ pub struct SegmentOptions {
     /// Opens a segment that is damaged before intact records by dropping everything from the
     /// damage on, after saving those bytes. Off by default, because it loses acknowledged events.
     pub drop_damaged_records: bool,
+    /// Zeroed space kept ahead of consecutive synced appends, which makes their syncs faster.
+    /// `0` turns it off.
+    pub reserve_bytes: u64,
 }
 
 impl Default for SegmentOptions {
@@ -47,6 +53,7 @@ impl Default for SegmentOptions {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             index_interval_bytes: DEFAULT_INDEX_INTERVAL_BYTES,
             drop_damaged_records: false,
+            reserve_bytes: 1024 * 1024,
         }
     }
 }
@@ -91,6 +98,10 @@ pub struct PartitionLog {
     dirty_since_sync: bool,
     /// Counts unsynced appends, so a sync outside the lock knows whether it covered them all.
     unsynced_appends: u64,
+    /// End of the zeros written ahead in the active file, `0` if there are none.
+    reserved_until: u64,
+    /// Synced appends since the last unsynced one.
+    synced_streak: u8,
     /// The active file may hold bytes past `size_bytes` left by a failed append.
     torn: bool,
     /// Set when a sync failed. The kernel may have dropped the unsynced pages, so a later sync
@@ -196,6 +207,8 @@ impl PartitionLog {
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
             unsynced_appends: 0,
+            reserved_until: 0,
+            synced_streak: 0,
             torn: false,
             fenced: false,
             #[cfg(test)]
@@ -253,7 +266,7 @@ impl PartitionLog {
         let mut batch_bytes = 0u64;
         for (idx, rec) in records.iter().enumerate() {
             let seq = first_sequence.saturating_add(idx as u64);
-            let frame = encode_record(raft_term, seq, rec)?;
+            let frame = encode_record(raft_term, seq, idx, rec)?;
             batch_bytes = batch_bytes.saturating_add(frame.len() as u64);
             encoded_frames.push((seq, rec.timestamp_ns, frame));
         }
@@ -267,6 +280,10 @@ impl PartitionLog {
             self.roll_segment(first_sequence, records[0].timestamp_ns)?;
         }
 
+        if let Err(err) = self.reserve(batch_bytes, matches!(fsync, FsyncPolicy::Always)) {
+            self.discard_partial_append();
+            return Err(err);
+        }
         if let Err(err) = self.write_batch(&encoded_frames) {
             self.discard_partial_append();
             return Err(err);
@@ -424,6 +441,7 @@ impl PartitionLog {
             file.set_len(seg.size_bytes)?;
             file.seek(SeekFrom::Start(seg.size_bytes))?;
         }
+        self.reserved_until = 0;
         self.torn = false;
         Ok(())
     }
@@ -737,6 +755,7 @@ impl PartitionLog {
 
     fn roll_segment(&mut self, base_sequence: u64, created_at_ns: i64) -> LogResult<()> {
         self.ensure_writable()?;
+        self.close_segment()?;
         self.sync_if_dirty()?;
 
         let (seg_path, idx_path, tix_path) = segment_paths(&self.dir, base_sequence);
@@ -877,7 +896,14 @@ fn decode_segment_header(buf: &[u8; SEGMENT_HEADER_LEN]) -> LogResult<(u64, i64)
     Ok((base_seq, created_at_ns))
 }
 
-fn encode_record(raft_term: u64, sequence: u64, rec: &LogRecord) -> LogResult<Vec<u8>> {
+/// `position` is the place of the record in its batch. Recovery uses it to recognize the parts of
+/// a batch that was still being written.
+fn encode_record(
+    raft_term: u64,
+    sequence: u64,
+    position: usize,
+    rec: &LogRecord,
+) -> LogResult<Vec<u8>> {
     let body_len = RECORD_META_LEN + rec.key.len() + rec.headers.len() + rec.payload.len();
     if body_len > MAX_RECORD_BYTES {
         return Err(LogError::RecordTooLarge {
@@ -909,7 +935,8 @@ fn encode_record(raft_term: u64, sequence: u64, rec: &LogRecord) -> LogResult<Ve
 
     let body_start = frame.len();
     frame.extend_from_slice(&0u16.to_le_bytes()); // flags
-    frame.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    let position = u16::try_from(position).unwrap_or(u16::MAX);
+    frame.extend_from_slice(&position.to_le_bytes());
     frame.extend_from_slice(&raft_term.to_le_bytes());
     frame.extend_from_slice(&sequence.to_le_bytes());
     frame.extend_from_slice(&rec.timestamp_ns.to_le_bytes());
@@ -1116,9 +1143,10 @@ fn recover_segment(
                         seg_path.display()
                     )));
                 }
+                let only_zeros = tail.iter().all(|&b| b == 0);
                 // A complete record with a bad checksum may have been acknowledged, so its bytes
                 // are kept. An incomplete one must not stop a broker on a full disk.
-                if tail.iter().any(|&b| b != 0) {
+                if !only_zeros {
                     match set_aside(&seg_path, last_valid_offset, &tail) {
                         Ok(copy) => error!(copy = %copy.display(), "damaged log bytes set aside"),
                         Err(err) if is_last && reason.starts_with("truncated record ") => {
@@ -1127,13 +1155,15 @@ fn recover_segment(
                         Err(err) => return Err(err.into()),
                     }
                 }
-                warn!(
-                    path = %seg_path.display(),
-                    truncate_to = last_valid_offset,
-                    original_len = file_len,
-                    reason = %reason,
-                    "crash recovery: truncating torn trailing record"
-                );
+                if !only_zeros {
+                    warn!(
+                        path = %seg_path.display(),
+                        truncate_to = last_valid_offset,
+                        original_len = file_len,
+                        reason = %reason,
+                        "crash recovery: truncating torn trailing record"
+                    );
+                }
                 file.set_len(last_valid_offset)?;
                 {
                     let _sync = crate::timing::FSYNC.start();
@@ -1198,6 +1228,7 @@ fn set_aside(seg_path: &Path, offset: u64, bytes: &[u8]) -> std::io::Result<Path
 /// overlapping record headers would take minutes to check, so past a limit it counts as a match,
 /// which leaves the file unchanged.
 fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
+    let reserved = reserve::was_reserved(tail);
     let mut hashing_left = tail.len().saturating_mul(16);
     for start in 1..tail.len().saturating_sub(8 + RECORD_META_LEN - 1) {
         let frame = &tail[start..];
@@ -1212,10 +1243,20 @@ fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
         if fields != body_len || read_u64_le(&body[12..20])? <= after_sequence {
             continue;
         }
-        if body_len > hashing_left || crc32fast::hash(body) == read_u32_le(&frame[4..8])? {
+        if body_len > hashing_left {
             return Ok(true);
         }
         hashing_left -= body_len;
+        if crc32fast::hash(body) != read_u32_le(&frame[4..8])? {
+            continue;
+        }
+        // Each synced batch is on disk before the next one starts, so only the last can have
+        // holes. Its other records were never acknowledged either.
+        let position = u64::from(u16::from_le_bytes([body[2], body[3]]));
+        let sequence = read_u64_le(&body[12..20])?;
+        if !(reserved && position > 0 && sequence.saturating_sub(position) <= after_sequence + 1) {
+            return Ok(true);
+        }
     }
     Ok(false)
 }

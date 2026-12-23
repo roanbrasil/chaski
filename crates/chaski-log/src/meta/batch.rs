@@ -279,6 +279,12 @@ impl CommitQueue {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Number of receipts written ahead and not yet settled.
+    #[must_use]
+    pub fn unsettled_len(&self) -> usize {
+        self.unsettled().len()
+    }
+
     /// Takes the receipts written ahead so far. Sync the log, then pass them to [`Self::settle`].
     #[must_use]
     pub fn take_unsettled(&self) -> Vec<Unsettled> {

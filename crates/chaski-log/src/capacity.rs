@@ -105,6 +105,9 @@ impl Capacity {
     pub(crate) fn force_sync(&self) -> bool {
         self.limits.force_sync
     }
+    pub(crate) fn has_quotas(&self) -> bool {
+        !self.limits.namespaces.is_empty() || !self.limits.streams.is_empty()
+    }
     pub(crate) fn load() -> LogResult<Self> {
         let limits = match std::env::var("CHASKI_STORAGE_LIMITS") {
             Ok(text) => serde_json::from_str(&text)?,

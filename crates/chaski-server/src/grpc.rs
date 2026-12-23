@@ -748,6 +748,7 @@ fn map_broker_err(err: BrokerError) -> Status {
             Status::invalid_argument(err.to_string())
         }
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
+        BrokerError::ForkConflict { .. } => Status::failed_precondition(err.to_string()),
         BrokerError::ControlPlane(_) => Status::unavailable(err.to_string()),
         BrokerError::Log(_) | BrokerError::Decode(_) => Status::internal(err.to_string()),
     }

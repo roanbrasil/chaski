@@ -1,4 +1,4 @@
-//! Streams that sync in the background keep receipts, groups and the log in agreement.
+//! Receipts, groups and the log agree after a crash.
 #![allow(clippy::unwrap_used)]
 use std::path::Path;
 
@@ -107,4 +107,38 @@ async fn lose_newest_event(root: &Path) -> bool {
     );
     assert_eq!(lost.sequence, 2);
     true
+}
+
+/// The events of a synced stream reached the disk, their receipts did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synced_events_rebuild_their_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, crashed) = (dir.path().join("live"), dir.path().join("crashed"));
+    let broker = Broker::open(&live).unwrap();
+    broker.segment_writers(2).unwrap();
+    let mut config = StreamConfig::new("default", "orders");
+    config.fsync_policy = chaski_log::FsyncPolicy::Always;
+    broker.create_stream(config).unwrap();
+    broker.publish("", "orders", event("first")).await.unwrap();
+    broker.flush().await.unwrap();
+    copy(&live, &crashed);
+
+    let sent = (0..400).map(|n| {
+        let broker = std::sync::Arc::clone(&broker);
+        tokio::spawn(async move { broker.publish("", "orders", event(&format!("e{n}"))).await })
+    });
+    let mut sequences = Vec::new();
+    for sent in sent.collect::<Vec<_>>() {
+        sequences.push(sent.await.unwrap().unwrap().sequence);
+    }
+    std::fs::remove_dir_all(crashed.join("streams")).unwrap();
+    copy(&live.join("streams"), &crashed.join("streams"));
+
+    let broker = Broker::open(&crashed).unwrap();
+    for (n, sequence) in sequences.into_iter().enumerate() {
+        let again = broker.publish("", "orders", event(&format!("e{n}"))).await;
+        let again = again.unwrap();
+        assert!(again.deduplicated, "e{n} was stored twice");
+        assert_eq!(again.sequence, sequence);
+    }
 }

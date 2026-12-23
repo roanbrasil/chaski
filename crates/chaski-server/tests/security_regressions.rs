@@ -685,3 +685,88 @@ async fn the_audit_chain_verifies_past_one_page_and_across_restarts() {
     );
     node.stop().await;
 }
+
+#[tokio::test]
+async fn forks_need_permissions_on_both_streams() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("red", "orders");
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let (blue, _) = node.key(Some(&admin), "agent:blue", "blue", "agent").await;
+    let send = async |token: &str, stream: &str, id: &str, kind: &str| {
+        let path = format!("/v1/namespaces/red/streams/{stream}/events");
+        let event = json!({ "id": id, "type": kind, "payload": { "id": id } });
+        node.post(&path, Some(token), event).await.0
+    };
+    assert_eq!(send(&red, "orders", "1", "placed").await, 202);
+    let forks = "/admin/v1/streams/red/orders/forks";
+    let fork = |name: &str| json!({ "name": name, "ttl_seconds": 60 });
+
+    // Agents cannot create streams by default, so they cannot fork either.
+    assert_eq!(node.post(forks, None, fork("try-1")).await.0, 401);
+    assert_eq!(node.post(forks, Some(&red), fork("try-1")).await.0, 403);
+    for rule in [
+        json!({ "id": "fork", "effect": "allow", "subjects": ["agent:*"],
+                "actions": ["create_stream"], "namespaces": ["*"],
+                "streams": ["try-*"], "event_types": ["*"] }),
+        json!({ "id": "no-cancel", "effect": "deny", "subjects": ["agent:*"],
+                "actions": ["publish"], "namespaces": ["*"],
+                "streams": ["orders"], "event_types": ["cancelled"] }),
+    ] {
+        let rule = json!({ "rule": rule });
+        let policies = "/admin/v1/auth/policies";
+        let (status, body) = node.post(policies, Some(&admin), rule).await;
+        assert!(status.is_success(), "{body}");
+    }
+    assert_eq!(node.post(forks, Some(&blue), fork("try-1")).await.0, 403);
+    assert_eq!(node.post(forks, Some(&red), fork("other")).await.0, 403);
+    let (status, body) = node.post(forks, Some(&red), fork("try-1")).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["fork"]["source"]["name"], "orders");
+    assert_eq!(body["total_messages"], 1);
+    assert_eq!(node.post(forks, Some(&red), fork("try-1")).await.0, 409);
+
+    // A fork must not smuggle in an event that its author may not publish to the source.
+    let promote = async |token: &str, fork: &str| {
+        let path = format!("/admin/v1/streams/red/{fork}/promote");
+        node.post(&path, Some(token), json!({})).await
+    };
+    assert_eq!(send(&red, "try-1", "2", "cancelled").await, 202);
+    assert_eq!(promote(&red, "try-1").await.0, 403);
+    assert_eq!(promote(&blue, "try-1").await.0, 403);
+    let stored = || node.running.broker.read_events("red", "orders", 1, 10);
+    assert_eq!(stored().await.unwrap().len(), 1);
+
+    // The same steps through MCP.
+    let tool = async |name: &str, arguments: Value| {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": { "name": name, "arguments": arguments } });
+        node.post("/mcp", Some(&red), call).await.1
+    };
+    let refused = tool(
+        "chaski_promote_fork",
+        json!({ "namespace": "red", "fork": "try-1" }),
+    )
+    .await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    let made = json!({ "namespace": "red", "stream": "orders", "name": "other" });
+    let refused = tool("chaski_fork_stream", made).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    let made = json!({ "namespace": "red", "stream": "orders", "name": "try-2" });
+    let made = tool("chaski_fork_stream", made).await;
+    assert!(made["error"].is_null(), "{made}");
+    assert_eq!(send(&red, "try-2", "3", "shipped").await, 202);
+    let done = tool(
+        "chaski_promote_fork",
+        json!({ "namespace": "red", "fork": "try-2" }),
+    )
+    .await;
+    assert!(done["error"].is_null(), "{done}");
+    assert_eq!(stored().await.unwrap().len(), 2);
+
+    // The source moved on, so the first fork is stale even for an administrator.
+    assert_eq!(promote(&admin, "try-1").await.0, 409);
+    assert_eq!(stored().await.unwrap().len(), 2);
+    node.stop().await;
+}

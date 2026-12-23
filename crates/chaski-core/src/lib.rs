@@ -12,6 +12,7 @@ pub use sealed::validate as validate_sealed;
 pub mod envelope;
 pub mod error;
 pub mod eval;
+mod fork;
 pub mod inbox;
 pub mod journal;
 pub mod key_shared;
@@ -41,6 +42,7 @@ pub use eval::{
     CaseDrift, EVAL_COMPLETED_EVENT_TYPE, EVALS_AUDIT_STREAM, EvalCompareRequest, EvalReport,
     FieldDiff, compare_streams, list_eval_history, run_eval_compare,
 };
+pub use fork::{ForkChanges, ForkRequest, Promotion};
 pub use inbox::{InboxClaimRequest, InboxClaimResponse, InboxStats, InboxStore};
 pub use journal::{ExecutionJournal, JournalStep};
 pub use key_shared::KeySharedDispatcher;

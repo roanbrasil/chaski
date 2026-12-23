@@ -15,7 +15,7 @@ use chaski_auth::{
 };
 use chaski_core::{
     Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EVALS_AUDIT_STREAM,
-    EvalCompareRequest, EventPipeEngine, EventScheduler, StreamQuery, StreamSummary,
+    EvalCompareRequest, EventPipeEngine, EventScheduler, ForkRequest, StreamQuery, StreamSummary,
     compare_streams, normalize_namespace, now_ns, query_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
@@ -473,6 +473,35 @@ impl McpGateway {
                 true,
             ),
             make_tool(
+                "chaski_fork_stream",
+                "Fork a stream to try something on a private copy of its history. Publish to the fork, compare, then promote it or let it expire.",
+                json!({
+                    "type": "object",
+                    "required": ["stream", "name"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "stream": { "type": "string" },
+                        "name": { "type": "string", "description": "Name of the fork" },
+                        "at_sequence": { "type": "integer", "minimum": 1, "description": "Last event to inherit; all by default" },
+                        "ttl_seconds": { "type": "integer", "minimum": 0, "default": 3600, "description": "Delete the fork after this time; 0 keeps it" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_promote_fork",
+                "Append the events of a fork to its source stream. Fails without changes if the source has newer events.",
+                json!({
+                    "type": "object",
+                    "required": ["fork"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "fork": { "type": "string" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
                 "chaski_saga_start",
                 "Start an event-sourced Saga workflow with ordered steps and optional reverse compensations (_sys.sagas).",
                 json!({
@@ -928,6 +957,8 @@ impl McpGateway {
             "chaski_memory_upsert" => self.tool_memory_upsert(ctx, &args).await,
             "chaski_memory_search" => self.tool_memory_search(ctx, &args).await,
             "chaski_query_stream" => self.tool_query_stream(ctx, &args).await,
+            "chaski_fork_stream" => self.tool_fork_stream(ctx, &args).await,
+            "chaski_promote_fork" => self.tool_promote_fork(ctx, &args).await,
             "chaski_saga_start" => self.tool_saga_start(ctx, &args).await,
             "chaski_saga_get" => self.tool_saga_get(ctx, &args).await,
             "chaski_schedule_create" => self.tool_schedule_create(ctx, &args).await,
@@ -1214,6 +1245,73 @@ impl McpGateway {
         self.authorize_read(ctx, ns, stream).await?;
         let res = query_stream(&self.broker, ns, stream, &query).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(res)?))
+    }
+
+    async fn tool_fork_stream(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let stream = required_arg(args, "stream")?;
+        let name = required_arg(args, "name")?;
+        self.authorize_read(ctx, &ns, stream).await?;
+        self.authorize(ctx, Action::CreateStream, &ns, name).await?;
+        let ttl = args
+            .get("ttl_seconds")
+            .map_or(Some(3600), Value::as_u64)
+            .and_then(|ttl| u32::try_from(ttl).ok())
+            .ok_or_else(|| McpError::InvalidParams("invalid 'ttl_seconds'".to_owned()))?;
+        let at_sequence = match args.get("at_sequence") {
+            None | Some(Value::Null) => None,
+            Some(at) => Some(
+                at.as_u64()
+                    .ok_or_else(|| McpError::InvalidParams("invalid 'at_sequence'".to_owned()))?,
+            ),
+        };
+        let request = ForkRequest {
+            name: name.to_owned(),
+            at_sequence,
+            ttl_seconds: ttl,
+        };
+        let fork = self.broker.fork_stream(&ns, stream, request).await?;
+        Ok(ToolCallResult::ok_json(json!({
+            "name": fork.meta.config.name,
+            "total_messages": fork.total_messages,
+            "fork": fork.meta.fork,
+        })))
+    }
+
+    async fn tool_promote_fork(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let name = required_arg(args, "fork")?;
+        self.authorize_read(ctx, &ns, name).await?;
+        let changes = self.broker.fork_changes(&ns, name).await?;
+        let source = changes.source.clone();
+        if let Some(security) = self.enforcing() {
+            for event_type in &changes.event_types {
+                let request = AuthzRequest {
+                    action: Action::Publish,
+                    namespace: &source.namespace,
+                    stream: &source.name,
+                    event_type,
+                };
+                security
+                    .authorize(proven(ctx)?, &request)
+                    .await
+                    .map_err(|e| McpError::Forbidden(e.to_string()))?;
+            }
+        }
+        let done = self.broker.promote_fork(&ns, name, changes).await?;
+        Ok(ToolCallResult::ok_json(json!({
+            "source": source,
+            "promoted": done.promoted,
+            "already_present": done.already_present,
+        })))
     }
 
     async fn tool_saga_start(
@@ -1648,6 +1746,18 @@ fn proven(ctx: &RequestContext) -> McpResult<&Principal> {
     ctx.principal
         .as_ref()
         .ok_or_else(|| McpError::Forbidden("credential required".to_owned()))
+}
+
+fn namespace_arg(ctx: &RequestContext, args: &Value) -> String {
+    let given = args.get("namespace").and_then(Value::as_str);
+    normalize_namespace(given.filter(|s| !s.is_empty()).unwrap_or(&ctx.namespace))
+}
+
+fn required_arg<'a>(args: &'a Value, name: &str) -> McpResult<&'a str> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| McpError::InvalidParams(format!("missing '{name}'")))
 }
 
 fn make_tool(name: &str, description: &str, input_schema: Value, read_only: bool) -> McpTool {

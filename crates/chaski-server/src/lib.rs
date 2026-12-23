@@ -15,6 +15,7 @@ pub mod db_http;
 pub mod discovery_http;
 pub mod eip_http;
 pub mod eval_http;
+mod forks_http;
 pub mod gather_http;
 pub mod grpc;
 pub mod gulli_http;
@@ -461,6 +462,7 @@ where
             inbox,
             Arc::clone(&sec_for_task),
         ))
+        .merge(forks_http::router(Arc::clone(&broker_for_task)))
         .merge(snapshot_http::build_snapshot_router(Arc::clone(
             &broker_for_task,
         )))

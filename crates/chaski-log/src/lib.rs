@@ -22,6 +22,7 @@ pub use raft::{
 pub use segment::{PartitionLog, SegmentOptions};
 pub use store::{LocalSequencer, LogStore, Sequencer};
 pub use types::{
-    AppendReceipt, CompactionStats, DelayedRecord, FsyncPolicy, IdempotencyRecord, InFlightRecord,
-    LogRecord, PartitionStats, StoredRecord, StreamConfig, StreamId, StreamMetadata,
+    AppendReceipt, CompactionStats, DelayedRecord, ForkOrigin, FsyncPolicy, IdempotencyRecord,
+    InFlightRecord, LogRecord, PartitionStats, StoredRecord, StreamConfig, StreamId,
+    StreamMetadata,
 };

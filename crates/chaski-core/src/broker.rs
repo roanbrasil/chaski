@@ -24,6 +24,7 @@ use crate::envelope::{
     stored_record_to_envelope,
 };
 use crate::error::{BrokerError, BrokerResult};
+use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
 
 /// Payload bytes after which a history read stops adding events.
 /// Stream that holds the security audit chain.
@@ -148,7 +149,7 @@ pub struct Broker {
     writers: std::sync::OnceLock<crate::append_queue::Writers>,
     pub(crate) quorum: Option<Arc<chaski_log::RaftNode>>,
     pub(crate) meta: Arc<MetaStore>,
-    publish_locks: [tokio::sync::Mutex<()>; 128],
+    pub(crate) publish_locks: [tokio::sync::Mutex<()>; 128],
     /// Set once receipts and log agree again after a restart.
     pub(crate) receipts_checked: tokio::sync::OnceCell<()>,
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
@@ -163,6 +164,11 @@ impl std::fmt::Debug for Broker {
             .field("log", &self.log)
             .finish_non_exhaustive()
     }
+}
+
+/// The lock that serializes publications of an event ID.
+pub(crate) fn publish_slot(id: &str) -> usize {
+    usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128
 }
 
 impl Broker {
@@ -278,6 +284,7 @@ impl Broker {
         } else {
             Arc::new(EmbeddedLogStore::open(data_dir)?)
         };
+        let streams = meta.list_streams("")?;
         #[cfg(unix)]
         let metadata_identity = {
             use std::os::unix::fs::MetadataExt;
@@ -287,6 +294,10 @@ impl Broker {
             (stat.dev(), stat.ino())
         };
 
+        log.recover_forks(|stream_id| {
+            let found = streams.iter().find(|s| s.stream_id == stream_id)?;
+            Some(found.config.id())
+        })?;
         let broker = Arc::new(Self {
             audit_acks: std::sync::atomic::AtomicBool::new(false),
             ingress: std::sync::OnceLock::new(),
@@ -335,7 +346,7 @@ impl Broker {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(10));
             let mut failing = false;
-            let mut tick = 0_u8;
+            let mut tick = 0_u16;
             if let Some(broker) = weak_sync.upgrade()
                 && let Err(error) = broker.check_receipts().await
             {
@@ -347,13 +358,16 @@ impl Broker {
                     break;
                 };
                 // Warn once per failure period: at this rate, repeated warnings would fill a disk.
-                // Receipts settle once a second: publications queue behind that disk commit.
-                tick = (tick + 1) % 100;
-                let synced = if tick == 0 {
-                    broker.sync_and_settle().await
-                } else {
-                    broker.log.sync_all_dirty().await.map_err(Into::into)
-                };
+                // Publications queue behind this disk commit, so it is rare. The receipts it covers
+                // are the ones a restart compares with the log.
+                tick += 1;
+                let synced =
+                    if tick >= SETTLE_TICKS || broker.commits.unsettled_len() >= MAX_UNSETTLED {
+                        tick = 0;
+                        broker.sync_and_settle().await
+                    } else {
+                        broker.log.sync_all_dirty().await.map_err(Into::into)
+                    };
                 match synced {
                     Ok(()) => failing = false,
                     Err(err) => {
@@ -406,7 +420,7 @@ impl Broker {
             ));
         }
 
-        let mut failure = None;
+        let mut failure = self.delete_expired_forks().await.err();
         for stream in self.meta.list_streams("")? {
             let cfg = stream.config;
             let id = cfg.id();
@@ -423,23 +437,22 @@ impl Broker {
                         )
                         .await
                 {
-                    failure = Some(e);
+                    failure = Some(e.into());
                 }
                 if cfg.compaction_enabled
                     && let Err(e) = self.log.compact_by_key(&id, p).await
                 {
-                    failure = Some(e);
+                    failure = Some(e.into());
                 }
             }
         }
-        failure.map_or(Ok(()), |e| Err(e.into()))
+        failure.map_or(Ok(()), Err)
     }
 
     /// Serializes publications of one event ID, once receipts and log are known to agree.
     async fn lock_message(&self, id: &str) -> BrokerResult<tokio::sync::MutexGuard<'_, ()>> {
         self.check_receipts().await?;
-        let slot = usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128;
-        Ok(self.publish_locks[slot].lock().await)
+        Ok(self.publish_locks[publish_slot(id)].lock().await)
     }
 
     // --- Stream Admin ---
@@ -448,7 +461,27 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] or [`BrokerError::StreamAlreadyExists`].
-    pub fn create_stream(&self, mut config: StreamConfig) -> BrokerResult<StreamSummary> {
+    pub fn create_stream(&self, config: StreamConfig) -> BrokerResult<StreamSummary> {
+        let config = self.checked_config(config)?;
+        let meta = self
+            .meta
+            .create_stream(config, now_ns())
+            .map_err(|e| match e {
+                chaski_log::LogError::StreamAlreadyExists { namespace, name } => {
+                    BrokerError::StreamAlreadyExists { namespace, name }
+                }
+                other => BrokerError::Log(other),
+            })?;
+
+        Ok(StreamSummary {
+            meta,
+            total_messages: 0,
+            total_bytes: 0,
+        })
+    }
+
+    /// Validates a stream configuration and fills in its defaults.
+    pub(crate) fn checked_config(&self, mut config: StreamConfig) -> BrokerResult<StreamConfig> {
         if self.quorum.is_some() {
             if config.compaction_enabled
                 || config.retention_max_age_ms != 0
@@ -492,21 +525,7 @@ impl Broker {
             config.visibility_timeout_ms = 30_000;
         }
 
-        let meta = self
-            .meta
-            .create_stream(config, now_ns())
-            .map_err(|e| match e {
-                chaski_log::LogError::StreamAlreadyExists { namespace, name } => {
-                    BrokerError::StreamAlreadyExists { namespace, name }
-                }
-                other => BrokerError::Log(other),
-            })?;
-
-        Ok(StreamSummary {
-            meta,
-            total_messages: 0,
-            total_bytes: 0,
-        })
+        Ok(config)
     }
 
     /// Returns metadata and aggregate statistics for a stream.
@@ -696,7 +715,10 @@ impl Broker {
         Ok(total)
     }
 
-    async fn build_stream_summary(&self, meta: StreamMetadata) -> BrokerResult<StreamSummary> {
+    pub(crate) async fn build_stream_summary(
+        &self,
+        meta: StreamMetadata,
+    ) -> BrokerResult<StreamSummary> {
         let id = meta.config.id();
         let mut total_messages = 0u64;
         let mut total_bytes = 0u64;
@@ -714,19 +736,23 @@ impl Broker {
 
     // --- Publish ---
 
-    async fn validate_contract(
+    pub(crate) async fn validate_contract(
         &self,
-        ns: &str,
-        stream: &str,
+        stream: &StreamMetadata,
         event: &mut CloudEventEnvelope,
     ) -> BrokerResult<()> {
+        let StreamId {
+            namespace: ns,
+            name: stream,
+        } = stream.schema_stream();
         let validator = self.schema_validator.read().await.clone();
         let Some(validator) = validator else {
             return Err(BrokerError::SchemaValidation(format!(
                 "stream '{ns}/{stream}' requires schema validation, but no schema registry is attached"
             )));
         };
-        let validated = validator.validate_publish(ns, stream, event.schema_id, &event.payload)?;
+        let validated =
+            validator.validate_publish(&ns, &stream, event.schema_id, &event.payload)?;
         event.schema_id = validated.schema_id;
         event.headers.insert(
             "x-chaski-schema-id".to_owned(),
@@ -770,13 +796,13 @@ impl Broker {
 
         // Contract-first broker-side schema validation (unless stream is explicitly schemaless).
         if !meta.config.schemaless {
-            self.validate_contract(&ns, stream, &mut event).await?;
+            self.validate_contract(&meta, &mut event).await?;
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
         let _guard = self.lock_message(&message_id).await?;
         let payload_sha256 = sha256_hex(&event.payload);
-        if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
+        if let Some(existing) = self.find_receipt(&meta, &message_id)? {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
                 return Err(BrokerError::IdempotencyConflict {
                     message_id,
@@ -848,8 +874,8 @@ impl Broker {
                     timestamp_ns: receipt.timestamp_ns,
                     payload_sha256,
                 },
-                self.quorum.is_some()
-                    || matches!(meta.config.fsync_policy, chaski_log::FsyncPolicy::Always),
+                // A standalone log can rebuild the receipt, so only the event needs a sync.
+                self.quorum.is_some(),
             )
             .await?;
 
@@ -1033,7 +1059,7 @@ impl Broker {
             .clone()
     }
 
-    async fn notify_stream(&self, id: &StreamId) {
+    pub(crate) async fn notify_stream(&self, id: &StreamId) {
         let map = self.notifiers.read().await;
         if let Some(tx) = map.get(id) {
             let _ = tx.send(LiveEvent);
