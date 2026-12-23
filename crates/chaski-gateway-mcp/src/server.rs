@@ -1554,7 +1554,7 @@ impl McpGateway {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let mut schedules = Vec::new();
-        for schedule in self.scheduler.list(ns).await {
+        for schedule in self.scheduler.list(ns) {
             if self
                 .can_see_stream(ctx, &schedule.namespace, &schedule.stream)
                 .await
@@ -1593,7 +1593,7 @@ impl McpGateway {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let mut pipes = Vec::new();
-        for pipe in self.pipes.list(ns).await {
+        for pipe in self.pipes.list(ns) {
             if self
                 .can_see_stream(ctx, &pipe.namespace, &pipe.source_stream)
                 .await

@@ -11,12 +11,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chaski_auth::{Principal, PrincipalKind, SecurityManager};
-use chaski_core::{Broker, BrokerResult, Durable, normalize_namespace};
+use chaski_core::{Broker, BrokerResult, Durable, Registry, normalize_namespace};
 use chaski_gateway_mcp::verify_webhook_signature;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
 
 /// Configuration for an external signed webhook ingest source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,8 +61,7 @@ fn default_priority() -> String {
 struct IngestState {
     broker: Arc<Broker>,
     security: Arc<SecurityManager>,
-    sources: Arc<RwLock<HashMap<String, StoredSource>>>,
-    durable: Durable,
+    sources: Arc<Registry<StoredSource>>,
 }
 
 /// Saved form of a source. The secret is a separate field because the public form never
@@ -72,23 +70,6 @@ struct IngestState {
 struct StoredSource {
     source: WebhookIngestSource,
     signing_secret: String,
-}
-
-impl IngestState {
-    async fn change<T>(
-        &self,
-        change: impl FnOnce(&mut HashMap<String, StoredSource>) -> T + Send,
-    ) -> Result<T, Response> {
-        let mut sources = self.sources.write().await;
-        let mut next = sources.clone();
-        let out = change(&mut next);
-        self.durable
-            .save(&next)
-            .map_err(|e| crate::http::HttpError(e).into_response())?;
-        *sources = next;
-        drop(sources);
-        Ok(out)
-    }
 }
 
 /// Builds the `/v1/ingest/webhooks/{source}` and `/admin/v1/ingest/webhooks` router.
@@ -103,8 +84,7 @@ pub fn build_ingest_router(
     let state = IngestState {
         broker,
         security,
-        sources: Arc::new(RwLock::new(durable.load()?)),
-        durable,
+        sources: Arc::new(Registry::open(durable)?),
     };
 
     Ok(Router::new()
@@ -136,18 +116,20 @@ async fn register_source(
         signing_secret: cfg.signing_secret.clone(),
         source: cfg,
     };
-    if let Err(response) = state
-        .change(|sources| sources.insert(stored.source.source.clone(), stored))
+    if let Err(error) = state
+        .sources
+        .change(|sources| Ok(sources.insert(stored.source.source.clone(), stored)))
         .await
     {
-        return response;
+        return crate::http::HttpError(error).into_response();
     }
     (StatusCode::CREATED, Json(summary)).into_response()
 }
 
 async fn list_sources(State(state): State<IngestState>) -> Json<Value> {
-    let guard = state.sources.read().await;
-    let mut list: Vec<&WebhookIngestSource> = guard.values().map(|s| &s.source).collect();
+    let mut list: Vec<WebhookIngestSource> = state
+        .sources
+        .read(|sources| sources.values().map(|s| s.source.clone()).collect());
     list.sort_by(|a, b| a.source.cmp(&b.source));
     Json(json!({ "sources": list }))
 }
@@ -157,8 +139,10 @@ async fn delete_source(
     Path(source): Path<String>,
 ) -> Result<StatusCode, Response> {
     let removed = state
-        .change(|sources| sources.remove(&source).is_some())
-        .await?;
+        .sources
+        .change(|sources| Ok(sources.remove(&source).is_some()))
+        .await
+        .map_err(|e| crate::http::HttpError(e).into_response())?;
     Ok(if removed {
         StatusCode::NO_CONTENT
     } else {
@@ -172,7 +156,7 @@ async fn ingest_webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let stored = state.sources.read().await.get(&source).cloned();
+    let stored = state.sources.get(&source);
     let Some(StoredSource {
         source: cfg,
         signing_secret,

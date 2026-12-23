@@ -80,11 +80,11 @@ async fn everywhere(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
-    use reqwest::Method;
+type Servers = Vec<Option<RunningServer>>;
+type Shutdown = Vec<Option<tokio::sync::oneshot::Sender<()>>>;
 
-    let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
+/// Starts three members that know each other.
+async fn cluster(dirs: &[tempfile::TempDir; 3]) -> (Servers, Shutdown) {
     let mut shutdown = Vec::new();
     let mut servers = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
@@ -130,6 +130,44 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
             }
         }
     }
+    (servers, shutdown)
+}
+
+/// Stops the leader and waits for the next one.
+async fn lose_leader(servers: &mut Servers, shutdown: &mut Shutdown) {
+    let lost = leader(servers).await;
+    let _ = shutdown[lost].take().unwrap().send(());
+    let _ = servers[lost].take().unwrap().handle.await;
+    leader(servers).await;
+}
+
+/// Waits until every running member answers `path` with a body that `accept` accepts.
+async fn agree(
+    http: &reqwest::Client,
+    servers: &[Option<RunningServer>],
+    path: &str,
+    accept: impl Fn(&Value) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for server in servers.iter().flatten() {
+        loop {
+            let url = format!("http://{}{path}", server.http_addr);
+            let body: Value = http.get(url).send().await.unwrap().json().await.unwrap();
+            if accept(&body) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{path} still answers {body}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
+    use reqwest::Method;
+
+    let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
+    let (mut servers, mut shutdown) = cluster(&dirs).await;
     let http = reqwest::Client::new();
     let keys = "/admin/v1/auth/keys";
     let key = |subject: &str, kind: &str, namespace: &str, role: &str| json!({ "subject": subject, "kind": kind, "namespaces": [namespace], "roles": [role] });
@@ -179,7 +217,10 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
     // A member that is not the leader refuses the change instead of keeping it to itself.
     let follower = (leader(&servers).await + 1) % 3;
     let response = http
-        .post(format!("{}{keys}", urls[follower]))
+        .post(format!(
+            "http://{}{keys}",
+            servers[follower].as_ref().unwrap().http_addr
+        ))
         .bearer_auth(&admin)
         .json(&key("agent:lost", "agent", "red", "agent"))
         .send()
@@ -261,4 +302,124 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
     for server in servers.into_iter().flatten() {
         let _ = server.handle.await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
+    use reqwest::Method;
+
+    let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
+    let (mut servers, mut shutdown) = cluster(&dirs).await;
+    let http = reqwest::Client::new();
+
+    let hour = 3_600_000;
+    for (path, body) in [
+        (
+            "/admin/v1/schedules",
+            json!({ "id": "tick", "stream": "ticks", "event_type": "tick", "interval_ms": hour }),
+        ),
+        (
+            "/admin/v1/pipes",
+            json!({ "id": "copy", "source_stream": "orders", "target_stream": "copies" }),
+        ),
+        (
+            "/admin/v1/webhooks",
+            json!({ "id": "push", "source_stream": "orders", "target_url": "https://example.com/hook", "signing_secret": "s1" }),
+        ),
+        (
+            "/admin/v1/ingest/webhooks",
+            json!({ "source": "shop", "stream": "orders", "signing_secret": "s2" }),
+        ),
+        (
+            "/admin/v1/mcp/triggers",
+            json!({ "id": "notify", "stream": "orders", "url": "https://example.com/hook", "signing_secret": "s3" }),
+        ),
+    ] {
+        // A member that is not the leader refuses the change and can be retried elsewhere.
+        let at = leader(&servers).await;
+        let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
+        let refused = http
+            .post(format!("http://{other}{path}"))
+            .json(&body)
+            .send();
+        assert_eq!(refused.await.unwrap().status(), 503, "{path}");
+        let (status, answer) = change(&http, &servers, None, Method::POST, path, &body).await;
+        assert!((200..300).contains(&status), "{path}: {status} {answer}");
+    }
+    let key = json!({ "agent_id": "a", "namespace": "default", "max_cost_usd_micros": 1_000_000 });
+    let made = change(
+        &http,
+        &servers,
+        None,
+        Method::POST,
+        "/admin/v1/ai/keys",
+        &key,
+    )
+    .await;
+    let token = made.1["key"].as_str().unwrap().to_owned();
+    let chat = json!({ "model": "chaski-echo", "messages": [{ "role": "user", "content": "x".repeat(4000) }] });
+    let calls = "/ai/v1/chat/completions";
+    let paid = change(&http, &servers, Some(&token), Method::POST, calls, &chat).await;
+    assert_eq!(paid.0, 200, "{}", paid.1);
+    let run = "/admin/v1/schedules/tick/trigger";
+    let fired = change(&http, &servers, None, Method::POST, run, &json!({})).await;
+    assert_eq!(
+        (fired.0, &fired.1["run_number"]),
+        (200, &json!(1)),
+        "{}",
+        fired.1
+    );
+
+    // A budget is counted in one place.
+    let at = leader(&servers).await;
+    let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
+    let refused = http
+        .post(format!("http://{other}{calls}"))
+        .bearer_auth(&token)
+        .json(&chat)
+        .send();
+    assert_eq!(refused.await.unwrap().status(), 503);
+
+    lose_leader(&mut servers, &mut shutdown).await;
+    for (path, list, id) in [
+        ("/admin/v1/schedules", "schedules", "tick"),
+        ("/admin/v1/pipes", "pipes", "copy"),
+        ("/admin/v1/webhooks", "webhooks", "push"),
+        ("/admin/v1/ingest/webhooks", "sources", "shop"),
+        ("/admin/v1/mcp/triggers", "triggers", "notify"),
+    ] {
+        agree(&http, &servers, path, |body| {
+            body[list]
+                .as_array()
+                .is_some_and(|all| all.len() == 1 && (all[0]["id"] == id || all[0]["source"] == id))
+        })
+        .await;
+    }
+    agree(&http, &servers, "/admin/v1/ai/keys", |body| {
+        body["keys"][0]["spent_cost_usd_micros"].as_u64() > Some(0)
+            && body["keys"][0]["reserved_cost_usd_micros"] == 0
+    })
+    .await;
+    // The next leader continues the count of runs instead of repeating run 1.
+    let fired = change(&http, &servers, None, Method::POST, run, &json!({})).await;
+    assert_eq!(
+        (fired.0, &fired.1["run_number"]),
+        (200, &json!(2)),
+        "{}",
+        fired.1
+    );
+    let gone = change(
+        &http,
+        &servers,
+        None,
+        Method::DELETE,
+        "/admin/v1/pipes/copy",
+        &json!({}),
+    )
+    .await;
+    assert!((200..300).contains(&gone.0));
+    agree(&http, &servers, "/admin/v1/pipes", |body| {
+        body["pipes"] == json!([])
+    })
+    .await;
 }

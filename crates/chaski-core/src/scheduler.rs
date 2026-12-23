@@ -13,11 +13,11 @@ use bytes::Bytes;
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::broker::Broker;
-use crate::durable::Durable;
+use crate::durable::{Durable, Registry};
 use crate::envelope::{normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
 
@@ -241,8 +241,7 @@ fn advance(entry: &mut ScheduleRecord, now: i64) {
 /// Durable recurring event scheduler publishing periodic `CloudEvents` into Chaski streams.
 pub struct EventScheduler {
     broker: Arc<Broker>,
-    schedules: RwLock<HashMap<String, ScheduleRecord>>,
-    durable: Durable,
+    schedules: Registry<ScheduleRecord>,
     /// Serializes firings, so two of them never share a run number.
     firing: Mutex<()>,
 }
@@ -259,8 +258,7 @@ impl EventScheduler {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            schedules: RwLock::new(HashMap::new()),
-            durable: Durable::default(),
+            schedules: Registry::default(),
             firing: Mutex::new(()),
         }
     }
@@ -273,23 +271,8 @@ impl EventScheduler {
     /// # Errors
     /// Returns [`BrokerError::ControlPlane`] if saved schedules cannot be read.
     pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
-        self.schedules = RwLock::new(durable.load()?);
-        self.durable = durable;
+        self.schedules = Registry::open(durable)?;
         Ok(self)
-    }
-
-    /// Applies `change` to a copy of the schedules, saves it, and only then makes it visible.
-    async fn change<T>(
-        &self,
-        change: impl FnOnce(&mut HashMap<String, ScheduleRecord>) -> BrokerResult<T> + Send,
-    ) -> BrokerResult<T> {
-        let mut map = self.schedules.write().await;
-        let mut next = map.clone();
-        let out = change(&mut next)?;
-        self.durable.save(&next)?;
-        *map = next;
-        drop(map);
-        Ok(out)
     }
 
     /// Registers a new recurring schedule and records a `chaski.timer.created` audit event
@@ -350,31 +333,32 @@ impl EventScheduler {
             last_fired_at_ns: None,
         };
 
-        self.change(|map| {
-            map.insert(id, rec.clone());
-            Ok(())
-        })
-        .await?;
+        self.schedules
+            .change(|map| {
+                map.insert(id, rec.clone());
+                Ok(())
+            })
+            .await?;
         self.emit_timer_audit(&namespace, "chaski.timer.created", &rec.audit_metadata())
             .await;
         Ok(rec)
     }
 
     /// Lists all registered schedules, optionally filtered by `namespace`.
-    pub async fn list(&self, namespace: Option<&str>) -> Vec<ScheduleRecord> {
-        let map = self.schedules.read().await;
-        let mut out: Vec<ScheduleRecord> = map
-            .values()
-            .filter(|s| namespace.is_none_or(|ns| s.namespace == ns))
-            .cloned()
-            .collect();
+    pub fn list(&self, namespace: Option<&str>) -> Vec<ScheduleRecord> {
+        let mut out = self.select(|s| namespace.is_none_or(|ns| s.namespace == ns));
         out.sort_by_key(|a| a.created_at_ns);
         out
     }
 
     /// Returns a single schedule by ID, if present.
-    pub async fn get(&self, id: &str) -> Option<ScheduleRecord> {
-        self.schedules.read().await.get(id).cloned()
+    pub fn get(&self, id: &str) -> Option<ScheduleRecord> {
+        self.schedules.get(id)
+    }
+
+    fn select(&self, keep: impl Fn(&ScheduleRecord) -> bool) -> Vec<ScheduleRecord> {
+        self.schedules
+            .read(|map| map.values().filter(|s| keep(s)).cloned().collect())
     }
 
     /// Pauses an existing schedule.
@@ -383,6 +367,7 @@ impl EventScheduler {
     /// Returns [`BrokerError::InvalidArgument`] if the schedule does not exist.
     pub async fn pause(&self, id: &str) -> BrokerResult<ScheduleRecord> {
         let rec = self
+            .schedules
             .change(|map| {
                 let entry = find(map, id)?;
                 entry.paused = true;
@@ -400,6 +385,7 @@ impl EventScheduler {
     /// Returns [`BrokerError::InvalidArgument`] if the schedule does not exist.
     pub async fn resume(&self, id: &str) -> BrokerResult<ScheduleRecord> {
         let rec = self
+            .schedules
             .change(|map| {
                 let entry = find(map, id)?;
                 entry.paused = false;
@@ -421,7 +407,7 @@ impl EventScheduler {
     /// # Errors
     /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
     pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
-        let removed = self.change(|map| Ok(map.remove(id))).await?;
+        let removed = self.schedules.change(|map| Ok(map.remove(id))).await?;
         if let Some(rec) = removed {
             self.emit_timer_audit(
                 &rec.namespace,
@@ -443,7 +429,6 @@ impl EventScheduler {
         let _firing = self.firing.lock().await;
         let rec = self
             .get(id)
-            .await
             .ok_or_else(|| BrokerError::InvalidArgument(format!("schedule '{id}' not found")))?;
         self.fire(&rec, now_ns()).await
     }
@@ -456,14 +441,7 @@ impl EventScheduler {
             return Vec::new();
         }
         let _firing = self.firing.lock().await;
-        let due: Vec<ScheduleRecord> = self
-            .schedules
-            .read()
-            .await
-            .values()
-            .filter(|entry| !entry.paused && entry.next_fire_at_ns <= current_ns)
-            .cloned()
-            .collect();
+        let due = self.select(|entry| !entry.paused && entry.next_fire_at_ns <= current_ns);
 
         let mut results = Vec::with_capacity(due.len());
         for rec in due {
@@ -482,17 +460,18 @@ impl EventScheduler {
         let result = self
             .publish_fire(rec, rec.run_count.saturating_add(1), now)
             .await?;
-        self.change(|map| {
-            // The schedule may have been deleted or replaced while the event was being stored.
-            if let Some(entry) = map
-                .get_mut(&rec.id)
-                .filter(|entry| entry.created_at_ns == rec.created_at_ns)
-            {
-                advance(entry, now);
-            }
-            Ok(())
-        })
-        .await?;
+        self.schedules
+            .change(|map| {
+                // The schedule may have been deleted or replaced while the event was being stored, or
+                // an earlier leader already counted this run.
+                if let Some(entry) = map.get_mut(&rec.id).filter(|entry| {
+                    (entry.created_at_ns, entry.run_count) == (rec.created_at_ns, rec.run_count)
+                }) {
+                    advance(entry, now);
+                }
+                Ok(())
+            })
+            .await?;
         self.emit_timer_audit(&rec.namespace, "chaski.timer.fired", &result)
             .await;
         Ok(result)

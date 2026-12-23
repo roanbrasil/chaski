@@ -7,7 +7,7 @@ mod durable;
 mod durable_inbox;
 pub mod eip;
 mod sealed;
-pub use durable::{Durable, RegistryStore};
+pub use durable::{Durable, REGISTRY_KIND, Registry, RegistryControl, RegistryStore};
 pub use durable_inbox::DurableInbox;
 pub use sealed::validate as validate_sealed;
 pub mod envelope;

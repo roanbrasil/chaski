@@ -331,7 +331,7 @@ impl Boundary {
         }
         if path.starts_with("/ai/v1/")
             && let Some(ai) = &self.ai
-            && ai.is_virtual_key_active(token).await
+            && ai.is_virtual_key_active(token)
         {
             return Ok(Identity::VirtualKey);
         }

@@ -73,7 +73,7 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
     let fired2 = scheduler.tick_once(t2).await;
     assert_eq!(fired2.len(), 1);
     assert_eq!(fired2[0].run_number, 2);
-    assert!(scheduler.get("orphan-scan").await.unwrap().paused);
+    assert!(scheduler.get("orphan-scan").unwrap().paused);
 
     // Third tick does nothing because auto-paused
     let t3 = t2 + 500_000_000;
@@ -94,7 +94,7 @@ async fn recurring_scheduler_fires_coalesces_caps_max_runs_and_audits_timers() {
     let manual = scheduler.trigger_now("orphan-scan").await.unwrap();
     assert_eq!(manual.run_number, 3);
     assert!(scheduler.delete("orphan-scan").await.unwrap());
-    assert!(scheduler.get("orphan-scan").await.is_none());
+    assert!(scheduler.get("orphan-scan").is_none());
 
     // `_sys.timers` audit stream recorded created, fired x3, resumed, deleted
     let audits = broker
@@ -161,7 +161,7 @@ async fn a_run_that_was_published_but_not_counted_is_retried_without_a_duplicate
 
     store.broken.store(true, Ordering::SeqCst);
     assert!(scheduler.create(request("other")).await.is_err());
-    assert!(scheduler.get("other").await.is_none());
+    assert!(scheduler.get("other").is_none());
     assert!(scheduler.pause("last-run").await.is_err());
     assert!(scheduler.delete("last-run").await.is_err());
     // The event is stored, but the process "dies" before counting the run.
@@ -175,14 +175,14 @@ async fn a_run_that_was_published_but_not_counted_is_retried_without_a_duplicate
     store.broken.store(false, Ordering::SeqCst);
 
     let scheduler = start();
-    assert_eq!(scheduler.get("last-run").await.unwrap().run_count, 0);
+    assert_eq!(scheduler.get("last-run").unwrap().run_count, 0);
     let fired = scheduler.tick_once(created.next_fire_at_ns + 1).await;
     assert_eq!(fired.len(), 1);
     assert_eq!(
         fired[0].event_id,
         format!("last-run-{}-run-1", created.created_at_ns)
     );
-    assert!(scheduler.get("last-run").await.unwrap().paused);
+    assert!(scheduler.get("last-run").unwrap().paused);
     let events = broker.read_events("default", "ticks", 1, 10).await.unwrap();
     assert_eq!(events.len(), 1);
 }
@@ -221,7 +221,7 @@ async fn a_run_that_could_not_be_published_stays_due() {
             .await
             .is_empty()
     );
-    let kept = scheduler.get("s").await.unwrap();
+    let kept = scheduler.get("s").unwrap();
     assert_eq!((kept.run_count, kept.paused), (0, false));
 
     // A schedule recreated under the same ID does not inherit the conflict.
