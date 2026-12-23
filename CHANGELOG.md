@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP errors of `/a2a/v1/*` are objects with `code`, `status`, `message` and `details`, not strings.
 - MCP `server/discover` lists `supportedVersions` instead of `protocolVersions`. Notifications get 202 without a body.
 - After a rollback, earlier versions do not show tasks. They return with the next upgrade.
+- In a cluster, register webhooks, webhook sources, MCP triggers, schedules, pipes and AI gateway keys again. Earlier versions kept them on one node, and those records are not used. A warning at startup counts them.
+- In a cluster, every member needs the same Master KEK.
 
 ### Security
 - HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
@@ -99,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Replicated permissions.** In a cluster, API keys, ACL rules, stream grants, enforcement, egress, guardrail, sandbox, provenance and audit policies are Raft entries. A change made on one member holds on all of them and after a change of leader. Two simultaneous changes cannot overwrite each other. Members other than the leader answer 503 to a change.
 - **Votes before an action.** `CHASKI_ACTION_APPROVALS='payments.*=2'` makes the action ledger wait until others approve. One vote against rejects. New route `/admin/v1/actions/{ns}/{action_id}/vote` and MCP tool `chaski_action_vote`.
 - The action ledger is replicated in a cluster.
+- **Replicated registrations.** In a cluster, schedules, pipes, outbound webhooks, webhook sources, MCP triggers and AI gateway keys survive the loss of the node that accepted them. AI gateway keys with a budget are served by the leader only.
 - `tools/check_power_loss.py` cuts the power of a virtual machine and checks that confirmed synced events survive.
 
 ### Changed
@@ -107,7 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- PII data keys, webhooks, schedules, pipes and AI gateway keys stay on the node that created them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
+- PII data keys, KV entries, objects, the knowledge graph, the durable inbox, the AI price catalog and registered MCP servers stay on the node that stored them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 

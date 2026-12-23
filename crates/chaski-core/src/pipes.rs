@@ -5,18 +5,17 @@
 //! predicates ([`FieldFilter`]), while preserving `causation_id`, `correlation_id`,
 //! `traceparent`, deterministic derived IDs, and anti-loop `max_hops` enforcement.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::broker::Broker;
-use crate::durable::Durable;
+use crate::durable::{Durable, Registry};
 use crate::envelope::{normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
 use crate::query::{FieldFilter, eval_field_filter};
@@ -100,8 +99,7 @@ pub struct PipeForwardOutcome {
 /// Thread-safe declarative stream-to-stream Event Pipe engine.
 pub struct EventPipeEngine {
     broker: Arc<Broker>,
-    pipes: RwLock<HashMap<String, EventPipeRule>>,
-    durable: Durable,
+    pipes: Registry<EventPipeRule>,
 }
 
 impl std::fmt::Debug for EventPipeEngine {
@@ -116,8 +114,7 @@ impl EventPipeEngine {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            pipes: RwLock::new(HashMap::new()),
-            durable: Durable::default(),
+            pipes: Registry::default(),
         }
     }
 
@@ -126,8 +123,7 @@ impl EventPipeEngine {
     /// # Errors
     /// Returns [`BrokerError::ControlPlane`] if saved pipes cannot be read.
     pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
-        self.pipes = RwLock::new(durable.load()?);
-        self.durable = durable;
+        self.pipes = Registry::open(durable)?;
         Ok(self)
     }
 
@@ -163,23 +159,15 @@ impl EventPipeEngine {
             enabled: true,
             forwarded_count: 0,
         };
-        let mut pipes = self.pipes.write().await;
-        let mut next = pipes.clone();
-        next.insert(id, rule.clone());
-        self.durable.save(&next)?;
-        *pipes = next;
-        drop(pipes);
+        self.pipes
+            .change(|pipes| Ok(pipes.insert(id, rule.clone())))
+            .await?;
         Ok(rule)
     }
 
     /// Lists all registered pipes, optionally filtered by `namespace`.
-    pub async fn list(&self, namespace: Option<&str>) -> Vec<EventPipeRule> {
-        let map = self.pipes.read().await;
-        let mut out: Vec<EventPipeRule> = map
-            .values()
-            .filter(|p| namespace.is_none_or(|ns| p.namespace == ns))
-            .cloned()
-            .collect();
+    pub fn list(&self, namespace: Option<&str>) -> Vec<EventPipeRule> {
+        let mut out = self.select(|p| namespace.is_none_or(|ns| p.namespace == ns));
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
@@ -189,15 +177,14 @@ impl EventPipeEngine {
     /// # Errors
     /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
     pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
-        let mut pipes = self.pipes.write().await;
-        let mut next = pipes.clone();
-        if next.remove(id).is_none() {
-            return Ok(false);
-        }
-        self.durable.save(&next)?;
-        *pipes = next;
-        drop(pipes);
-        Ok(true)
+        self.pipes
+            .change(|pipes| Ok(pipes.remove(id).is_some()))
+            .await
+    }
+
+    fn select(&self, keep: impl Fn(&EventPipeRule) -> bool) -> Vec<EventPipeRule> {
+        self.pipes
+            .read(|pipes| pipes.values().filter(|p| keep(p)).cloned().collect())
     }
 
     /// Evaluates all enabled pipes matching `(namespace, source_stream)` against `env`,
@@ -209,13 +196,8 @@ impl EventPipeEngine {
         env: &CloudEventEnvelope,
     ) -> Vec<PipeForwardOutcome> {
         let ns = normalize_namespace(namespace);
-        let candidates: Vec<EventPipeRule> = {
-            let map = self.pipes.read().await;
-            map.values()
-                .filter(|r| r.enabled && r.namespace == ns && r.source_stream == source_stream)
-                .cloned()
-                .collect()
-        };
+        let candidates =
+            self.select(|r| r.enabled && r.namespace == ns && r.source_stream == source_stream);
         if candidates.is_empty() {
             return Vec::new();
         }
@@ -286,9 +268,9 @@ impl EventPipeEngine {
             };
 
             if let Ok(out) = self.broker.publish(&ns, &rule.target_stream, derived).await {
-                if let Some(stored) = self.pipes.write().await.get_mut(&rule.id) {
+                self.pipes.note(&rule.id, |stored| {
                     stored.forwarded_count = stored.forwarded_count.saturating_add(1);
-                }
+                });
                 outcomes.push(PipeForwardOutcome {
                     pipe_id: rule.id,
                     target_stream: rule.target_stream,

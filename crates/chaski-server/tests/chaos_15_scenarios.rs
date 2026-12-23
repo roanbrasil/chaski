@@ -226,9 +226,7 @@ async fn chaos_15_scenarios_with_controls() {
     for _ in 0..4 {
         let gw = Arc::clone(&gw_budget);
         let k = vkey.clone();
-        handles.push(tokio::spawn(
-            async move { gw.reserve_budget(&k, 500).await },
-        ));
+        handles.push(tokio::spawn(async move { gw.reserve_budget(&k, 500) }));
     }
     let mut reserved = Vec::new();
     let mut rejected = 0usize;
@@ -241,8 +239,8 @@ async fn chaos_15_scenarios_with_controls() {
     }
     assert_eq!(reserved.len(), 2, "exactly 2x500 fits in 1000 ceiling");
     assert_eq!(rejected, 2, "parallel fan-out overshoot must be blocked");
-    gw_budget.release_budget(&reserved[0], 500).await;
-    let reopened = gw_budget.reserve_budget(&vkey, 500).await.unwrap();
+    gw_budget.release_budget(&reserved[0], 500);
+    let reopened = gw_budget.reserve_budget(&vkey, 500).unwrap();
     gw_budget.settle_budget(&reopened, 500, 200).await;
 
     // Scenario 9: Outbox / Durable Execution Journal crash recovery (no duplicate side effects)

@@ -305,12 +305,7 @@ impl RaftNode {
         };
         let header = self.header(st)?;
         let entries: Vec<Arc<RaftEntry>> = match from {
-            Some(first) => st
-                .log
-                .iter()
-                .skip(usize::try_from(first.saturating_sub(1)).map_err(err)?)
-                .cloned()
-                .collect(),
+            Some(first) => st.log.iter().skip(st.skip_to(first)).cloned().collect(),
             None => Vec::new(),
         };
         let _order = self.journal_lock.lock().await;
@@ -348,7 +343,7 @@ impl RaftNode {
             let entries: Vec<Arc<RaftEntry>> = st
                 .log
                 .iter()
-                .skip(usize::try_from(st.durable_index).map_err(err)?)
+                .skip(st.skip_to(st.durable_index + 1))
                 .cloned()
                 .collect();
             // Taken before the state lock is released: a later truncation waits for this write.

@@ -173,7 +173,7 @@ async fn configure_burst(
 }
 
 async fn list_keys(State(state): State<AiState>) -> Json<serde_json::Value> {
-    let keys = state.gateway.list_virtual_keys().await;
+    let keys = state.gateway.list_virtual_keys();
     Json(serde_json::json!({ "keys": keys }))
 }
 
@@ -232,7 +232,9 @@ impl IntoResponse for AiHttpError {
                 StatusCode::BAD_REQUEST
             }
             GatewayError::ProviderNotFound(_) => StatusCode::NOT_FOUND,
-            GatewayError::CircuitOpen(_) => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::CircuitOpen(_) | GatewayError::NotLeader => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             GatewayError::AllProvidersFailed { .. } | GatewayError::Upstream(_) => {
                 StatusCode::BAD_GATEWAY
             }

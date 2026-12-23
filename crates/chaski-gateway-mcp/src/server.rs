@@ -471,7 +471,7 @@ impl McpGateway {
             ),
             make_tool(
                 "chaski_query_stream",
-                "Query events in a Chaski stream using envelope filters, dotted JSON payload predicates, and optional group_by aggregations.",
+                "Query events in a Chaski stream using envelope filters, dotted JSON payload predicates, and optional group_by aggregations. Each returned event includes its immutable original schema_id (0 if schemaless) for replay decoding via GET /schemas/ids/{id}.",
                 json!({
                     "type": "object",
                     "required": ["stream"],
@@ -1559,7 +1559,7 @@ impl McpGateway {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let mut schedules = Vec::new();
-        for schedule in self.scheduler.list(ns).await {
+        for schedule in self.scheduler.list(ns) {
             if self
                 .can_see_stream(ctx, &schedule.namespace, &schedule.stream)
                 .await
@@ -1598,7 +1598,7 @@ impl McpGateway {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let mut pipes = Vec::new();
-        for pipe in self.pipes.list(ns).await {
+        for pipe in self.pipes.list(ns) {
             if self
                 .can_see_stream(ctx, &pipe.namespace, &pipe.source_stream)
                 .await

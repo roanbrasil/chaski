@@ -44,7 +44,7 @@ async fn list_schedules(
     Query(q): Query<ListQuery>,
 ) -> impl IntoResponse {
     let ns = q.namespace.as_deref().filter(|s| !s.is_empty());
-    let schedules = state.scheduler.list(ns).await;
+    let schedules = state.scheduler.list(ns);
     (
         StatusCode::OK,
         Json(serde_json::json!({ "schedules": schedules })),
@@ -65,7 +65,7 @@ async fn get_schedule(
     State(state): State<SchedulerState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.scheduler.get(&id).await {
+    match state.scheduler.get(&id) {
         Some(rec) => (StatusCode::OK, Json(serde_json::json!(rec))),
         None => (
             StatusCode::NOT_FOUND,
@@ -211,8 +211,8 @@ mod tests {
             let data = to_bytes(response.into_body(), 1024).await.unwrap();
             assert!(!String::from_utf8_lossy(&data).contains("private-storage-detail"));
         }
-        assert!(scheduler.get("two").await.is_none());
-        let record = scheduler.get("one").await.unwrap();
+        assert!(scheduler.get("two").is_none());
+        let record = scheduler.get("one").unwrap();
         assert!(!record.paused);
         assert_eq!(record.run_count, 0);
         assert_eq!(

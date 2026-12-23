@@ -67,7 +67,8 @@ use chaski_auth::{SealedStore, SecurityManager};
 use chaski_core::actions::{ACTIONS_KIND, ActionLedger, ApprovalRules};
 use chaski_core::{
     Broker, CoalescingWindowEngine, Durable, DurableInbox, EventPipeEngine, EventScheduler,
-    MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
+    MessageSplitterEngine, PriorityQueueEngine, REGISTRY_KIND, ReflectionGuard, RegistryControl,
+    WireTapEngine, now_ns,
 };
 use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
@@ -265,6 +266,16 @@ where
         anyhow::Ok(Arc::new(ledger.with_rules(ApprovalRules::parse(&rules)?)))
     };
     let cluster_actions = replicate.then(open_actions).transpose()?;
+    let open_control = || {
+        SealedStore::open(&config.data_dir.join("control-plane.redb"))
+            .map(Arc::new)
+            .map_err(|e| anyhow::anyhow!("cannot open control-plane store: {e}"))
+    };
+    let cluster_registries = if replicate {
+        Some(RegistryControl::new(open_control()?))
+    } else {
+        None
+    };
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -296,6 +307,11 @@ where
                     cluster_actions
                         .iter()
                         .map(|a| (ACTIONS_KIND.to_owned(), a.clone() as _)),
+                )
+                .chain(
+                    cluster_registries
+                        .iter()
+                        .map(|r| (REGISTRY_KIND.to_owned(), r.clone() as _)),
                 )
                 .collect(),
         )
@@ -344,11 +360,15 @@ where
     security_profile::check_exposure(&config, security.is_enforcing())?;
     security.require_audit(security_profile::audit_required()?);
     cluster_http::check_exposure(&cluster, security.is_enforcing(), config.http_addr)?;
-    let control: Arc<SealedStore> = Arc::new(
-        SealedStore::open(&config.data_dir.join("control-plane.redb"))
-            .map_err(|e| anyhow::anyhow!("cannot open control-plane store: {e}"))?,
-    );
-    let durable = |key| Durable::new(control.clone(), key);
+    // A standalone broker opens it only now: split storage must find its directories empty.
+    let durable: Box<dyn Fn(&'static str) -> Durable + Send + Sync> =
+        if let Some(registries) = cluster_registries {
+            registries.attach(&broker);
+            Box::new(move |key| Durable::replicated(Arc::clone(&registries), key))
+        } else {
+            let control = open_control()?;
+            Box::new(move |key| Durable::new(control.clone(), key))
+        };
 
     let delivery_store = match std::env::var("CHASKI_NATIVE_ROUTING").as_deref() {
         Ok("true") if access.is_some() => Some(Arc::new(KvStore::open(

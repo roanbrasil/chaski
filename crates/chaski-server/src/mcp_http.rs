@@ -419,7 +419,7 @@ async fn gateway_stats(State(state): State<McpState>) -> Json<serde_json::Value>
 }
 
 async fn list_triggers(State(state): State<McpState>) -> Json<serde_json::Value> {
-    let triggers = state.gateway.triggers().list().await;
+    let triggers = state.gateway.triggers().list();
     Json(json!({ "triggers": triggers }))
 }
 
@@ -465,6 +465,9 @@ impl From<McpError> for McpHttpError {
 
 impl IntoResponse for McpHttpError {
     fn into_response(self) -> Response {
+        if let McpError::Broker(error) = self.0 {
+            return crate::http::HttpError(error).into_response();
+        }
         let status = match &self.0 {
             McpError::InvalidParams(_) | McpError::SsrfBlocked(_) => StatusCode::BAD_REQUEST,
             McpError::Forbidden(_) => StatusCode::FORBIDDEN,
