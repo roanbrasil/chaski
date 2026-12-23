@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Once enforcement is on, every route needs a credential, including metrics and API descriptions. Give Prometheus a key with the `metrics` role.
 - Audit chains that an earlier version restarted contain a real break, which verification now reports.
 - With enforcement on, `/ai/v1/*` accepts AI Gateway virtual keys and administrators, not other API keys.
+- With enforcement on, an authorized publish waits until its audit entry is on disk. It is refused with 503 if the audit log is unavailable or overloaded, and with 507 if storage is full.
 - MCP upstreams on private addresses need `allow_private_urls`.
 - With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
 - Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
