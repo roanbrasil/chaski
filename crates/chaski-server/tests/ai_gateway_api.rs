@@ -159,6 +159,11 @@ async fn pricing_overrides_fallback_and_cache() {
     );
     let invalid = client.put(&path).json(&serde_json::json!({"model":"bad","pricing":{"input_per_1m_usd_micros":-1,"output_per_1m_usd_micros":0}})).send().await.unwrap();
     assert_eq!(invalid.status(), 400);
+    // Only an explicit `null` removes a price.
+    let missing = serde_json::json!({"model":"chaski-echo"});
+    let missing = client.put(&path).json(&missing).send().await.unwrap();
+    assert_eq!(missing.status(), 400);
+    assert!(server.ai_gateway.prices().contains_key("chaski-echo"));
     client
         .put(&path)
         .json(&serde_json::json!({"model":"chaski-echo","pricing":null}))

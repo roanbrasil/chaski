@@ -1,7 +1,7 @@
 //! Persistent AI Gateway tariffs. A cluster replicates them; a standalone broker keeps a file.
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse as _, Response},
     routing::get,
@@ -53,13 +53,19 @@ async fn list(State(state): State<Catalog>) -> Json<Prices> {
 #[serde(deny_unknown_fields)]
 struct Change {
     model: String,
-    pricing: serde_json::Value,
+    /// `null` removes the price. The field has no default, so leaving it out is an error.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pricing: Option<ModelPricing>,
 }
 
 async fn update(
     State(state): State<Catalog>,
-    Json(change): Json<Change>,
+    change: Result<Json<Change>, JsonRejection>,
 ) -> Result<Json<Prices>, Response> {
+    let Json(change) = change.map_err(|rejection| match rejection {
+        JsonRejection::JsonDataError(e) => (StatusCode::BAD_REQUEST, e.body_text()).into_response(),
+        other => other.into_response(),
+    })?;
     save(&state, change).await?;
     Ok(list(State(state)).await)
 }
@@ -72,8 +78,7 @@ async fn save(state: &Catalog, change: Change) -> Result<(), Response> {
     {
         return Err(invalid());
     }
-    let price: Option<ModelPricing> =
-        serde_json::from_value(change.pricing).map_err(|_| invalid())?;
+    let price = change.pricing;
     if price.is_some_and(|price| {
         price
             .input_per_1m_usd_micros
