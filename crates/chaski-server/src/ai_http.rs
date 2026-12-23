@@ -25,6 +25,8 @@ struct AiState {
 
 /// Builds the OpenAI-compatible `/ai/v1/*` and `/admin/v1/ai/*` router.
 pub fn build_ai_router(gateway: Arc<AiGateway>, security: Arc<SecurityManager>) -> Router {
+    let semantic_cache_routes =
+        crate::semantic_cache_http::build_semantic_cache_router(Arc::clone(&security));
     let state = AiState { gateway, security };
 
     let admin_routes = Router::new()
@@ -42,6 +44,7 @@ pub fn build_ai_router(gateway: Arc<AiGateway>, security: Arc<SecurityManager>) 
         .route("/ai/v1/models", get(list_models))
         .merge(admin_routes)
         .with_state(state)
+        .merge(semantic_cache_routes)
 }
 
 async fn require_ai_admin_when_enforcing(

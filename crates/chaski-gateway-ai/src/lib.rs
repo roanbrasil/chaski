@@ -6,6 +6,7 @@ pub mod gateway;
 pub mod guardrails;
 pub mod provider;
 pub mod semantic_cache;
+pub mod semantic_invalidation;
 pub mod types;
 
 pub use burst::{PriorityLane, TokenBurnSnapshot, TokenStormConfig, TokenStormLimiter};
@@ -20,6 +21,10 @@ pub use provider::{
 };
 pub use semantic_cache::{
     CacheEmbedderFn, DEFAULT_CACHE_VECTOR_DIM, InMemorySemanticCache, SemanticCacheStats,
+};
+pub use semantic_invalidation::{
+    DecisionEvidenceRecord, EventDrivenSemanticCache, GeoBoundingBox, GroundedCacheEntry,
+    InvalidationReport, KnowledgeChangeEvent, KnowledgeChangeKind, SemanticInvalidationStats,
 };
 pub use types::{
     CallContext, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
