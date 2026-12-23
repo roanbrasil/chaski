@@ -466,6 +466,7 @@ async fn set_provenance_policy(
         .security
         .provenance()
         .set_require_signed(body.require_signed)
+        .await
         .map_err(|e| storage_failure(&e))?;
     Ok(Json(json!({
         "require_signed": state.security.provenance().is_require_signed()

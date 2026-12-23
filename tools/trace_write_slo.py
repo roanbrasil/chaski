@@ -46,31 +46,44 @@ def run(args, output):
                 timeout=30,
             )
         with broker.running(), ThreadPoolExecutor(max_workers=args.clients) as pool:
-            status, stream = broker.call(
-                "POST",
-                "/admin/v1/streams",
-                {
-                    "name": "orders",
-                    "schemaless": True,
-                    "sync_on_publish": args.sync == "always",
-                },
-                admin,
-            )
-            assert status == 201, status
-            assert stream["sync_on_publish"] == (args.sync == "always")
-            producer = grant(broker, stream["stream_id"], "producer", admin)
+            streams = []
+            for idx in range(args.streams):
+                name = "orders" if idx == 0 else f"orders-{idx}"
+                status, stream = broker.call(
+                    "POST",
+                    "/admin/v1/streams",
+                    {
+                        "name": name,
+                        "schemaless": True,
+                        "sync_on_publish": args.sync == "always",
+                    },
+                    admin,
+                )
+                assert status == 201, status
+                assert stream["sync_on_publish"] == (args.sync == "always")
+                producer = grant(broker, stream["stream_id"], "producer", admin, name)
+                streams.append(
+                    (
+                        name,
+                        stream["stream_id"],
+                        producer,
+                        EVENTS.replace("/orders/", f"/{name}/"),
+                    )
+                )
             data = "x" * args.payload
             writer = csv.writer(output)
             writer.writerow(
                 ["arrival", "status", "sequence", "total_ms", "dispatch_lag_ms"]
+                + (["stream"] if args.streams > 1 else [])
             )
 
             def publish(i, due):
+                _, _, producer, path = streams[i % args.streams]
                 started = time.monotonic_ns()
                 try:
                     status, body = broker.call(
                         "POST",
-                        EVENTS,
+                        path,
                         {
                             "id": f"sample-{i}",
                             "type": "sample",
@@ -99,11 +112,12 @@ def run(args, output):
             expected = {}
             for result in pending:
                 row = result.result()
-                writer.writerow(row)
+                name = streams[row[0] % args.streams][0]
+                writer.writerow((*row, name) if args.streams > 1 else row)
                 arrival, status, sequence = row[:3]
                 if status == 202:
-                    assert sequence not in expected, sequence
-                    expected[sequence] = f"sample-{arrival}"
+                    assert (name, sequence) not in expected, sequence
+                    expected[name, sequence] = f"sample-{arrival}"
             if args.metrics:
                 status, metrics = broker.call("GET", "/metrics", token=admin)
                 if status != 200 or not isinstance(metrics, bytes):
@@ -125,24 +139,28 @@ def run(args, output):
         if not expected:
             raise RuntimeError("no accepted writes to reconcile")
         with broker.running():
-            consumer = grant(broker, stream["stream_id"], "consumer", admin)
-            page = min(100, 4194304 // args.payload)
-            cursor = 1
-            while True:
-                status, body = broker.call(
-                    "GET",
-                    f"{EVENTS}?from_sequence={cursor}&limit={page}",
-                    token=consumer,
-                )
-                assert status == 200, status
-                if not body["events"]:
-                    break
-                # HTTP history is timestamp-ordered. Concurrent commits can invert two timestamps.
-                for event in sorted(body["events"], key=lambda item: item["sequence"]):
-                    assert (event["partition"], event["sequence"]) == (0, cursor)
-                    assert event["id"] == expected.pop(cursor, None), cursor
-                    assert event["payload"] == {"data": data}, cursor
-                    cursor += 1
+            matched = len(expected)
+            for name, stream_id, _, path in streams:
+                consumer = grant(broker, stream_id, "consumer", admin, name)
+                page = min(100, 4194304 // args.payload)
+                cursor = 1
+                while True:
+                    status, body = broker.call(
+                        "GET",
+                        f"{path}?from_sequence={cursor}&limit={page}",
+                        token=consumer,
+                    )
+                    assert status == 200, status
+                    if not body["events"]:
+                        break
+                    # HTTP history is timestamp-ordered. Concurrent commits can invert two timestamps.
+                    for event in sorted(
+                        body["events"], key=lambda item: item["sequence"]
+                    ):
+                        assert (event["partition"], event["sequence"]) == (0, cursor)
+                        assert event["id"] == expected.pop((name, cursor), None), cursor
+                        assert event["payload"] == {"data": data}, cursor
+                        cursor += 1
             assert not expected, len(expected)
             if args.verify_audit:
                 status, report = broker.call(
@@ -153,13 +171,13 @@ def run(args, output):
                     or not report["valid"]
                     # A killed process loses background entries still in memory.
                     or args.audit == "required"
-                    and report["entries_checked"] < cursor - 1
+                    and report["entries_checked"] < matched
                 ):
                     raise RuntimeError(
                         "incomplete or invalid audit chain after restart"
                     )
                 print("audit entries checked", report["entries_checked"])
-            print(args.profile, cursor - 1, "receipts matched after restart")
+            print(args.profile, matched, "receipts matched after restart")
 
 
 if __name__ == "__main__":
@@ -179,6 +197,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--rate", type=int, default=120, help="Scheduled requests per second"
     )
+    parser.add_argument("--streams", type=int, default=1, choices=range(1, 33))
     parser.add_argument("--count", type=int, default=7200)
     parser.add_argument(
         "--writers",

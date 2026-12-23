@@ -22,6 +22,7 @@ pub mod mandate;
 pub mod privacy;
 pub mod provenance;
 pub mod rbac;
+pub mod replicated;
 pub mod sandbox;
 pub mod sealed_store;
 pub mod store;
@@ -49,7 +50,7 @@ pub use identity::{
     PrincipalKind, principal_from_mtls_subject, stamp_verified_sender, strip_forged_identity,
 };
 pub use ingest::IngestError;
-pub use manager::{SchemaPiiLookup, SecurityManager, Session};
+pub use manager::{SECURITY_KIND, SchemaPiiLookup, SecurityManager, Session};
 pub use mandate::{
     CommerceAgreement, CommerceMandate, EvidenceBundle, verify_agreement_against_mandate,
     verify_mandate,
@@ -68,6 +69,7 @@ pub use provenance::{
 pub use rbac::{
     AclRule, Action, AuthzRequest, Effect, RbacEngine, filter_event_type, matches_glob,
 };
+pub use replicated::{Edit, Refresh, ReplicatedStore};
 pub use sandbox::{
     ParamPredicate, PredicateAction, PredicateOp, ToolDecision, ToolEvaluationRequest,
     ToolSandboxEngine, ToolSandboxPolicy,

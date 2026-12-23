@@ -26,6 +26,8 @@ curl -X POST localhost:8080/admin/v1/actions/default/refund-order-1042/finish \
 | `execute` | You hold the action | Run it, then call `finish` |
 | `wait` | Someone else is running it | Ask again later |
 | `use_result` | It happened | Use `action.result` |
+| `await_votes` | Others must approve it first | Ask again later |
+| `rejected` | Someone voted against it | Do not run it |
 | `check` | Its executor never reported | Look in the external system, then call `resolve` |
 
 An action becomes uncertain when `lease_seconds` (60 by default) pass without a
@@ -40,6 +42,35 @@ curl -X POST localhost:8080/admin/v1/actions/default/refund-order-1042/resolve \
 
 With `"happened": false`, the next request may execute it.
 
+## Votes before an action
+
+An agent that was tricked by a prompt can ask for a refund like any other. For
+such tools, let someone else look first. The operator sets how many approvals a
+tool needs when the broker starts:
+
+```sh
+export CHASKI_ACTION_APPROVALS='payments.*=2,email.send=1'
+```
+
+A request can also ask for more with `"approvals": 1`, never for fewer. The first
+request then answers `await_votes`. Voters see the tool and its arguments with
+`GET /admin/v1/actions/default?status=pending`:
+
+```sh
+curl -X POST localhost:8080/admin/v1/actions/default/refund-order-1042/vote \
+  -H "authorization: Bearer $VOTER_TOKEN" -H 'content-type: application/json' \
+  -d '{"approve": true, "reason": "matches the order"}'
+```
+
+After enough approvals, the same `begin` request answers `execute`.
+
+- One vote against the action rejects it.
+- Nobody votes on their own request, votes twice, or counts as an approver of
+  what they execute. Votes therefore need authentication: without it all callers
+  are the same person.
+- Votes and approvals lapse after a day (`approval_seconds`).
+- The arguments are stored while there is a vote, so keep secrets out of them.
+
 ## Rules
 
 - Use one `action_id` per business action and the same one in every retry.
@@ -52,14 +83,14 @@ With `"happened": false`, the next request may execute it.
   `action_id`. An expired action then runs again without a check.
 - Finished actions are kept for 30 days (`retention_seconds`). After that, the
   same ID counts as new. Uncertain actions are kept until settled.
-- Arguments are stored only as a hash. Results are stored as sent, up to
+- Without a vote, arguments are stored only as a hash. Results are stored as sent, up to
   64 KiB, so leave personal data out of them.
 
 ## Permissions
 
 With enforcement on, policies treat a request as publishing to the stream
 `_actions`, with the tool as the event type. Settling uses the event type
-`action.resolved`. To leave that decision to people, deny it to agents:
+`action.resolved`, and voting uses `action.vote`. To leave either decision to people, deny it to agents:
 
 ```json
 {"rule": {"id": "humans-settle", "effect": "deny", "subjects": ["agent:*"],
@@ -69,10 +100,11 @@ With enforcement on, policies treat a request as publishing to the stream
 
 ## Limits
 
-The ledger cannot stop an agent that acts without asking. It belongs to one
-broker and is not replicated: in a cluster, send all requests for a namespace to
-the same node. Each change waits for one disk sync.
+The ledger cannot stop an agent that acts without asking. Each change waits for
+one disk sync. In a cluster it waits for a majority, and only the leader takes
+changes: other members answer 503. A member that lags behind can show an older
+state when you read from it.
 
-MCP clients use `chaski_action_begin`, `chaski_action_finish` and
-`chaski_action_resolve`. The Python client has `begin_action`, `finish_action`
-and `resolve_action`.
+MCP clients use `chaski_action_begin`, `chaski_action_finish`,
+`chaski_action_resolve` and `chaski_action_vote`. The Python client has
+`begin_action`, `finish_action`, `resolve_action` and `vote_action`.

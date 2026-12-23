@@ -1,0 +1,264 @@
+//! Keys, rules and grants changed through the leader hold on every member and after a failover.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use chaski_log::RaftRole;
+use chaski_server::{ClusterConfig, RunningServer, ServerConfig, spawn_quorum_server};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+async fn leader(servers: &[Option<RunningServer>]) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for (i, server) in servers.iter().enumerate() {
+            let Some(server) = server else { continue };
+            if server.raft_node.status().await.role == RaftRole::Leader {
+                return i;
+            }
+        }
+        assert!(Instant::now() < deadline, "no leader elected on its own");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Sends an administrative change to the leader, following it while the cluster settles.
+async fn change(
+    http: &reqwest::Client,
+    servers: &[Option<RunningServer>],
+    token: Option<&str>,
+    method: reqwest::Method,
+    path: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let at = servers[leader(servers).await].as_ref().unwrap().http_addr;
+        let mut request = http
+            .request(method.clone(), format!("http://{at}{path}"))
+            .json(body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap_or(Value::Null);
+        if status != 503 || Instant::now() >= deadline {
+            return (status, body);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until every running member answers `path` with `expected` for `token`.
+async fn everywhere(
+    http: &reqwest::Client,
+    servers: &[Option<RunningServer>],
+    token: Option<&str>,
+    path: &str,
+    expected: u16,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    for server in servers.iter().flatten() {
+        loop {
+            let mut request = http.get(format!("http://{}{path}", server.http_addr));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let status = request.send().await.unwrap().status().as_u16();
+            if status == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{path} answers {status} instead of {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
+    use reqwest::Method;
+
+    let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
+    let mut shutdown = Vec::new();
+    let mut servers = Vec::new();
+    for (i, dir) in dirs.iter().enumerate() {
+        let id = u64::try_from(i).unwrap() + 1;
+        let peers: BTreeMap<u64, String> = (1..=3)
+            .filter(|p| *p != id)
+            .map(|p| (p, String::new()))
+            .collect();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        shutdown.push(Some(tx));
+        servers.push(Some(
+            spawn_quorum_server(
+                ServerConfig {
+                    data_dir: dir.path().to_path_buf(),
+                    grpc_addr: "127.0.0.1:0".parse().unwrap(),
+                    http_addr: "127.0.0.1:0".parse().unwrap(),
+                },
+                ClusterConfig {
+                    node_id: id,
+                    peers,
+                    auto_elect_standalone: false,
+                    auto_elect: true,
+                    shared_secret: Some("permission-replication-secret-2026".to_owned()),
+                },
+                async move {
+                    let _ = rx.await;
+                },
+            )
+            .await
+            .unwrap(),
+        ));
+    }
+    let urls: Vec<String> = servers
+        .iter()
+        .flatten()
+        .map(|s| format!("http://{}", s.http_addr))
+        .collect();
+    for (i, server) in servers.iter().flatten().enumerate() {
+        let transport = server.raft_transport.as_ref().unwrap();
+        for (j, url) in urls.iter().enumerate() {
+            if i != j {
+                transport.set_peer(u64::try_from(j).unwrap() + 1, url).await;
+            }
+        }
+    }
+    let http = reqwest::Client::new();
+    let keys = "/admin/v1/auth/keys";
+    let key = |subject: &str, kind: &str, namespace: &str, role: &str| json!({ "subject": subject, "kind": kind, "namespaces": [namespace], "roles": [role] });
+
+    // Issue keys, then turn enforcement on. Every member follows.
+    let (status, admin) = change(
+        &http,
+        &servers,
+        None,
+        Method::POST,
+        keys,
+        &key("human:root", "human", "*", "admin"),
+    )
+    .await;
+    assert_eq!(status, 201, "{admin}");
+    let admin = admin["token"].as_str().unwrap().to_owned();
+    let (status, agent) = change(
+        &http,
+        &servers,
+        None,
+        Method::POST,
+        keys,
+        &key("agent:red", "agent", "red", "agent"),
+    )
+    .await;
+    assert_eq!(status, 201, "{agent}");
+    let agent_id = agent["key_id"]
+        .as_str()
+        .or_else(|| agent["record"]["key_id"].as_str())
+        .unwrap()
+        .to_owned();
+    let agent = agent["token"].as_str().unwrap().to_owned();
+    let (status, body) = change(
+        &http,
+        &servers,
+        Some(&admin),
+        Method::POST,
+        "/admin/v1/auth/enforce",
+        &json!({ "enforce": true }),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    everywhere(&http, &servers, None, keys, 401).await;
+    everywhere(&http, &servers, Some(&admin), keys, 200).await;
+    everywhere(&http, &servers, Some(&agent), keys, 403).await;
+
+    // A member that is not the leader refuses the change instead of keeping it to itself.
+    let follower = (leader(&servers).await + 1) % 3;
+    let response = http
+        .post(format!("{}{keys}", urls[follower]))
+        .bearer_auth(&admin)
+        .json(&key("agent:lost", "agent", "red", "agent"))
+        .send()
+        .await
+        .unwrap();
+    assert!([201, 503].contains(&response.status().as_u16()));
+
+    // Two simultaneous changes both hold.
+    let one = key("agent:one", "agent", "red", "agent");
+    let two = key("agent:two", "agent", "red", "agent");
+    let (one, two) = tokio::join!(
+        change(&http, &servers, Some(&admin), Method::POST, keys, &one),
+        change(&http, &servers, Some(&admin), Method::POST, keys, &two),
+    );
+    assert_eq!((one.0, two.0), (201, 201));
+    for token in [&one.1["token"], &two.1["token"]] {
+        everywhere(&http, &servers, token.as_str(), keys, 403).await;
+    }
+
+    // An action that was handed out before the failover is not handed out again after it.
+    let actions = "/admin/v1/actions/red";
+    let refund =
+        json!({ "action_id": "refund-1", "tool": "payments.refund", "lease_seconds": 600 });
+    let token = one.1["token"].as_str();
+    let begun = change(&http, &servers, token, Method::POST, actions, &refund).await;
+    assert_eq!(begun.1["decision"], "execute", "{}", begun.1);
+    let guarded = json!({ "action_id": "refund-2", "tool": "payments.refund", "approvals": 1 });
+    let asked = change(&http, &servers, token, Method::POST, actions, &guarded).await;
+    assert_eq!(asked.1["decision"], "await_votes", "{}", asked.1);
+
+    // A revocation survives the loss of the leader that accepted it.
+    let (status, _) = change(
+        &http,
+        &servers,
+        Some(&admin),
+        Method::DELETE,
+        &format!("{keys}/{agent_id}"),
+        &Value::Null,
+    )
+    .await;
+    assert!((200..300).contains(&status));
+    let lost = leader(&servers).await;
+    let _ = shutdown[lost].take().unwrap().send(());
+    let _ = servers[lost].take().unwrap().handle.await;
+    leader(&servers).await;
+    everywhere(&http, &servers, Some(&agent), keys, 401).await;
+    everywhere(&http, &servers, one.1["token"].as_str(), keys, 403).await;
+    everywhere(&http, &servers, None, keys, 401).await;
+    let voter = two.1["token"].as_str();
+    let again = change(&http, &servers, voter, Method::POST, actions, &refund).await;
+    assert_eq!(again.1["decision"], "wait", "{}", again.1);
+    let vote = format!("{actions}/refund-2/vote");
+    let approve = json!({ "approve": true });
+    let own = change(&http, &servers, token, Method::POST, &vote, &approve).await;
+    assert_eq!(own.0, 409);
+    let approved = change(&http, &servers, voter, Method::POST, &vote, &approve).await;
+    assert_eq!(approved.1["status"], "approved", "{}", approved.1);
+    let run = change(&http, &servers, token, Method::POST, actions, &guarded).await;
+    assert_eq!(run.1["decision"], "execute", "{}", run.1);
+    let (status, body) = change(
+        &http,
+        &servers,
+        Some(&admin),
+        Method::POST,
+        keys,
+        &key("agent:late", "agent", "red", "agent"),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    // The new leader continued the audit chain of the old one.
+    let at = servers[leader(&servers).await].as_ref().unwrap();
+    let report = at.security.verify_audit_chain().await.unwrap();
+    assert!(report.valid && report.entries_checked > 0, "{report:?}");
+
+    for tx in shutdown.into_iter().flatten() {
+        let _ = tx.send(());
+    }
+    for server in servers.into_iter().flatten() {
+        let _ = server.handle.await;
+    }
+}

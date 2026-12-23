@@ -280,7 +280,10 @@ impl Broker {
     ///
     /// A new leader first applies what was acknowledged before its term. The wait is short; a
     /// node that is not the leader, or that stays unready, answers a retryable `NotLeader`.
-    pub(super) async fn ready_leader(&self) -> BrokerResult<()> {
+    ///
+    /// # Errors
+    /// Returns [`LogError::NotLeader`] as described. A standalone broker is always ready.
+    pub async fn ready_leader(&self) -> BrokerResult<()> {
         let Some(node) = self.raft() else {
             return Ok(());
         };

@@ -932,7 +932,7 @@ impl Broker {
                 .append_publish(&id, partition, meta.config.fsync_policy, record)
                 .await?;
             self.commits
-                .publish(
+                .publish_for(
                     &id,
                     &message_id,
                     &chaski_log::IdempotencyRecord {
@@ -942,7 +942,7 @@ impl Broker {
                         payload_sha256,
                     },
                     // A standalone log can rebuild the receipt, so only the event needs a sync.
-                    false,
+                    Some(&meta.stream_id),
                 )
                 .await?;
             self.notify_stream(&id).await;
@@ -1091,7 +1091,12 @@ impl Broker {
                 payload_sha256,
             };
             self.commits
-                .publish(&id, &item.id, &settled, self.raft().is_some())
+                .publish_for(
+                    &id,
+                    &item.id,
+                    &settled,
+                    self.raft().is_none().then_some(meta.stream_id.as_str()),
+                )
                 .await?;
             self.meta.finish_delayed(&key)?;
             self.notify_stream(&id).await;

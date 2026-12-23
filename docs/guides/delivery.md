@@ -111,7 +111,9 @@ Os testes cobrem colisões de agendamento, publicações concorrentes, ACK fora 
 
 ## Recuperar recibos após reiniciar um nó independente
 
-Na primeira abertura após a atualização, reserve tempo para ler os segmentos retidos. O broker sincroniza os arquivos recuperados antes de confirmar os recibos no banco de metadados. A posição antiga em `settled_v1` podia avançar sobre lacunas. Por isso o broker inicia uma nova referência em `settled_v2`. Lotes atrasados não fazem essa posição recuar. Se uma sequência faltar, o avanço para nessa lacuna até uma conferência posterior. Uma recuperação que confirme o truncamento do log pode reduzir a posição.
+Na primeira abertura após a atualização, reserve tempo para ler os segmentos retidos. O broker sincroniza os arquivos recuperados antes de confirmar os recibos no banco de metadados. A posição antiga em `settled_v1` podia avançar sobre lacunas. Por isso o broker inicia uma nova referência em `settled_v2`. Lotes atrasados não fazem essa posição recuar. Se faltar uma sequência, as confirmações posteriores aguardam a lacuna ser preenchida, inclusive entre lotes. Se o limite de espera em memória for ultrapassado, a recuperação volta a conferir o log. Uma recuperação que confirme o truncamento do log pode reduzir a posição.
+
+Excluir e recriar um stream com o mesmo nome gera outro `stream_id`. O broker confere esse identificador antes de gravar ou consolidar recibos pendentes. Um lote atrasado da criação anterior não pode confirmar uma sequência do novo stream. Pare os produtores antes de substituir o stream e renove as credenciais para o novo identificador.
 
 Cada partição aberta mantém um descritor adicional para sincronização em segundo plano. Confira o limite de arquivos abertos do processo antes de ampliar o número de partições. Cancelar a espera por um flush em andamento permite que a tarefa de sincronização termine enquanto o runtime estiver ativo.
 

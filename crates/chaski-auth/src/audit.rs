@@ -340,7 +340,7 @@ impl AuditChain {
         }
         let mut cfg = StreamConfig::new("default", SECURITY_AUDIT_STREAM);
         cfg.schemaless = true;
-        match self.broker.create_stream(cfg) {
+        match self.broker.create_stream_replicated(cfg).await {
             Ok(_) | Err(BrokerError::StreamAlreadyExists { .. }) => {}
             Err(err) => return Err(err.into()),
         }
@@ -507,6 +507,14 @@ impl AuditChain {
         state: Option<ChainState>,
         batch: &mut [Pending],
     ) -> AuthResult<ChainState> {
+        // Another member may have extended the chain while this node was not the leader.
+        self.broker.ready_leader().await?;
+        let state = match state {
+            Some(tip) if self.broker.raft().is_some() => {
+                (self.end_sequence().await? + 1 == tip.next_seq).then_some(tip)
+            }
+            state => state,
+        };
         let mut tip = match state {
             Some(tip) => tip,
             None => self.recover_tip().await?,

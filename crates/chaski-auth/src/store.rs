@@ -11,12 +11,14 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::replicated::ReplicatedStore;
 
 const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("security_kv");
 
@@ -24,6 +26,7 @@ const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("secu
 pub struct SecurityStore {
     db: Arc<Database>,
     fail_writes: AtomicBool,
+    replication: OnceLock<Arc<ReplicatedStore>>,
 }
 
 impl std::fmt::Debug for SecurityStore {
@@ -53,6 +56,7 @@ impl SecurityStore {
         Ok(Self {
             db: Arc::new(db),
             fail_writes: AtomicBool::new(false),
+            replication: OnceLock::new(),
         })
     }
 
@@ -60,6 +64,29 @@ impl SecurityStore {
     #[doc(hidden)]
     pub fn set_fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::Release);
+    }
+
+    /// Sends changes of the replicated sections through a cluster from now on.
+    pub(crate) fn replicate_through(&self, cluster: Arc<ReplicatedStore>) {
+        let _ = self.replication.set(cluster);
+    }
+
+    pub(crate) fn replication(&self) -> Option<&Arc<ReplicatedStore>> {
+        self.replication.get()
+    }
+
+    /// Writes several values in one transaction.
+    pub(crate) fn write_all(&self, values: &[(&str, &[u8])]) -> Result<(), String> {
+        let write_txn = self.begin_write()?;
+        {
+            let mut table = write_txn
+                .open_table(SECURITY_KV)
+                .map_err(|e| e.to_string())?;
+            for (key, value) in values {
+                table.insert(*key, *value).map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())
     }
 
     fn begin_write(&self) -> Result<redb::WriteTransaction, String> {

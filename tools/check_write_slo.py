@@ -15,7 +15,7 @@ def score(rows, expected, deadline_ms, required):
     ):
         raise ValueError("invalid SLO parameters")
     arrivals = set()
-    sequences = set()
+    sequences = {}
     refused = 0
     on_time = set()
     times = []
@@ -35,9 +35,13 @@ def score(rows, expected, deadline_ms, required):
         arrivals.add(i)
         dispatch.append(lag)
         if status == 202:
-            if seq in sequences or seq < 1:
+            stream = row.get("stream", "orders")
+            if not stream:
+                raise ValueError("missing stream")
+            seen = sequences.setdefault(stream, set())
+            if seq in seen or seq < 1:
                 raise ValueError("invalid producer sequence")
-            sequences.add(seq)
+            seen.add(seq)
             times.append(elapsed)
             calls.append(elapsed - lag)
             if elapsed <= deadline_ms:
@@ -46,7 +50,9 @@ def score(rows, expected, deadline_ms, required):
             raise ValueError("failed request with success sequence")
         elif status == 429:
             refused += 1
-    if len(arrivals) != expected or max(sequences, default=0) != len(sequences):
+    if len(arrivals) != expected or any(
+        max(seen) != len(seen) for seen in sequences.values()
+    ):
         raise ValueError("incomplete trace or gap in accepted sequences")
 
     timely = len(on_time)
