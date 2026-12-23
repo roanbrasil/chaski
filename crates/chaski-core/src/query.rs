@@ -134,6 +134,11 @@ pub struct QueriedEvent {
     pub correlation_id: String,
     /// Event timestamp in nanoseconds.
     pub time_ns: i64,
+    /// Immutable schema registry ID recorded when this event was published (`0` if schemaless).
+    /// Allows MCP and HTTP replay consumers to decode historical events against their original
+    /// schema via `GET /schemas/ids/{id}` instead of assuming the latest registered version.
+    #[serde(default)]
+    pub schema_id: u32,
     /// Parsed JSON payload (or UTF-8 string fallback).
     pub payload: Value,
 }
@@ -237,6 +242,7 @@ pub async fn query_stream(
                 task_id: ev.task_id,
                 correlation_id: ev.correlation_id,
                 time_ns: ev.time_ns,
+                schema_id: ev.schema_id,
                 payload,
             });
         }
@@ -299,5 +305,53 @@ fn value_to_bucket_key(v: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Null => "<null>".to_owned(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use chaski_log::StreamConfig;
+    use chaski_proto::v1::CloudEventEnvelope;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn query_stream_preserves_original_schema_id_per_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let broker = Broker::open(dir.path())?;
+        let mut cfg = StreamConfig::new("default", "orders");
+        cfg.schemaless = true;
+        broker.create_stream(cfg)?;
+
+        for (id, schema_id, payload) in [
+            ("ev-v1", 1_u32, r#"{"total":10}"#),
+            ("ev-v2", 2_u32, r#"{"total":10,"currency":"CAD"}"#),
+        ] {
+            broker
+                .publish(
+                    "default",
+                    "orders",
+                    CloudEventEnvelope {
+                        id: id.to_owned(),
+                        source: "test".to_owned(),
+                        event_type: "order.created".to_owned(),
+                        datacontenttype: "application/json".to_owned(),
+                        schema_id,
+                        payload: Bytes::from_static(payload.as_bytes()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+
+        let res = query_stream(&broker, "default", "orders", &StreamQuery::default()).await?;
+        assert_eq!(res.events.len(), 2);
+        assert_eq!(res.events[0].id, "ev-v1");
+        assert_eq!(res.events[0].schema_id, 1);
+        assert_eq!(res.events[1].id, "ev-v2");
+        assert_eq!(res.events[1].schema_id, 2);
+        Ok(())
     }
 }

@@ -466,7 +466,7 @@ impl McpGateway {
             ),
             make_tool(
                 "chaski_query_stream",
-                "Query events in a Chaski stream using envelope filters, dotted JSON payload predicates, and optional group_by aggregations.",
+                "Query events in a Chaski stream using envelope filters, dotted JSON payload predicates, and optional group_by aggregations. Each returned event includes its immutable original schema_id (0 if schemaless) for replay decoding via GET /schemas/ids/{id}.",
                 json!({
                     "type": "object",
                     "required": ["stream"],
