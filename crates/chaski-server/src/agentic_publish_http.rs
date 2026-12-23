@@ -8,6 +8,7 @@
 //! 4. **Runtime Semantic Contract Drift** ([`SemanticDriftDetector`]) — observes or blocks (`422`),
 //! 5. **Broker Persistence** ([`Broker::publish`]) — durably appends approved events (`201`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -22,6 +23,7 @@ use chaski_agents::{
 };
 use chaski_auth::SecurityManager;
 use chaski_core::Broker;
+use chaski_gateway_ai::{EventDrivenSemanticCache, KnowledgeChangeEvent, KnowledgeChangeKind};
 use chaski_proto::v1::CloudEventEnvelope;
 use chaski_schema::SemanticDriftDetector;
 use serde::Deserialize;
@@ -33,6 +35,7 @@ struct GuardedPublishState {
     storm_guard: Arc<EventStormGuard>,
     idempotency: Arc<SemanticIdempotencyEngine>,
     drift_detector: Arc<SemanticDriftDetector>,
+    semantic_cache: Arc<EventDrivenSemanticCache>,
 }
 
 /// Builds the `/v1/events/guarded-publish` router sharing the live governance engines.
@@ -42,6 +45,7 @@ pub fn build_agentic_publish_router(
     storm_guard: Arc<EventStormGuard>,
     idempotency: Arc<SemanticIdempotencyEngine>,
     drift_detector: Arc<SemanticDriftDetector>,
+    semantic_cache: Arc<EventDrivenSemanticCache>,
 ) -> Router {
     let state = GuardedPublishState {
         broker,
@@ -49,6 +53,7 @@ pub fn build_agentic_publish_router(
         storm_guard,
         idempotency,
         drift_detector,
+        semantic_cache,
     };
 
     Router::new()
@@ -88,6 +93,17 @@ struct GuardedPublishRequest {
     drift_subject: Option<String>,
     #[serde(default)]
     block_on_drift: bool,
+    /// Optional automatic CDC cache-invalidation kind (`entity_created`, `entity_updated`,
+    /// `entity_deleted`, `policy_changed`). When set alongside `entity_id`, publishing triggers
+    /// `EventDrivenSemanticCache::on_knowledge_event` automatically.
+    #[serde(default)]
+    cdc_kind: Option<KnowledgeChangeKind>,
+    #[serde(default)]
+    changed_fields: HashSet<String>,
+    #[serde(default)]
+    topic_tags: HashSet<String>,
+    #[serde(default)]
+    geo_point: Option<(f64, f64)>,
     payload: serde_json::Value,
 }
 
@@ -255,19 +271,44 @@ async fn guarded_publish(
     };
 
     match state.broker.publish(&req.namespace, &req.stream, env).await {
-        Ok(ack) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "published": true,
-                "event_id": ack.message_id,
-                "partition": ack.partition,
-                "sequence": ack.sequence,
-                "storm_verdict": storm_verdict,
-                "idempotency": idempotency_eval,
-                "drift_report": drift_report,
-            })),
-        )
-            .into_response(),
+        Ok(ack) => {
+            // 6. Automatic CDC -> EventDrivenSemanticCache invalidation when cdc_kind + entity_id are set.
+            let cache_invalidation =
+                if let (Some(kind), Some(entity_id)) = (req.cdc_kind, req.entity_id.as_ref()) {
+                    let event = KnowledgeChangeEvent {
+                        event_id: ack.message_id.clone(),
+                        namespace: req.namespace.clone(),
+                        kind,
+                        entity_id: entity_id.clone(),
+                        changed_fields: req.changed_fields,
+                        topic_tags: req.topic_tags,
+                        geo_point: req.geo_point,
+                        event_embedding: if req.intent_embedding.is_empty() {
+                            None
+                        } else {
+                            Some(req.intent_embedding)
+                        },
+                    };
+                    Some(state.semantic_cache.on_knowledge_event(&event).await)
+                } else {
+                    None
+                };
+
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "published": true,
+                    "event_id": ack.message_id,
+                    "partition": ack.partition,
+                    "sequence": ack.sequence,
+                    "storm_verdict": storm_verdict,
+                    "idempotency": idempotency_eval,
+                    "drift_report": drift_report,
+                    "cache_invalidation": cache_invalidation,
+                })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({

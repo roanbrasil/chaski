@@ -180,8 +180,28 @@ pub struct DecisionEvidenceRecord {
     pub invalidation_epoch: u64,
 }
 
+/// Optional grey-zone predicate and multi-agent causal consistency constraints for cache lookup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LookupOptions {
+    /// Causal fence (TRACE 2026 / MVCC): reject cached entries inserted before this epoch.
+    #[serde(default)]
+    pub min_causal_epoch: Option<u64>,
+    /// Multi-agent vector-clock fence: `entity_id -> min_observed_version`. Any cached entry
+    /// depending on an entity whose version at insert time is older than the caller's observed
+    /// version is rejected as a stale read.
+    #[serde(default)]
+    pub observed_entity_versions: HashMap<String, u64>,
+    /// Grey-zone verification (Krites / vCache): required topic tags when similarity falls in
+    /// `[grey_zone_threshold, similarity_threshold)`.
+    #[serde(default)]
+    pub required_topic_tags: HashSet<String>,
+    /// Grey-zone verification: required entity IDs when similarity falls in the grey zone.
+    #[serde(default)]
+    pub required_entities: HashSet<String>,
+}
+
 /// Aggregate operational & research metrics for event-driven semantic cache invalidation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SemanticInvalidationStats {
     /// Active cached entries.
     pub active_entries: usize,
@@ -199,15 +219,26 @@ pub struct SemanticInvalidationStats {
     pub tokens_saved: u64,
     /// Monotonic invalidation epoch.
     pub invalidation_epoch: u64,
+    /// Hits rescued from the similarity grey zone via deterministic predicate verification.
+    pub grey_zone_verified_hits: u64,
+    /// Grey-zone candidates rejected because predicates did not match.
+    pub grey_zone_rejections: u64,
+    /// Stale reads blocked by multi-agent causal epoch / vector-clock fences.
+    pub causal_fence_rejections: u64,
+    /// Current online-adapted cosine similarity threshold.
+    pub current_similarity_threshold: f32,
 }
 
-/// Event-driven semantic cache supporting explicit + implicit (spatial & semantic) invalidation
-/// and evidence-audited decision replay.
+/// Event-driven semantic cache supporting explicit + implicit (spatial & semantic) invalidation,
+/// grey-zone verification, online threshold adaptation, and multi-agent causal consistency.
 #[derive(Debug)]
 pub struct EventDrivenSemanticCache {
     entries: RwLock<HashMap<String, GroundedCacheEntry>>,
+    entry_entity_versions: RwLock<HashMap<String, HashMap<String, u64>>>,
+    entity_versions: RwLock<HashMap<(String, String), u64>>,
     decision_log: RwLock<Vec<DecisionEvidenceRecord>>,
-    similarity_threshold: f32,
+    similarity_threshold: RwLock<f32>,
+    grey_zone_threshold: f32,
     implicit_impact_threshold: f32,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -216,6 +247,9 @@ pub struct EventDrivenSemanticCache {
     events_ignored: AtomicU64,
     tokens_saved: AtomicU64,
     invalidation_epoch: AtomicU64,
+    grey_zone_verified_hits: AtomicU64,
+    grey_zone_rejections: AtomicU64,
+    causal_fence_rejections: AtomicU64,
 }
 
 impl Default for EventDrivenSemanticCache {
@@ -229,10 +263,14 @@ impl EventDrivenSemanticCache {
     /// `implicit_impact_threshold` (delta) for semantic event impact estimation.
     #[must_use]
     pub fn new(similarity_threshold: f32, implicit_impact_threshold: f32) -> Self {
+        let clamped_sim = similarity_threshold.clamp(0.0, 1.0);
         Self {
             entries: RwLock::new(HashMap::new()),
+            entry_entity_versions: RwLock::new(HashMap::new()),
+            entity_versions: RwLock::new(HashMap::new()),
             decision_log: RwLock::new(Vec::new()),
-            similarity_threshold: similarity_threshold.clamp(0.0, 1.0),
+            similarity_threshold: RwLock::new(clamped_sim),
+            grey_zone_threshold: (clamped_sim - 0.10).max(0.50),
             implicit_impact_threshold: implicit_impact_threshold.clamp(0.0, 1.0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -241,6 +279,9 @@ impl EventDrivenSemanticCache {
             events_ignored: AtomicU64::new(0),
             tokens_saved: AtomicU64::new(0),
             invalidation_epoch: AtomicU64::new(1),
+            grey_zone_verified_hits: AtomicU64::new(0),
+            grey_zone_rejections: AtomicU64::new(0),
+            causal_fence_rejections: AtomicU64::new(0),
         }
     }
 
@@ -256,13 +297,51 @@ impl EventDrivenSemanticCache {
         out
     }
 
-    /// Stores a grounded decision entry in the cache.
+    /// Stores a grounded decision entry in the cache, snapshotting the current causal vector
+    /// clock versions of all referenced `entity_deps`.
     pub async fn insert(&self, mut entry: GroundedCacheEntry) {
         entry.inserted_epoch = self.invalidation_epoch.load(Ordering::Acquire);
-        self.entries
+        let versions_snapshot = {
+            let vguard = self.entity_versions.read().await;
+            let mut snap = HashMap::with_capacity(entry.entity_deps.len());
+            for eid in &entry.entity_deps {
+                let ver = vguard
+                    .get(&(entry.namespace.clone(), eid.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                snap.insert(eid.clone(), ver);
+            }
+            snap
+        };
+        let entry_id = entry.entry_id.clone();
+        self.entries.write().await.insert(entry_id.clone(), entry);
+        self.entry_entity_versions
             .write()
             .await
-            .insert(entry.entry_id.clone(), entry);
+            .insert(entry_id, versions_snapshot);
+    }
+
+    /// Returns the current causal version of `(namespace, entity_id)` in the multi-agent
+    /// vector clock.
+    pub async fn entity_version(&self, namespace: &str, entity_id: &str) -> u64 {
+        self.entity_versions
+            .read()
+            .await
+            .get(&(namespace.to_owned(), entity_id.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Online threshold adaptation (INFOCOM 2025): adjusts `similarity_threshold` based on
+    /// observed cache-hit correctness to minimize `J = C_r N_r + C_e N_e + C_m`.
+    pub async fn report_feedback(&self, hit_was_correct: bool) -> f32 {
+        let mut thresh = self.similarity_threshold.write().await;
+        if hit_was_correct {
+            *thresh = (*thresh - 0.005).max(0.80);
+        } else {
+            *thresh = (*thresh + 0.02).min(0.98);
+        }
+        *thresh
     }
 
     /// Looks up the highest-similarity valid cached decision in `namespace` and records a
@@ -273,19 +352,79 @@ impl EventDrivenSemanticCache {
         query: &str,
         query_embedding: &[f32],
     ) -> Option<(GroundedCacheEntry, f32)> {
+        self.lookup_with_options(namespace, query, query_embedding, &LookupOptions::default())
+            .await
+    }
+
+    /// Looks up a cached decision enforcing multi-agent causal fences (`min_causal_epoch`,
+    /// `observed_entity_versions`) and grey-zone predicate verification (Krites / vCache).
+    pub async fn lookup_with_options(
+        &self,
+        namespace: &str,
+        query: &str,
+        query_embedding: &[f32],
+        opts: &LookupOptions,
+    ) -> Option<(GroundedCacheEntry, f32)> {
         let query_sha256 = Self::hash_query(query);
         let epoch = self.invalidation_epoch.load(Ordering::Acquire);
+        let sim_threshold = *self.similarity_threshold.read().await;
+
         let best = {
             let guard = self.entries.read().await;
+            let ver_guard = self.entry_entity_versions.read().await;
             let mut top: Option<(GroundedCacheEntry, f32)> = None;
             for entry in guard.values() {
                 if entry.namespace != namespace {
                     continue;
                 }
-                let sim = cosine_similarity(query_embedding, &entry.query_embedding);
-                if sim >= self.similarity_threshold
-                    && top.as_ref().is_none_or(|(_, best_sim)| sim > *best_sim)
+                // 1. Multi-agent causal epoch fence (TRACE 2026 / MVCC).
+                if opts
+                    .min_causal_epoch
+                    .is_some_and(|min_ep| entry.inserted_epoch < min_ep)
                 {
+                    self.causal_fence_rejections.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // 2. Multi-agent entity vector-clock fence.
+                if !opts.observed_entity_versions.is_empty() {
+                    let entry_vers = ver_guard.get(&entry.entry_id);
+                    let stale_entity = opts.observed_entity_versions.iter().any(|(eid, &obs_v)| {
+                        entry.entity_deps.contains(eid)
+                            && entry_vers.and_then(|m| m.get(eid)).copied().unwrap_or(0) < obs_v
+                    });
+                    if stale_entity {
+                        self.causal_fence_rejections.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+
+                let sim = cosine_similarity(query_embedding, &entry.query_embedding);
+                let eligible = if sim >= sim_threshold {
+                    true
+                } else if sim >= self.grey_zone_threshold
+                    && (!opts.required_topic_tags.is_empty() || !opts.required_entities.is_empty())
+                {
+                    // Grey-zone verification (Krites / vCache): require deterministic predicate match.
+                    let topics_ok = opts
+                        .required_topic_tags
+                        .iter()
+                        .all(|t| entry.topic_tags.contains(t));
+                    let entities_ok = opts
+                        .required_entities
+                        .iter()
+                        .all(|e| entry.entity_deps.contains(e));
+                    if topics_ok && entities_ok {
+                        self.grey_zone_verified_hits.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        self.grey_zone_rejections.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if eligible && top.as_ref().is_none_or(|(_, best_sim)| sim > *best_sim) {
                     top = Some((entry.clone(), sim));
                 }
             }
@@ -410,12 +549,23 @@ impl EventDrivenSemanticCache {
             }
         }
 
+        // Advance multi-agent causal vector clock for this entity.
+        {
+            let mut vguard = self.entity_versions.write().await;
+            let counter = vguard
+                .entry((event.namespace.clone(), event.entity_id.clone()))
+                .or_insert(0);
+            *counter = counter.saturating_add(1);
+        }
+
         if to_remove.is_empty() {
             self.events_ignored.fetch_add(1, Ordering::Relaxed);
         } else {
             let mut guard = self.entries.write().await;
+            let mut ver_guard = self.entry_entity_versions.write().await;
             for id in &to_remove {
                 guard.remove(id);
+                ver_guard.remove(id);
             }
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
             self.explicit_invalidations
@@ -443,6 +593,10 @@ impl EventDrivenSemanticCache {
             events_ignored: self.events_ignored.load(Ordering::Relaxed),
             tokens_saved: self.tokens_saved.load(Ordering::Relaxed),
             invalidation_epoch: self.invalidation_epoch.load(Ordering::Acquire),
+            grey_zone_verified_hits: self.grey_zone_verified_hits.load(Ordering::Relaxed),
+            grey_zone_rejections: self.grey_zone_rejections.load(Ordering::Relaxed),
+            causal_fence_rejections: self.causal_fence_rejections.load(Ordering::Relaxed),
+            current_similarity_threshold: *self.similarity_threshold.read().await,
         }
     }
 
@@ -712,5 +866,83 @@ mod tests {
             })
             .await;
         assert_eq!(r_near.implicit_invalidated, vec!["cache-yul-rk"]);
+    }
+
+    #[tokio::test]
+    async fn grey_zone_verification_online_adaptation_and_causal_vector_clock() {
+        let cache = EventDrivenSemanticCache::default();
+        cache
+            .insert(GroundedCacheEntry {
+                entry_id: "cache-causal".to_owned(),
+                namespace: "default".to_owned(),
+                query_sha256: EventDrivenSemanticCache::hash_query("hotel-a status"),
+                query_embedding: vec![1.0, 0.0, 0.0],
+                answer: json!({ "open": true }),
+                model_version: "v1".to_owned(),
+                estimated_tokens: 900,
+                entity_deps: HashSet::from(["poi:hotel-a".to_owned()]),
+                relevant_fields: HashSet::from(["status".to_owned()]),
+                topic_tags: HashSet::from(["hotel".to_owned()]),
+                spatial_scope: None,
+                spatial_radius: None,
+                evidence_ids: vec!["ev-1".to_owned()],
+                inserted_epoch: 0,
+            })
+            .await;
+
+        // 1. Grey-zone vector (~0.832, between 0.78 and 0.88):
+        //    - Fails when required_entities does NOT match
+        let rej = cache
+            .lookup_with_options(
+                "default",
+                "hotel-b status",
+                &[0.832, 0.555, 0.0],
+                &LookupOptions {
+                    required_entities: HashSet::from(["poi:hotel-b".to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(rej.is_none());
+
+        //    - Rescued when required_entities + topic match!
+        let ok = cache
+            .lookup_with_options(
+                "default",
+                "is hotel-a open?",
+                &[0.832, 0.555, 0.0],
+                &LookupOptions {
+                    required_entities: HashSet::from(["poi:hotel-a".to_owned()]),
+                    required_topic_tags: HashSet::from(["hotel".to_owned()]),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(ok.is_some());
+
+        // 2. Multi-agent causal fence: Agent A observed poi:hotel-a at version 1 while cached
+        //    entry was snapshotted at version 0 -> stale read MUST be blocked!
+        let fenced = cache
+            .lookup_with_options(
+                "default",
+                "hotel-a status",
+                &[1.0, 0.0, 0.0],
+                &LookupOptions {
+                    observed_entity_versions: HashMap::from([("poi:hotel-a".to_owned(), 1)]),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(fenced.is_none());
+
+        // 3. Online threshold adaptation raises threshold after false hit feedback.
+        let raised = cache.report_feedback(false).await;
+        assert!(raised > 0.89);
+
+        let stats = cache.stats().await;
+        assert_eq!(stats.grey_zone_verified_hits, 1);
+        assert_eq!(stats.grey_zone_rejections, 1);
+        assert_eq!(stats.causal_fence_rejections, 1);
+        assert!((stats.current_similarity_threshold - raised).abs() < 1e-5);
     }
 }

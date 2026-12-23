@@ -497,11 +497,16 @@ where
         let drift_detector = Arc::new(chaski_schema::SemanticDriftDetector::default());
         let idempotency_engine = Arc::new(chaski_agents::SemanticIdempotencyEngine::default());
         let storm_guard = Arc::new(chaski_agents::EventStormGuard::default());
+        let semantic_cache = Arc::new(chaski_gateway_ai::EventDrivenSemanticCache::default());
         let router = router
             .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
             .merge(commerce_http::build_commerce_router(Arc::clone(
                 &sec_for_task,
             )))
+            .merge(semantic_cache_http::build_semantic_cache_router(
+                Arc::clone(&semantic_cache),
+                Arc::clone(&sec_for_task),
+            ))
             .merge(semantic_drift_http::build_semantic_drift_router(
                 Arc::clone(&drift_detector),
                 Arc::clone(&sec_for_task),
@@ -525,6 +530,7 @@ where
                 storm_guard,
                 idempotency_engine,
                 drift_detector,
+                semantic_cache,
             ))
             .merge(cluster_http::build_cluster_router(
                 raft_for_task,
