@@ -89,6 +89,8 @@ pub struct PartitionLog {
     active_index: Option<(File, File)>,
     next_sequence: u64,
     dirty_since_sync: bool,
+    /// Counts unsynced appends, so a sync outside the lock knows whether it covered them all.
+    unsynced_appends: u64,
     /// The active file may hold bytes past `size_bytes` left by a failed append.
     torn: bool,
     /// Set when a sync failed. The kernel may have dropped the unsynced pages, so a later sync
@@ -107,6 +109,30 @@ enum Fault {
     /// As above, and the partial write cannot be undone at once.
     WriteAfterWithoutRollback(usize),
     Sync,
+}
+
+/// A sync of the active segment that does not hold its partition.
+#[derive(Debug)]
+pub struct PendingSync {
+    file: File,
+    appends: u64,
+    #[cfg(test)]
+    fail: bool,
+}
+
+impl PendingSync {
+    /// Waits for the disk.
+    ///
+    /// # Errors
+    /// Returns the sync error.
+    pub fn run(&self) -> std::io::Result<()> {
+        let _timer = crate::timing::FSYNC.start();
+        #[cfg(test)]
+        if self.fail {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        self.file.sync_data()
+    }
 }
 
 impl PartitionLog {
@@ -169,6 +195,7 @@ impl PartitionLog {
             active_index,
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
+            unsynced_appends: 0,
             torn: false,
             fenced: false,
             #[cfg(test)]
@@ -253,7 +280,10 @@ impl PartitionLog {
                     return Err(err);
                 }
             }
-            FsyncPolicy::Interval { .. } | FsyncPolicy::Os => self.dirty_since_sync = true,
+            FsyncPolicy::Interval { .. } | FsyncPolicy::Os => {
+                self.dirty_since_sync = true;
+                self.unsynced_appends = self.unsynced_appends.wrapping_add(1);
+            }
         }
 
         let seg = self
@@ -411,6 +441,53 @@ impl PartitionLog {
             self.sync_active()?;
         }
         Ok(())
+    }
+
+    /// Prepares a sync that runs without holding this partition, so appends go on meanwhile. Pass
+    /// the outcome to [`Self::finish_sync`]. Returns `None` if everything is synced.
+    ///
+    /// # Errors
+    /// Returns [`LogError::Fenced`] after an earlier failed sync, or I/O errors.
+    pub fn begin_sync(&mut self) -> LogResult<Option<PendingSync>> {
+        if self.fenced {
+            return Err(LogError::Fenced);
+        }
+        let Some(active) = self.segments.last().filter(|_| self.dirty_since_sync) else {
+            return Ok(None);
+        };
+        // A handle of its own: the kernel reports a write error once per open file, and a
+        // concurrent synced append must see it too.
+        let file = OpenOptions::new().append(true).open(&active.seg_path)?;
+        Ok(Some(PendingSync {
+            file,
+            appends: self.unsynced_appends,
+            #[cfg(test)]
+            fail: matches!(self.fault, Some(Fault::Sync)),
+        }))
+    }
+
+    /// Records the outcome of a [`PendingSync`].
+    ///
+    /// # Errors
+    /// Returns [`LogError::Fenced`] if the sync failed. The partition then refuses writes.
+    pub fn finish_sync(
+        &mut self,
+        sync: &PendingSync,
+        outcome: std::io::Result<()>,
+    ) -> LogResult<()> {
+        match outcome {
+            Ok(()) => {
+                if self.unsynced_appends == sync.appends {
+                    self.dirty_since_sync = false;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.fenced = true;
+                error!(dir = %self.dir.display(), %err, "background sync failed; partition refuses writes");
+                Err(LogError::Fenced)
+            }
+        }
     }
 
     /// Reads records starting at `from_sequence` (inclusive), bounded by `max_records` and `max_bytes`.
@@ -1341,6 +1418,40 @@ mod storage_failure_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn appends_continue_during_a_background_sync() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut log = PartitionLog::open(dir.path().join("p"), SegmentOptions::default())?;
+        assert!(log.begin_sync()?.is_none());
+        let first = log.append_batch(1, 1, FsyncPolicy::Os, &records(&["a"]))?;
+        assert_eq!(first, 1);
+        let Some(sync) = log.begin_sync()? else {
+            return Err(LogError::InvalidArgument("nothing to sync".into()));
+        };
+        log.append_batch(1, 2, FsyncPolicy::Os, &records(&["b"]))?;
+        log.finish_sync(&sync, sync.run())?;
+        // The sync may have missed "b", so the partition still needs one.
+        let Some(sync) = log.begin_sync()? else {
+            return Err(LogError::InvalidArgument("lost an unsynced append".into()));
+        };
+        log.finish_sync(&sync, sync.run())?;
+        assert!(log.begin_sync()?.is_none());
+
+        log.append_batch(1, 3, FsyncPolicy::Os, &records(&["c"]))?;
+        log.fault = Some(Fault::Sync);
+        let Some(sync) = log.begin_sync()? else {
+            return Err(LogError::InvalidArgument("nothing to sync".into()));
+        };
+        log.fault = None;
+        assert!(log.finish_sync(&sync, sync.run()).is_err());
+        assert!(
+            log.append_batch(1, 4, FsyncPolicy::Os, &records(&["no"]))
+                .is_err()
+        );
+        assert!(log.begin_sync().is_err());
         Ok(())
     }
 

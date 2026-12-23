@@ -5,6 +5,7 @@
 
 mod audit;
 pub mod batch;
+pub mod settle;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -144,6 +145,10 @@ impl MetaStore {
             let _ = write_txn
                 .open_table(DELAYED_TABLE)
                 .map_err(|e| LogError::Meta(e.to_string()))?;
+            write_txn
+                .open_table(settle::UNSETTLED)
+                .map_err(meta_error)?;
+            write_txn.open_table(settle::SETTLED).map_err(meta_error)?;
         }
         write_txn
             .commit()
@@ -193,6 +198,7 @@ impl MetaStore {
                 .insert(key.as_str(), encoded.as_str())
                 .map_err(|e| LogError::Meta(e.to_string()))?;
         }
+        settle::track(&write_txn, &config.id(), 0..config.partitions)?;
         write_txn
             .commit()
             .map_err(|e| LogError::Meta(e.to_string()))?;
@@ -266,18 +272,20 @@ impl MetaStore {
         };
         if existed {
             let prefix = format!("{key}/");
-            for definition in [IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE] {
+            for definition in [IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE, settle::UNSETTLED] {
                 write_txn
                     .open_table(definition)
                     .map_err(meta_error)?
                     .retain(|k, _| !k.starts_with(&prefix))
                     .map_err(meta_error)?;
             }
-            write_txn
-                .open_table(CURSORS_TABLE)
-                .map_err(meta_error)?
-                .retain(|k, _| !k.starts_with(&prefix))
-                .map_err(meta_error)?;
+            for definition in [CURSORS_TABLE, settle::SETTLED] {
+                write_txn
+                    .open_table(definition)
+                    .map_err(meta_error)?
+                    .retain(|k, _| !k.starts_with(&prefix))
+                    .map_err(meta_error)?;
+            }
             // Schedules are sorted by time, including legacy keys.
             write_txn
                 .open_table(DELAYED_TABLE)
@@ -312,6 +320,7 @@ impl MetaStore {
             if partitions <= stream.config.partitions {
                 return Ok(false);
             }
+            settle::track(&tx, id, stream.config.partitions..partitions)?;
             stream.config.partitions = partitions;
             streams
                 .insert(key.as_str(), serde_json::to_string(&stream)?.as_str())

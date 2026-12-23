@@ -221,6 +221,33 @@ The stream configuration still reports the configured policy. Interval and
 OS modes alone do not guarantee durable acknowledgements. A local segment
 sync does not prove remote replication or the completion of a tool call.
 
+### Durability levels
+
+The default is comparable to a Kafka broker with replication factor one and
+default flush settings: a publication is acknowledged once it is written, and
+the disk is synced in the background. Everything stricter is opt-in.
+
+| Level | How to enable | A publication waits for | A power loss can lose |
+|---|---|---|---|
+| Default | Nothing to set | The write | Events of about the last 10 ms, or more on a slow disk, and the audit entries of that time |
+| Synced events | `sync_on_publish` on the stream | The sync of the event and its receipt | The newest audit entries |
+| Synced audit | `CHASKI_AUDIT_DURABILITY=required`, with enforcement on | The sync of the audit entry | Events, unless the stream is synced too |
+| Restricted profile | `CHASKI_SECURITY_PROFILE=restricted`, plus `sync_on_publish` | Both | Nothing acknowledged |
+
+Killing the process, as opposed to losing power, loses no acknowledged event at
+any level. It can lose background audit entries that were still in the queue.
+
+After a restart the broker compares deduplication receipts with the log. A
+retry of an event that survived is still recognized, and an event that was lost
+can be published again. Consumer groups that had read lost events move back to
+the end of the log.
+
+With background audit, an operation is allowed even if its entry cannot be
+stored. Alert on `chaski_security_audit_append_failures_total`.
+
+Kafka usually gets its durability from three replicas. A single Chaski broker
+has none, so compare it with replication factor one.
+
 ### Handling failures
 
 - HTTP 507 and gRPC RESOURCE_EXHAUSTED signal storage admission failure.

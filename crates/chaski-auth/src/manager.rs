@@ -64,6 +64,8 @@ pub struct SecurityManager {
     jwt_verifier: RwLock<Option<JwtVerifier>>,
     rbac: RbacEngine,
     audit: AuditChain,
+    /// An allowed operation waits until its audit entry is on disk.
+    audit_required: AtomicBool,
     egress: Arc<EgressFirewall>,
     guardrails: Arc<DataPlaneGuardrails>,
     provenance: Arc<ProvenanceEngine>,
@@ -100,6 +102,7 @@ impl SecurityManager {
             jwt_verifier: RwLock::new(None),
             rbac: RbacEngine::with_default_rules(),
             audit,
+            audit_required: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(EgressPolicy::from_env())),
             guardrails: Arc::new(DataPlaneGuardrails::new(
                 DataPlaneGuardrailPolicy::from_env(),
@@ -148,6 +151,7 @@ impl SecurityManager {
             jwt_verifier: RwLock::new(None),
             rbac: RbacEngine::with_store(Arc::clone(&store))?,
             audit,
+            audit_required: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(egress_policy)),
             guardrails: Arc::new(DataPlaneGuardrails::new(guardrail_policy)),
             provenance: Arc::new(
@@ -184,6 +188,17 @@ impl SecurityManager {
         self.store.as_ref().map_or(Ok(()), |store| {
             store.put_json(key, value).map_err(AuthError::Storage)
         })
+    }
+
+    /// Chooses whether an allowed operation must wait until its audit entry is on disk, and is
+    /// refused if that fails. Otherwise entries are written in the background.
+    pub fn require_audit(&self, required: bool) {
+        self.audit_required.store(required, Ordering::Relaxed);
+    }
+
+    /// Waits until the audit entries queued so far have been handled.
+    pub async fn drain_audit(&self) {
+        self.audit.drain().await;
     }
 
     /// Durable store behind this manager, so tests can make its writes fail.
@@ -718,6 +733,7 @@ impl SecurityManager {
                 req.event_type,
                 outcome,
                 &reason,
+                self.audit_required.load(Ordering::Relaxed),
             )
             .await
             .1
@@ -733,7 +749,10 @@ impl SecurityManager {
         }
         let res = self.rbac.authorize(principal, req).await;
         let audit = self.audit_decision(principal, req, &res).await;
-        res.and(audit)
+        if self.audit_required.load(Ordering::Relaxed) {
+            return res.and(audit);
+        }
+        res
     }
 
     /// Live Policy-as-Events: upserts an [`AclRule`] in-place (zero restart), publishes to

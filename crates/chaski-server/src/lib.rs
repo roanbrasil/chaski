@@ -241,6 +241,7 @@ where
         &config.data_dir.join("security.redb"),
     )?);
     security_profile::check_exposure(&config, security.is_enforcing())?;
+    security.require_audit(security_profile::audit_required()?);
     cluster_http::check_exposure(&cluster, security.is_enforcing(), config.http_addr)?;
     let control: Arc<SealedStore> = Arc::new(
         SealedStore::open(&config.data_dir.join("control-plane.redb"))
@@ -398,6 +399,7 @@ where
     let mcp_for_task = Arc::clone(&mcp_gateway);
     let a2a_for_task = Arc::clone(&a2a_gateway);
     let sec_for_task = Arc::clone(&security);
+    let sec_for_shutdown = Arc::clone(&security);
     let raft_for_task = Arc::clone(&raft_node);
     let raft_transport_for_task = raft_transport.clone();
     let local_http_url = format!("http://{http_addr}");
@@ -552,6 +554,7 @@ where
 
         let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
         let _ = chaskidb.checkpoint_hnsw().await;
+        sec_for_shutdown.drain_audit().await;
         broker_for_task.flush().await?;
         grpc_res?;
         http_res?;
@@ -743,6 +746,7 @@ where
         &config.data_dir.join("security.redb"),
     )?);
     security_profile::check_exposure(&config, security.is_enforcing())?;
+    security.require_audit(security_profile::audit_required()?);
     let boundary = boundary::Boundary::new(access, Arc::clone(&security), None)?;
     let mut router = http::lightweight(broker.clone(), schemas.clone(), Arc::clone(&security))
         .merge(schema_http::build_schema_router(schemas));
@@ -759,13 +763,14 @@ where
         let _ = http_rx.recv().await;
     });
     let (a, b, ()) = tokio::join!(
-        serve_grpc(grpc, broker.clone(), security, boundary, rx),
+        serve_grpc(grpc, broker.clone(), Arc::clone(&security), boundary, rx),
         http,
         async move {
             shutdown.await;
             let _ = tx.send(());
         }
     );
+    security.drain_audit().await;
     broker.flush().await?;
     a?;
     b?;

@@ -20,6 +20,7 @@ pub mod otlp;
 pub mod pipes;
 pub mod pressure;
 pub mod query;
+mod receipts;
 pub mod reflection;
 pub mod scheduler;
 pub mod volumes;

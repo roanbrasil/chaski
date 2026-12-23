@@ -88,3 +88,18 @@ pub(crate) fn check_exposure(config: &ServerConfig, protected: bool) -> anyhow::
         _ => anyhow::bail!("CHASKI_ALLOW_INSECURE_LISTEN must be true or false"),
     }
 }
+
+/// Reads `CHASKI_AUDIT_DURABILITY`: `background`, or `required` to make each allowed operation wait
+/// until its audit entry is on disk. The restricted profile always requires it.
+pub(crate) fn audit_required() -> anyhow::Result<bool> {
+    let restricted = env::var_os("CHASKI_SECURITY_PROFILE").is_some();
+    match env::var("CHASKI_AUDIT_DURABILITY").as_deref() {
+        Err(env::VarError::NotPresent) => Ok(restricted),
+        Ok("required") => Ok(true),
+        Ok("background") if !restricted => Ok(false),
+        Ok("background") => {
+            anyhow::bail!("the restricted profile needs CHASKI_AUDIT_DURABILITY=required")
+        }
+        _ => anyhow::bail!("CHASKI_AUDIT_DURABILITY must be background or required"),
+    }
+}

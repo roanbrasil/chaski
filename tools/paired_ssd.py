@@ -59,13 +59,17 @@ def run(root, ssd, case, first):
             )
         else:
             out.mkdir()
-            for trial in ("a1", "b1", "b2", "a2"):
+            # a: both products at their default. b: both sync every message.
+            # c: the restricted profile, which also syncs the audit entry. Kafka has no equivalent.
+            for trial in ("a1", "b1", "b2", "a2", "c1"):
                 invoke(
                     "trace_write_slo.py",
                     "--writers",
                     2,
                     "--sync",
-                    "always" if trial.startswith("b") else "interval",
+                    "interval" if trial.startswith("a") else "always",
+                    "--audit",
+                    "required" if trial.startswith("c") else "background",
                     "--kill-after-publish",
                     "--verify-audit",
                     "--metrics",

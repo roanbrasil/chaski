@@ -307,6 +307,7 @@ async fn authorization_requires_audit_storage_and_recovers_after_repair() {
     cfg.schemaless = true;
     broker.create_stream(cfg).unwrap();
     let sec = SecurityManager::new(broker.clone(), true);
+    sec.require_audit(true);
     let agent = Principal {
         subject: "agent:invoice-bot".into(),
         kind: PrincipalKind::Agent,
@@ -329,4 +330,41 @@ async fn authorization_requires_audit_storage_and_recovers_after_repair() {
         .await
         .unwrap();
     assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 1);
+}
+
+#[tokio::test]
+async fn background_audit_does_not_hold_back_an_allowed_operation() {
+    use chaski_auth::audit::SECURITY_AUDIT_STREAM;
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    // An audit stream that refuses every entry.
+    let mut cfg = chaski_log::StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+    cfg.partitions = 2;
+    cfg.schemaless = true;
+    broker.create_stream(cfg).unwrap();
+    let sec = SecurityManager::new(broker.clone(), true);
+    let agent = Principal {
+        subject: "agent:invoice-bot".into(),
+        kind: PrincipalKind::Agent,
+        namespaces: vec!["default".into()],
+        roles: vec!["agent".into()],
+        auth_method: "api_key".into(),
+    };
+    let errors = chaski_auth::audit::audit_timing().failures;
+    sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+        .await
+        .unwrap();
+    sec.drain_audit().await;
+    assert!(chaski_auth::audit::audit_timing().failures > errors);
+    broker
+        .delete_stream("default", SECURITY_AUDIT_STREAM)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        sec.authorize_publish(&agent, "default", "invoices", "invoice.audited")
+            .await
+            .unwrap();
+    }
+    // Verification waits for the entries still in the queue.
+    assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 3);
 }

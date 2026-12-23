@@ -85,12 +85,26 @@ impl EmbeddedLogStore {
         };
         let mut result = Ok(());
         for handle in handles {
-            let synced = handle.lock().await.sync_if_dirty();
+            let synced = Self::sync_partition(&handle).await;
             if result.is_ok() {
                 result = synced;
             }
         }
         result
+    }
+
+    /// Syncs without holding the partition, so publishing does not wait for the disk.
+    async fn sync_partition(handle: &Mutex<PartitionLog>) -> LogResult<()> {
+        let Some(sync) = handle.lock().await.begin_sync()? else {
+            return Ok(());
+        };
+        let (sync, outcome) = tokio::task::spawn_blocking(move || {
+            let outcome = sync.run();
+            (sync, outcome)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        handle.lock().await.finish_sync(&sync, outcome)
     }
 
     async fn get_or_open_partition(

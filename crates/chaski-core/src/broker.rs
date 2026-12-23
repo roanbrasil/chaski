@@ -26,7 +26,9 @@ use crate::envelope::{
 use crate::error::{BrokerError, BrokerResult};
 
 /// Payload bytes after which a history read stops adding events.
-const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+/// Stream that holds the security audit chain.
+pub(crate) const SECURITY_AUDIT_STREAM: &str = "_sys.audit.security";
+pub(crate) const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 4096;
 
 /// Result of publishing an event to a stream.
@@ -140,13 +142,15 @@ pub struct Broker {
     #[cfg(unix)]
     metadata_identity: (u64, u64),
     readiness: Arc<tokio::sync::Mutex<()>>,
-    commits: chaski_log::meta::batch::CommitQueue,
+    pub(crate) commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
-    log: Arc<EmbeddedLogStore>,
+    pub(crate) log: Arc<EmbeddedLogStore>,
     writers: std::sync::OnceLock<crate::append_queue::Writers>,
-    quorum: Option<Arc<chaski_log::RaftNode>>,
-    meta: Arc<MetaStore>,
+    pub(crate) quorum: Option<Arc<chaski_log::RaftNode>>,
+    pub(crate) meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
+    /// Set once receipts and log agree again after a restart.
+    pub(crate) receipts_checked: tokio::sync::OnceCell<()>,
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
@@ -298,6 +302,7 @@ impl Broker {
             log,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            receipts_checked: tokio::sync::OnceCell::new(),
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
             notifiers: RwLock::new(HashMap::new()),
@@ -321,8 +326,7 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on I/O failure.
     pub async fn flush(&self) -> BrokerResult<()> {
-        self.log.sync_all_dirty().await?;
-        Ok(())
+        self.sync_and_settle().await
     }
 
     fn spawn_background_tasks(self: &Arc<Self>) {
@@ -331,13 +335,26 @@ impl Broker {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(10));
             let mut failing = false;
+            let mut tick = 0_u8;
+            if let Some(broker) = weak_sync.upgrade()
+                && let Err(error) = broker.check_receipts().await
+            {
+                warn!(%error, "receipt check failed; the next publication retries it");
+            }
             loop {
                 ticker.tick().await;
                 let Some(broker) = weak_sync.upgrade() else {
                     break;
                 };
                 // Warn once per failure period: at this rate, repeated warnings would fill a disk.
-                match broker.log.sync_all_dirty().await {
+                // Receipts settle once a second: publications queue behind that disk commit.
+                tick = (tick + 1) % 100;
+                let synced = if tick == 0 {
+                    broker.sync_and_settle().await
+                } else {
+                    broker.log.sync_all_dirty().await.map_err(Into::into)
+                };
+                match synced {
                     Ok(()) => failing = false,
                     Err(err) => {
                         if !failing {
@@ -418,10 +435,11 @@ impl Broker {
         failure.map_or(Ok(()), |e| Err(e.into()))
     }
 
-    async fn lock_message(&self, id: &str) -> tokio::sync::MutexGuard<'_, ()> {
-        self.publish_locks[usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128]
-            .lock()
-            .await
+    /// Serializes publications of one event ID, once receipts and log are known to agree.
+    async fn lock_message(&self, id: &str) -> BrokerResult<tokio::sync::MutexGuard<'_, ()>> {
+        self.check_receipts().await?;
+        let slot = usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128;
+        Ok(self.publish_locks[slot].lock().await)
     }
 
     // --- Stream Admin ---
@@ -756,7 +774,7 @@ impl Broker {
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
-        let _guard = self.lock_message(&message_id).await;
+        let _guard = self.lock_message(&message_id).await?;
         let payload_sha256 = sha256_hex(&event.payload);
         if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
@@ -830,6 +848,8 @@ impl Broker {
                     timestamp_ns: receipt.timestamp_ns,
                     payload_sha256,
                 },
+                self.quorum.is_some()
+                    || matches!(meta.config.fsync_policy, chaski_log::FsyncPolicy::Always),
             )
             .await?;
 
@@ -844,12 +864,16 @@ impl Broker {
         })
     }
 
-    /// Write internal audit payloads in chain order with one durability barrier.
+    /// Write internal audit payloads in chain order, as one batch with one sync policy.
     /// IDs are generated here and never submitted by clients or retried by ID.
     ///
     /// # Errors
     /// Rejects incompatible streams and propagates capacity, disk and consensus errors.
-    pub async fn append_security_audit(&self, entries: Vec<(String, Vec<u8>)>) -> BrokerResult<()> {
+    pub async fn append_security_audit(
+        &self,
+        entries: Vec<(String, Vec<u8>)>,
+        policy: chaski_log::FsyncPolicy,
+    ) -> BrokerResult<()> {
         let id = StreamId::new("default", "_sys.audit.security");
         let meta = self
             .meta
@@ -884,7 +908,6 @@ impl Broker {
                 envelope_to_log_record(&event)
             })
             .collect();
-        let policy = chaski_log::FsyncPolicy::Always;
         if let Some(node) = &self.quorum {
             node.propose_append(id.clone(), 0, policy, records).await?;
         } else {
@@ -938,7 +961,7 @@ impl Broker {
     async fn promote_due_delayed(&self) -> BrokerResult<()> {
         let due = self.meta.due_delayed(now_ns(), 128)?;
         for (key, item) in due {
-            let _guard = self.lock_message(&item.id).await;
+            let _guard = self.lock_message(&item.id).await?;
             let id = StreamId::new(&item.namespace, &item.stream);
             let Some(meta) = self.meta.get_stream(&id)? else {
                 self.meta.finish_delayed(&key)?;
@@ -1908,7 +1931,7 @@ impl Broker {
     }
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
     for b in digest {

@@ -30,7 +30,11 @@ def run(args, output):
             CHASKI_COMMIT_LINGER_US=str(args.linger_us),
             CHASKI_STREAM_ADMIN_TOKEN=admin,
             CHASKI_MASTER_KEK_B64=kek(),
-            CHASKI_SECURITY_PROFILE="restricted",
+            **(
+                {"CHASKI_SECURITY_PROFILE": "restricted"}
+                if args.audit == "required"
+                else {"CHASKI_AUDIT_DURABILITY": "background"}
+            ),
             **({"CHASKI_SEGMENT_WRITERS": str(args.writers)} if args.writers else {}),
         )
         if args.metadata_parent:
@@ -147,7 +151,9 @@ def run(args, output):
                 if (
                     status != 200
                     or not report["valid"]
-                    or report["entries_checked"] < cursor - 1
+                    # A killed process loses background entries still in memory.
+                    or args.audit == "required"
+                    and report["entries_checked"] < cursor - 1
                 ):
                     raise RuntimeError(
                         "incomplete or invalid audit chain after restart"
@@ -195,6 +201,12 @@ if __name__ == "__main__":
         choices=["always", "interval"],
         default="always",
         help="Interval may acknowledge before device sync. Diagnostic use only.",
+    )
+    parser.add_argument(
+        "--audit",
+        choices=["required", "background"],
+        default="required",
+        help="Required runs the restricted profile. Background runs the default settings.",
     )
     parser.add_argument(
         "--kill-after-publish",

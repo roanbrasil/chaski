@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Instant;
 
 use chaski_core::{Broker, BrokerError, now_ns};
-use chaski_log::StreamConfig;
+use chaski_log::{FsyncPolicy, StreamConfig};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -174,14 +174,22 @@ struct ChainState {
 #[derive(Debug)]
 pub struct AuditChain {
     broker: Arc<Broker>,
-    sender: OnceLock<mpsc::Sender<Pending>>,
+    sender: OnceLock<mpsc::Sender<Request>>,
+}
+
+#[derive(Debug)]
+enum Request {
+    Store(Box<Pending>),
+    /// Answered once every earlier entry has been handled.
+    Barrier(oneshot::Sender<()>),
 }
 
 #[derive(Debug)]
 struct Pending {
     entry: AuditEntry,
     queued: Instant,
-    done: oneshot::Sender<AuthResult<AuditEntry>>,
+    /// `None` if nobody waits. Such entries are synced in the background.
+    done: Option<oneshot::Sender<AuthResult<AuditEntry>>>,
 }
 
 const QUEUE: usize = 256;
@@ -307,12 +315,14 @@ impl AuditChain {
         reason: &str,
     ) -> AuditEntry {
         self.append_checked(
-            actor, action, namespace, resource, event_type, outcome, reason,
+            actor, action, namespace, resource, event_type, outcome, reason, true,
         )
         .await
         .0
     }
 
+    /// Appends an entry. With `wait`, returns after it is on disk. Without, returns once it is
+    /// queued, and the result only tells whether the queue took it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn append_checked(
         &self,
@@ -323,6 +333,7 @@ impl AuditChain {
         event_type: &str,
         outcome: &str,
         reason: &str,
+        wait: bool,
     ) -> (AuditEntry, AuthResult<()>) {
         let entry = AuditEntry {
             seq: 0,
@@ -344,6 +355,7 @@ impl AuditChain {
             tx
         });
         let (done, rx) = oneshot::channel();
+        let done = wait.then_some(done);
         let size = actor.len()
             + action.len()
             + namespace.len()
@@ -355,15 +367,17 @@ impl AuditChain {
         let failure = if size > 65_536
             || sender.capacity() <= QUEUE / 8
             || sender
-                .try_send(Pending {
+                .try_send(Request::Store(Box::new(Pending {
                     entry: entry.clone(),
                     queued: started,
                     done,
-                })
+                })))
                 .is_err()
         {
             REFUSED.fetch_add(1, Relaxed);
             None
+        } else if !wait {
+            return (entry, Ok(()));
         } else {
             match rx.await {
                 Ok(Ok(stored)) => return (stored, Ok(())),
@@ -379,10 +393,23 @@ impl AuditChain {
         )
     }
 
-    async fn write_loop(broker: std::sync::Weak<Broker>, mut rx: mpsc::Receiver<Pending>) {
+    async fn write_loop(broker: std::sync::Weak<Broker>, mut rx: mpsc::Receiver<Request>) {
         let mut state = None;
+        let mut requests = Vec::with_capacity(BATCH);
         let mut batch = Vec::with_capacity(BATCH);
-        while rx.recv_many(&mut batch, BATCH).await > 0 {
+        // Dropped, and so answered, after the entries queued before them.
+        let mut barriers = Vec::new();
+        while rx.recv_many(&mut requests, BATCH).await > 0 {
+            for request in requests.drain(..) {
+                match request {
+                    Request::Store(pending) => batch.push(*pending),
+                    Request::Barrier(done) => barriers.push(done),
+                }
+            }
+            if batch.is_empty() {
+                barriers.clear();
+                continue;
+            }
             let Some(node) = broker.upgrade() else { break };
             for request in &batch {
                 WAIT_US.fetch_add(micros(request.queued), Relaxed);
@@ -405,15 +432,23 @@ impl AuditChain {
                             || AuthError::Storage("security audit unavailable".into()),
                             AuthError::AuditCapacity,
                         );
-                        let _ = request.done.send(Err(cause));
+                        if let Some(done) = request.done {
+                            let _ = done.send(Err(cause));
+                        } else {
+                            ERRORS.fetch_add(1, Relaxed);
+                        }
                     }
+                    barriers.clear();
                     continue;
                 }
             }
             for request in batch.drain(..) {
                 APPEND_US.fetch_add(micros(request.queued), Relaxed);
-                let _ = request.done.send(Ok(request.entry));
+                if let Some(done) = request.done {
+                    let _ = done.send(Ok(request.entry));
+                }
             }
+            barriers.clear();
         }
     }
 
@@ -426,6 +461,11 @@ impl AuditChain {
             Some(tip) => tip,
             None => self.recover_tip().await?,
         };
+        let policy = if batch.iter().any(|request| request.done.is_some()) {
+            FsyncPolicy::Always
+        } else {
+            FsyncPolicy::default()
+        };
         let mut records = Vec::with_capacity(batch.len());
         for request in batch {
             let entry = &mut request.entry;
@@ -436,8 +476,19 @@ impl AuditChain {
             tip.next_seq += 1;
             tip.last_hash.clone_from(&entry.entry_hash);
         }
-        self.broker.append_security_audit(records).await?;
+        self.broker.append_security_audit(records, policy).await?;
         Ok(tip)
+    }
+
+    /// Waits until every entry queued so far has been handled.
+    pub async fn drain(&self) {
+        if let Some(sender) = self.sender.get() {
+            let (done, handled) = oneshot::channel();
+            if sender.send(Request::Barrier(done)).await.is_ok() {
+                // The writer answers by dropping the sender.
+                let _ = handled.await;
+            }
+        }
     }
 
     /// Reads the most recent `limit` audit entries (at most 500), oldest first.
@@ -445,6 +496,7 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::Broker`] or [`AuthError::Json`].
     pub async fn read_entries(&self, limit: usize) -> AuthResult<Vec<AuditEntry>> {
+        self.drain().await;
         let end = self.end_sequence().await?;
         if end == 0 {
             return Ok(Vec::new());
@@ -460,6 +512,7 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::AuditTampered`] if verification fails, or storage errors.
     pub async fn verify_stored_chain(&self) -> AuthResult<AuditVerifyReport> {
+        self.drain().await;
         let end = self.end_sequence().await?;
         let mut cursor = ChainCursor::genesis();
         let mut from = 1;
