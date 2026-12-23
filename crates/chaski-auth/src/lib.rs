@@ -17,6 +17,7 @@ pub mod governance;
 pub mod guardrails;
 pub mod identity;
 pub mod manager;
+pub mod mandate;
 pub mod privacy;
 pub mod provenance;
 pub mod rbac;
@@ -46,6 +47,10 @@ pub use identity::{
     principal_from_mtls_subject, stamp_verified_sender,
 };
 pub use manager::SecurityManager;
+pub use mandate::{
+    CommerceAgreement, CommerceMandate, EvidenceBundle, verify_agreement_against_mandate,
+    verify_mandate,
+};
 pub use privacy::{
     DecryptSummary, ENVELOPE_ALG, ENVELOPE_MARKER, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER,
     PII_SUBJECT_HEADER, PrivacyEngine, PrivacyError, SHREDDED_PLACEHOLDER, STRING_ENVELOPE_PREFIX,

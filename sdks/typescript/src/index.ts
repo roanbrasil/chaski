@@ -1048,4 +1048,37 @@ export class ChaskiClient {
   evaluateSandboxTool(req: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request("POST", "/admin/v1/auth/sandbox/evaluate", req);
   }
+
+  // --- Agentic Commerce Broker (Mandates, Co-Signed Agreements & Evidence Bundles) ---
+
+  verifyCommerceMandate(mandate: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/mandates/verify", { mandate });
+  }
+
+  verifyCommerceAgreement(opts: {
+    mandate: Record<string, unknown>;
+    agreement: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/agreements/verify", opts);
+  }
+
+  buildCommerceEvidence(opts: {
+    mandate: Record<string, unknown>;
+    agreement: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+    rail_receipt: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/evidence/build", opts);
+  }
+
+  verifyCommerceEvidence(opts: {
+    bundle: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/evidence/verify", opts);
+  }
 }
