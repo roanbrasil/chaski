@@ -1,6 +1,8 @@
 site_name: CHASKI
 site_description: Single-Binary Rust Event-Driven Agentic Architecture (EDAA) Broker & Embedded Hybrid Vector/GraphRAG Database
+site_author: Daath.ai
 site_url: https://chaski.daath.ai/
+copyright: Developed by <a href="https://daath.ai">Daath.ai</a> — Apache-2.0 License
 repo_name: roanbrasil/chaski
 repo_url: https://github.com/roanbrasil/chaski
 edit_uri: edit/main/docs/
