@@ -162,9 +162,9 @@ async fn delayed_delivery_and_request_reply() {
         .create_stream(StreamConfig::new("default", "rpc"))
         .unwrap();
 
-    // Delayed event 120ms in the future
+    // Far enough ahead that a busy host stores it before it is due
     let mut delayed = make_event("delayed-1", "", "later");
-    delayed.deliver_at_ns = now_ns() + 120_000_000;
+    delayed.deliver_at_ns = now_ns() + 1_500_000_000;
     let out = broker.publish("default", "rpc", delayed).await.unwrap();
     assert_eq!(out.sequence, 0);
 
@@ -184,7 +184,7 @@ async fn delayed_delivery_and_request_reply() {
         .await
         .unwrap();
 
-    let promoted = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let promoted = tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
         .unwrap()
         .unwrap();

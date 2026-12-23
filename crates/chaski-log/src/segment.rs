@@ -92,6 +92,7 @@ pub struct PartitionLog {
     options: SegmentOptions,
     segments: Vec<Segment>,
     active_file: Option<File>,
+    sync_file: Option<File>,
     /// Open handles of the active segment's index files, `None` if one could not be opened.
     active_index: Option<(File, File)>,
     next_sequence: u64,
@@ -201,6 +202,10 @@ impl PartitionLog {
         Ok(Self {
             dir,
             options,
+            sync_file: segments
+                .last()
+                .map(|seg| OpenOptions::new().append(true).open(&seg.seg_path))
+                .transpose()?,
             segments,
             active_file,
             active_index,
@@ -470,12 +475,15 @@ impl PartitionLog {
         if self.fenced {
             return Err(LogError::Fenced);
         }
-        let Some(active) = self.segments.last().filter(|_| self.dirty_since_sync) else {
+        if !self.dirty_since_sync {
             return Ok(None);
-        };
-        // A handle of its own: the kernel reports a write error once per open file, and a
-        // concurrent synced append must see it too.
-        let file = OpenOptions::new().append(true).open(&active.seg_path)?;
+        }
+        // Keep an independent writeback error cursor open before the first append.
+        let file = self
+            .sync_file
+            .as_ref()
+            .ok_or_else(|| LogError::Corruption("missing sync handle".into()))?
+            .try_clone()?;
         Ok(Some(PendingSync {
             file,
             appends: self.unsynced_appends,
@@ -798,6 +806,12 @@ impl PartitionLog {
             time_index: Vec::new(),
         };
 
+        self.sync_file = Some(
+            OpenOptions::new()
+                .append(true)
+                .open(&seg.seg_path)
+                .inspect_err(|_| self.fenced = true)?,
+        );
         self.active_index = open_index_files(&seg);
         self.segments.push(seg);
         self.active_file = Some(file);
@@ -1175,6 +1189,9 @@ fn recover_segment(
         }
     }
 
+    // A process restart can still see unsynced pages from its predecessor.
+    file.sync_data()?;
+
     // Reconcile index files from recovered segment truth.
     // They are not read back, so a full disk must not keep the broker from starting.
     if let Err(err) = rewrite_offset_index(&idx_path, &offset_index)
@@ -1459,6 +1476,27 @@ mod storage_failure_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn old_sync_completion_cannot_clean_a_rotated_segment() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut log = PartitionLog::open(
+            dir.path().join("p"),
+            SegmentOptions {
+                max_segment_bytes: 1,
+                ..SegmentOptions::default()
+            },
+        )?;
+        log.append_batch(1, 1, FsyncPolicy::Os, &records(&["a"]))?;
+        let old = log.begin_sync()?.ok_or(LogError::Fenced)?;
+        log.append_batch(1, 2, FsyncPolicy::Os, &records(&["b"]))?;
+        assert_eq!(log.segments.len(), 2);
+        log.finish_sync(&old, old.run())?;
+        let new = log.begin_sync()?.ok_or(LogError::Fenced)?;
+        log.finish_sync(&new, new.run())?;
+        assert!(log.begin_sync()?.is_none());
         Ok(())
     }
 

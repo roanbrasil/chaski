@@ -5,10 +5,10 @@
 //! off when the segment closes, when the log closes, and at the next start after a crash.
 use std::io::{Seek, SeekFrom, Write};
 
-use tracing::debug;
+use tracing::{debug, error};
 
 use super::PartitionLog;
-use crate::LogResult;
+use crate::{LogError, LogResult};
 
 /// Zeros that always follow the last record of a segment with reserved space. Recovery needs them
 /// to tell such a segment from one that grew with each append.
@@ -65,8 +65,12 @@ impl PartitionLog {
     pub(super) fn close_segment(&mut self) -> LogResult<()> {
         if self.reserved_until != 0 {
             self.release()?;
-            if let Some(file) = &self.active_file {
-                file.sync_all()?;
+            if let Some(file) = &self.active_file
+                && let Err(err) = file.sync_all()
+            {
+                error!(%err, "sync failed; partition is now read-only");
+                self.fenced = true;
+                return Err(LogError::Fenced);
             }
         }
         Ok(())

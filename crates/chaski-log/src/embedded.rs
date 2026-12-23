@@ -21,6 +21,7 @@ pub struct EmbeddedLogStore {
     root_dir: PathBuf,
     /// Forks being copied, outside the namespaces.
     pending_forks: PathBuf,
+    sync_pass: Arc<Mutex<()>>,
     capacity: crate::capacity::Capacity,
     options: SegmentOptions,
     sequencer: Arc<dyn Sequencer>,
@@ -75,6 +76,7 @@ impl EmbeddedLogStore {
             root_dir,
             pending_forks: data_dir.as_ref().join("pending-forks"),
             capacity,
+            sync_pass: Arc::default(),
             options,
             sequencer,
             partitions: RwLock::new(HashMap::new()),
@@ -88,18 +90,26 @@ impl EmbeddedLogStore {
     /// Returns the first [`crate::LogError::Io`] after trying every partition, so one failing
     /// partition does not leave the others unsynced.
     pub async fn sync_all_dirty(&self) -> LogResult<()> {
+        // One consumer of each writeback error cursor. Once begun, finish even
+        // when a caller drops its flush future during the blocking I/O.
+        let pass = self.sync_pass.clone().lock_owned().await;
         let handles: Vec<Arc<Mutex<PartitionLog>>> = {
             let map = self.partitions.read().await;
             map.values().cloned().collect()
         };
-        let mut result = Ok(());
-        for handle in handles {
-            let synced = Self::sync_partition(&handle).await;
-            if result.is_ok() {
-                result = synced;
+        tokio::spawn(async move {
+            let _pass = pass;
+            let mut result = Ok(());
+            for handle in handles {
+                let synced = Self::sync_partition(&handle).await;
+                if result.is_ok() {
+                    result = synced;
+                }
             }
-        }
-        result
+            result
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Syncs without holding the partition, so publishing does not wait for the disk.
@@ -394,5 +404,45 @@ impl LogStore for EmbeddedLogStore {
             std::fs::remove_dir_all(dir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_flush_finishes_before_the_next_sync_pass() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(EmbeddedLogStore::open(dir.path())?);
+        let stream = StreamId::new("default", "orders");
+        let record = LogRecord {
+            key: bytes::Bytes::new(),
+            headers: bytes::Bytes::new(),
+            payload: bytes::Bytes::from_static(b"order"),
+            timestamp_ns: 1,
+            ttl_ms: 0,
+            deliver_at_ns: 0,
+        };
+        store
+            .append(&stream, 0, FsyncPolicy::Os, vec![record])
+            .await?;
+        let handle = store.get_or_open_partition(&stream, 0).await?;
+        let guard = handle.lock().await;
+        let flushing = Arc::clone(&store);
+        let task = tokio::spawn(async move { flushing.sync_all_dirty().await });
+        // The current-thread executor polls the caller through its first
+        // suspension. The worker cannot finish until we release the partition.
+        while store.sync_pass.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.is_err());
+        assert!(store.sync_pass.try_lock().is_err());
+        drop(guard);
+        let pass = store.sync_pass.lock().await;
+        assert!(handle.lock().await.begin_sync()?.is_none());
+        drop(pass);
+        store.sync_all_dirty().await
     }
 }

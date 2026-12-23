@@ -5,7 +5,7 @@
 //! crash, notes point to receipts whose event may be gone, and `SETTLED` says from where the log
 //! may hold events whose receipt is gone.
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CURSORS_TABLE, IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE, MetaStore, STREAMS_TABLE, meta_error,
@@ -13,7 +13,7 @@ use super::{
 use crate::{IdempotencyRecord, InFlightRecord, LogResult, StreamId};
 
 pub(super) const UNSETTLED: TableDefinition<'_, &str, &str> = TableDefinition::new("unsettled_v1");
-pub(super) const SETTLED: TableDefinition<'_, &str, u64> = TableDefinition::new("settled_v1");
+pub(super) const SETTLED: TableDefinition<'_, &str, u64> = TableDefinition::new("settled_v2");
 
 /// A receipt whose event is stored but maybe not synced.
 #[derive(Debug, Clone)]
@@ -45,9 +45,20 @@ pub struct Recovery {
     pub ends: BTreeMap<String, u64>,
 }
 
-pub(super) fn settle(tx: &WriteTransaction, items: &[Unsettled]) -> LogResult<()> {
+/// Settled sequences that wait for an earlier one, per partition. Publications finish out of
+/// order, so a batch often misses a sequence that the next one brings.
+pub(super) type Ahead = BTreeMap<String, BTreeSet<u64>>;
+/// More than this in one partition means that the missing receipt will not come. A restart then
+/// reads the log from there.
+const MAX_AHEAD: usize = 100_000;
+
+pub(super) fn settle(
+    tx: &WriteTransaction,
+    items: &[Unsettled],
+    ahead: &mut Ahead,
+) -> LogResult<()> {
     let mut rows = tx.open_table(UNSETTLED).map_err(meta_error)?;
-    let mut ends = BTreeMap::new();
+    let mut touched = BTreeSet::new();
     for item in items {
         // Without a note, the stream was deleted meanwhile.
         if rows
@@ -57,11 +68,28 @@ pub(super) fn settle(tx: &WriteTransaction, items: &[Unsettled]) -> LogResult<()
         {
             continue;
         }
-        let end = ends.entry(item.partition.as_str()).or_insert(0);
-        *end = item.sequence.max(*end);
+        touched.insert(item.partition.as_str());
+        ahead
+            .entry(item.partition.clone())
+            .or_default()
+            .insert(item.sequence);
     }
     let mut settled = tx.open_table(SETTLED).map_err(meta_error)?;
-    for (partition, end) in ends {
+    for partition in touched {
+        let Some(sequences) = ahead.get_mut(partition) else {
+            continue;
+        };
+        let mut end = settled
+            .get(partition)
+            .map_err(meta_error)?
+            .map_or(0, |v| v.value());
+        while let Some(sequence) = sequences.first().copied().filter(|s| *s <= end + 1) {
+            sequences.pop_first();
+            end = end.max(sequence);
+        }
+        if sequences.is_empty() || sequences.len() > MAX_AHEAD {
+            ahead.remove(partition);
+        }
         settled.insert(partition, end).map_err(meta_error)?;
     }
     Ok(())
@@ -242,6 +270,43 @@ impl MetaStore {
 mod tests {
     use super::*;
     use crate::StreamConfig;
+
+    #[test]
+    fn gaps_and_late_batches_never_advance_or_regress_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("meta.redb")).unwrap();
+        let key = "default/orders/0";
+        let mut ahead = Ahead::new();
+        let mut commit = |seqs: &[u64]| {
+            let tx = store.db.begin_write().unwrap();
+            let items: Vec<_> = seqs
+                .iter()
+                .map(|&sequence| Unsettled {
+                    partition: key.into(),
+                    sequence,
+                })
+                .collect();
+            {
+                let mut notes = tx.open_table(UNSETTLED).unwrap();
+                for item in &items {
+                    notes.insert(item.row().as_str(), "test").unwrap();
+                }
+            }
+            settle(&tx, &items, &mut ahead).unwrap();
+            tx.commit().unwrap();
+            store.settled(key).unwrap()
+        };
+        assert_eq!(commit(&[1000, 2, 1]), Some(2));
+        assert_eq!(commit(&[1]), Some(2));
+        assert_eq!(commit(&[5, 4]), Some(2));
+        assert_eq!(commit(&[3]), Some(5));
+        let found = Recovery {
+            ends: BTreeMap::from([(key.into(), 1)]),
+            ..Recovery::default()
+        };
+        store.recover_receipts(&found).unwrap();
+        assert_eq!(store.settled(key).unwrap(), Some(1));
+    }
 
     #[test]
     fn groups_ahead_of_the_log_move_back() {

@@ -75,7 +75,11 @@ enum Change {
 
 type Pending = (Change, oneshot::Sender<LogResult<bool>>, Instant);
 
-fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
+fn commit(
+    store: &MetaStore,
+    requests: &[Pending],
+    ahead: &mut settle::Ahead,
+) -> LogResult<Vec<bool>> {
     let mut tx = store.db.begin_write().map_err(meta_error)?;
     // Receipts of unsynced events need no sync of their own: both are recovered from the log.
     if requests
@@ -106,7 +110,7 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
                 Change::Settle(items) => {
                     // `settle` opens the same table.
                     notes = None;
-                    settle::settle(&tx, items)?;
+                    settle::settle(&tx, items, ahead)?;
                     true
                 }
                 Change::Publish(key, value, note) => {
@@ -197,6 +201,7 @@ impl CommitQueue {
                 let mut batch = Vec::with_capacity(128);
                 let mut last = Duration::ZERO;
                 let mut grouped = false;
+                let mut ahead = settle::Ahead::new();
                 while let Some(first) = receiver.blocking_recv() {
                     let max = stats.linger_us.load(Relaxed);
                     if max > 0 && receiver.is_empty() && matches!(first.0, Change::Publish(..)) {
@@ -219,7 +224,7 @@ impl CommitQueue {
                     for (op, _, at) in &batch {
                         stats.observe(start.duration_since(*at), matches!(op, Change::Publish(..)));
                     }
-                    let result = commit(&db, &batch);
+                    let result = commit(&db, &batch, &mut ahead);
                     last = start.elapsed();
                     grouped = batch.len() > 1 && result.is_ok();
                     drop(db);

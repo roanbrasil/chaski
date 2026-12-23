@@ -156,7 +156,7 @@ impl Broker {
     }
 
     /// Finds the receipt of an event, also of one the stream inherited.
-    pub(crate) fn find_receipt(
+    pub(crate) async fn find_receipt(
         &self,
         stream: &StreamMetadata,
         message_id: &str,
@@ -179,6 +179,7 @@ impl Broker {
             else {
                 break;
             };
+            self.ensure_receipts(&fork.source).await?;
             if let Some(receipt) = self.meta.get_idempotency(&fork.source, message_id)? {
                 // Later events of the source, and scheduled ones, are not part of the fork.
                 let limit = limits.get(&receipt.partition).copied().unwrap_or(0);
@@ -265,7 +266,7 @@ impl Broker {
             return Err(conflict("the source has more partitions now"));
         }
 
-        self.check_receipts().await?;
+        self.ensure_receipts(&source_id).await?;
         // Publications take one slot each, so taking several in order cannot deadlock.
         let slots: BTreeSet<_> = changes
             .events

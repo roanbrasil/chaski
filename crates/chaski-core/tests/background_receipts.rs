@@ -142,3 +142,61 @@ async fn synced_events_rebuild_their_receipts() {
         assert_eq!(again.sequence, sequence);
     }
 }
+
+#[tokio::test]
+async fn unreadable_stream_refuses_even_known_ids_then_retries_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let crashed = dir.path().join("crashed");
+    let original = Broker::open(&live).unwrap();
+    stream(&original);
+    let mut other = StreamConfig::new("default", "other");
+    other.schemaless = true;
+    original.create_stream(other).unwrap();
+    original
+        .publish("", "orders", event("known"))
+        .await
+        .unwrap();
+    original.flush().await.unwrap();
+    copy(&live, &crashed);
+    let partition = crashed.join("streams/default/orders/p0000");
+    let saved = dir.path().join("saved");
+    std::fs::rename(&partition, &saved).unwrap();
+    std::fs::write(&partition, b"unavailable").unwrap();
+    let broker = Broker::open(&crashed).unwrap();
+    assert!(broker.publish("", "orders", event("known")).await.is_err());
+    assert!(broker.publish("", "other", event("ok")).await.is_ok());
+    std::fs::remove_file(&partition).unwrap();
+    std::fs::rename(saved, partition).unwrap();
+    assert!(
+        broker
+            .publish("", "orders", event("known"))
+            .await
+            .unwrap()
+            .deduplicated
+    );
+}
+
+/// A log from an earlier version has no settled position. Its events may all have expired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_whose_events_expired_accepts_new_ones_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let mut config = StreamConfig::new("default", "orders");
+    config.retention_max_age_ms = 1;
+    broker.create_stream(config).unwrap();
+    // Not settled yet, as if the process had stopped here.
+    broker.publish("", "orders", event("old")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    broker.maintain_streams().await.unwrap();
+    let crashed = dir.path().join("crashed");
+    std::fs::create_dir(&crashed).unwrap();
+    std::fs::copy(dir.path().join("meta.redb"), crashed.join("meta.redb")).unwrap();
+    copy(&dir.path().join("streams"), &crashed.join("streams"));
+
+    let broker = Broker::open(&crashed).unwrap();
+    let left = broker.read_events("", "orders", 1, 9).await.unwrap();
+    assert_eq!(left.len(), 0);
+    let sent = broker.publish("", "orders", event("new")).await.unwrap();
+    assert_eq!(sent.sequence, 2);
+}

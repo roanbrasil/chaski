@@ -161,18 +161,20 @@ async fn invalid_forks_leave_nothing_behind() {
 async fn a_fork_with_a_lifetime_is_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let broker = with_source(dir.path()).await;
-    let request = ForkRequest {
-        name: "short".into(),
-        at_sequence: None,
-        ttl_seconds: 1,
-    };
-    broker.fork_stream("", "main", request).await.unwrap();
-    broker.maintain_streams().await.unwrap();
-    assert_eq!(ids(&broker, "short").await.len(), 3);
+    for (name, ttl_seconds) in [("short", 1), ("long", 3600), ("kept", 0)] {
+        let request = ForkRequest {
+            name: name.into(),
+            at_sequence: None,
+            ttl_seconds,
+        };
+        broker.fork_stream("", "main", request).await.unwrap();
+    }
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     broker.maintain_streams().await.unwrap();
     assert!(broker.get_stream("", "short").await.is_err());
-    assert_eq!(ids(&broker, "main").await.len(), 3);
+    for name in ["main", "long", "kept"] {
+        assert_eq!(ids(&broker, name).await.len(), 3);
+    }
 }
 
 /// The process stopped between creating the stream and moving its files.
