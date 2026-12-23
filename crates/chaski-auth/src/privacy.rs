@@ -11,9 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aes_gcm::aead::rand_core::RngCore as _;
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::{AeadCore as _, Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chaski_core::now_ns;
@@ -346,12 +345,11 @@ impl PrivacyEngine {
                 let was_string = slot.is_string();
                 let plain_bytes =
                     serde_json::to_vec(slot).map_err(|e| PrivacyError::Json(e.to_string()))?;
-                let mut nonce_bytes = [0u8; 12];
-                OsRng.fill_bytes(&mut nonce_bytes);
+                let nonce = Aes256Gcm::generate_nonce(OsRng);
                 let aad = format!("{subject_id}|{field_path}");
                 let ct = cipher
                     .encrypt(
-                        Nonce::from_slice(&nonce_bytes),
+                        &nonce,
                         Payload {
                             msg: &plain_bytes,
                             aad: aad.as_bytes(),
@@ -359,7 +357,7 @@ impl PrivacyEngine {
                     )
                     .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
 
-                let nonce_b64 = B64.encode(nonce_bytes);
+                let nonce_b64 = B64.encode(nonce);
                 let ct_b64 = B64.encode(ct);
                 if was_string {
                     *slot = Value::String(format!(
@@ -548,10 +546,8 @@ impl PrivacyEngine {
     }
 }
 
-fn random_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
-    key
+pub(crate) fn random_key() -> [u8; 32] {
+    Aes256Gcm::generate_key(OsRng).into()
 }
 
 fn parse_kek(raw: &str) -> Result<[u8; 32], PrivacyError> {
@@ -587,19 +583,18 @@ fn wrap_dek(
     subject_id: &str,
     dek: &[u8; 32],
 ) -> Result<(Vec<u8>, [u8; 12]), PrivacyError> {
-    let mut nonce = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    let nonce = Aes256Gcm::generate_nonce(OsRng);
     let wrapped = Aes256Gcm::new_from_slice(kek)
         .map_err(|e| PrivacyError::Crypto(e.to_string()))?
         .encrypt(
-            Nonce::from_slice(&nonce),
+            &nonce,
             Payload {
                 msg: dek,
                 aad: subject_id.as_bytes(),
             },
         )
         .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
-    Ok((wrapped, nonce))
+    Ok((wrapped, nonce.into()))
 }
 
 fn unwrap_dek(
@@ -675,7 +670,7 @@ mod tests {
     async fn subject_keys_are_stored_one_by_one_and_the_old_map_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(SecurityStore::open(&dir.path().join("security.redb")).unwrap());
-        let kek = [7u8; 32];
+        let kek = random_key();
         let dek = random_key();
         let (wrapped_dek, wrap_nonce) = wrap_dek(&kek, "old", &dek).unwrap();
         let entry = |shredded| StoredSubjectDek {
@@ -725,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn envelope_encrypt_decrypt_and_crypto_shred() {
-        let engine = PrivacyEngine::with_kek([7u8; 32]);
+        let engine = PrivacyEngine::with_kek(random_key());
         let schema = r#"{
             "type": "object",
             "properties": {
