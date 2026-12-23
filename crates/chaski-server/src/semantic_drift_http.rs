@@ -18,11 +18,11 @@ struct SemanticDriftState {
 }
 
 /// Builds the `/v1/schemas/drift/*` router gated by [`SecurityManager`] when enforce mode is enabled.
-pub fn build_semantic_drift_router(security: Arc<SecurityManager>) -> Router {
-    let state = SemanticDriftState {
-        detector: Arc::new(SemanticDriftDetector::default()),
-        security,
-    };
+pub fn build_semantic_drift_router(
+    detector: Arc<SemanticDriftDetector>,
+    security: Arc<SecurityManager>,
+) -> Router {
+    let state = SemanticDriftState { detector, security };
 
     Router::new()
         .route("/v1/schemas/drift/contracts", post(register_contract))
