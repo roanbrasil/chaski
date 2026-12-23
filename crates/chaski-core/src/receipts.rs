@@ -30,7 +30,7 @@ impl Broker {
 
     /// Compares receipts with the log once, before the first publish after a start.
     pub(crate) async fn check_receipts(&self) -> BrokerResult<()> {
-        if self.quorum.is_none() {
+        if self.raft().is_none() {
             self.receipts_checked
                 .get_or_try_init(|| self.recover_receipts())
                 .await?;

@@ -480,11 +480,25 @@ fn is_checked_by_handler(method: &Method, path: &str) -> bool {
                 | "/v1/namespaces/{ns}/streams/{stream}/outbox/flush"
                 | "/admin/v1/streams/{ns}/{name}/forks"
                 | "/admin/v1/streams/{ns}/{name}/promote"
+                | "/v1/events/guarded-publish"
                 | "/mcp"
                 | "/a2a"
                 | "/admin/v1/cluster/forward/streams/{ns}/{stream}/events"
         )
         || (method == Method::POST && path == "/admin/v1/approvals/{approval_id}/resolve")
+}
+
+/// Routes that compute an answer from their input alone. Any verified caller may use them.
+fn is_calculation(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path,
+            "/v1/context/select"
+                | "/v1/commerce/mandates/verify"
+                | "/v1/commerce/agreements/verify"
+                | "/v1/commerce/evidence/build"
+                | "/v1/commerce/evidence/verify"
+        )
 }
 
 pub(crate) async fn enforce(
@@ -537,6 +551,7 @@ async fn authorize_route(
     }
     let method = request.method().clone();
     if is_checked_by_handler(&method, path)
+        || is_calculation(&method, path)
         || matches!(path, "/.well-known/agent-card.json" | "/ai/v1/models")
         || (path == "/metrics" && caller.principal().has_role("metrics"))
     {
@@ -568,12 +583,37 @@ async fn authorize_route(
             let name = body["name"].as_str().unwrap_or_default().to_owned();
             (Action::CreateStream, body_namespace(&body), name)
         }
-        ("POST", "/admin/v1/agents", _) => {
+        (
+            "POST",
+            "/admin/v1/agents"
+            | "/v1/ai/cache/entries"
+            | "/v1/ai/cache/lookup"
+            | "/v1/ai/cache/events"
+            | "/v1/events/idempotency/evaluate"
+            | "/v1/events/storm/check",
+            _,
+        ) => {
             let (rest, body) = read_json(request).await?;
             request = rest;
             (
                 Action::ManageAgents,
                 body_namespace(&body),
+                "agents".to_owned(),
+            )
+        }
+        ("GET", "/v1/events/idempotency/records", _) => {
+            #[derive(serde::Deserialize)]
+            struct Scope {
+                #[serde(default)]
+                namespace: String,
+            }
+            let axum::extract::Query(scope) = request
+                .extract_parts::<axum::extract::Query<Scope>>()
+                .await
+                .map_err(IntoResponse::into_response)?;
+            (
+                Action::ManageAgents,
+                normalize_namespace(&scope.namespace),
                 "agents".to_owned(),
             )
         }
@@ -617,7 +657,7 @@ pub(crate) fn auth_error_response(err: &AuthError) -> Response {
         AuthError::InvalidPolicy(_) => StatusCode::BAD_REQUEST,
         AuthError::AuditTampered { .. } | AuthError::LockedOut(_) => StatusCode::CONFLICT,
         AuthError::AuditCapacity(reason) => return (StatusCode::INSUFFICIENT_STORAGE,[("retry-after","5")],Json(serde_json::json!({"code":"STORAGE_CAPACITY_EXHAUSTED","error":reason,"retry_after_ms":5000}))).into_response(),
-        AuthError::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
+        AuthError::Storage(_) | AuthError::AuditUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         AuthError::Broker(_) | AuthError::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
@@ -638,7 +678,9 @@ pub(crate) fn auth_error_status(err: &AuthError) -> Status {
         AuthError::AuditCapacity(_) => {
             Status::resource_exhausted("audit storage capacity exhausted")
         }
-        AuthError::Storage(_) => Status::unavailable("authorization storage unavailable"),
+        AuthError::Storage(_) | AuthError::AuditUnavailable(_) => {
+            Status::unavailable("authorization storage unavailable")
+        }
         _ => Status::internal(err.to_string()),
     }
 }

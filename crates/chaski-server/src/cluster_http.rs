@@ -82,6 +82,14 @@ pub struct ClusterConfig {
     /// Secret peers must present on `/internal/raft/*`. Defaults to `CHASKI_RAFT_SHARED_SECRET`.
     #[serde(default, skip_serializing)]
     pub shared_secret: Option<String>,
+    /// Quorum mode only: run the background driver that heartbeats and elects a leader after a
+    /// silence. Set to `false` to elect by hand through `/admin/v1/cluster/elect`.
+    #[serde(default = "default_auto_elect")]
+    pub auto_elect: bool,
+}
+
+const fn default_auto_elect() -> bool {
+    true
 }
 
 impl std::fmt::Debug for ClusterConfig {
@@ -90,6 +98,7 @@ impl std::fmt::Debug for ClusterConfig {
             .field("node_id", &self.node_id)
             .field("peers", &self.peers)
             .field("auto_elect_standalone", &self.auto_elect_standalone)
+            .field("auto_elect", &self.auto_elect)
             .field(
                 "shared_secret",
                 &self.shared_secret.as_ref().map(|_| "[redacted]"),
@@ -107,11 +116,13 @@ impl ClusterConfig {
             peers: BTreeMap::new(),
             auto_elect_standalone: true,
             shared_secret: None,
+            auto_elect: true,
         }
     }
 
-    /// Reads `CHASKI_CLUSTER_NODE_ID` (default `1`) and `CHASKI_CLUSTER_PEERS`
-    /// (`2=http://host:port,3=...`). Without peers the node runs standalone.
+    /// Reads `CHASKI_CLUSTER_NODE_ID` (default `1`), `CHASKI_CLUSTER_PEERS`
+    /// (`2=http://host:port,3=...`) and `CHASKI_CLUSTER_AUTO_ELECT` (quorum mode; `false`, `0` or
+    /// `no` disables the election driver). Without peers the node runs standalone.
     ///
     /// # Errors
     /// Returns an error if either variable is malformed.
@@ -155,6 +166,9 @@ impl ClusterConfig {
             auto_elect_standalone: urls.is_empty(),
             peers: urls,
             shared_secret: None,
+            auto_elect: !std::env::var("CHASKI_CLUSTER_AUTO_ELECT").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no")
+            }),
         })
     }
 

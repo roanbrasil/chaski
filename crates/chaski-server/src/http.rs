@@ -271,7 +271,7 @@ async fn create_stream(
         cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
     }
 
-    let summary = state.broker.create_stream(cfg)?;
+    let summary = state.broker.create_stream_replicated(cfg).await?;
     Ok((
         StatusCode::CREATED,
         Json(StreamInfoJson {
@@ -898,7 +898,11 @@ impl IntoResponse for HttpError {
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
-            BrokerError::ControlPlane(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // A follower or a leader without a majority is a retryable condition, not a fault.
+            BrokerError::ControlPlane(_)
+            | BrokerError::Log(
+                chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
+            ) => StatusCode::SERVICE_UNAVAILABLE,
             BrokerError::Log(_) | BrokerError::Decode(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
@@ -937,4 +941,27 @@ async fn ack_receipt(
         .broker
         .ack_receipt(&stream.stream_id, &q.group, q.partition, q.sequence)?;
     Ok(Json(serde_json::json!({"receipt":receipt})))
+}
+
+#[cfg(test)]
+mod quorum_status_tests {
+    use super::*;
+    use chaski_log::LogError;
+
+    #[test]
+    fn a_missing_majority_or_leader_is_a_retryable_503_and_other_log_errors_stay_500() {
+        let status = |e: LogError| HttpError(BrokerError::Log(e)).into_response().status();
+        assert_eq!(
+            status(LogError::NoQuorum { acks: 1, needed: 2 }),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(LogError::NotLeader { leader_id: Some(2) }),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(LogError::Meta("disk".into())),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 }

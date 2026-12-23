@@ -1,6 +1,7 @@
 //! Startup policy for a local TLS terminator and file-mounted administrator secrets.
 use crate::ServerConfig;
 use anyhow::{Context, ensure};
+use chaski_auth::AuditPolicy;
 use std::{env, fs::File, io::Read, path::Path};
 
 fn read_secret(path: &Path) -> anyhow::Result<String> {
@@ -90,15 +91,19 @@ pub(crate) fn check_exposure(config: &ServerConfig, protected: bool) -> anyhow::
 }
 
 /// Reads `CHASKI_AUDIT_DURABILITY`: `background`, or `required` to make each allowed operation wait
-/// until its audit entry is on disk. The restricted profile always requires it.
+/// until its audit entry is on disk. The restricted profile and
+/// `CHASKI_AUDIT_POLICY=mandatory` always require it.
 pub(crate) fn audit_required() -> anyhow::Result<bool> {
-    let restricted = env::var_os("CHASKI_SECURITY_PROFILE").is_some();
+    let restricted = env::var_os("CHASKI_SECURITY_PROFILE").is_some()
+        || AuditPolicy::from_env() == AuditPolicy::Mandatory;
     match env::var("CHASKI_AUDIT_DURABILITY").as_deref() {
         Err(env::VarError::NotPresent) => Ok(restricted),
         Ok("required") => Ok(true),
         Ok("background") if !restricted => Ok(false),
         Ok("background") => {
-            anyhow::bail!("the restricted profile needs CHASKI_AUDIT_DURABILITY=required")
+            anyhow::bail!(
+                "the restricted profile and CHASKI_AUDIT_POLICY=mandatory need CHASKI_AUDIT_DURABILITY=required"
+            )
         }
         _ => anyhow::bail!("CHASKI_AUDIT_DURABILITY must be background or required"),
     }

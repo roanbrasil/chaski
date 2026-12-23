@@ -26,9 +26,13 @@ use crate::envelope::{
 use crate::error::{BrokerError, BrokerResult};
 use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
 
-/// Payload bytes after which a history read stops adding events.
+mod consumer;
+mod replication;
+pub use replication::ControlHandler;
+
 /// Stream that holds the security audit chain.
 pub(crate) const SECURITY_AUDIT_STREAM: &str = "_sys.audit.security";
+/// Payload bytes after which a history read stops adding events.
 pub(crate) const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 4096;
 
@@ -147,7 +151,8 @@ pub struct Broker {
     lightweight: bool,
     pub(crate) log: Arc<EmbeddedLogStore>,
     writers: std::sync::OnceLock<crate::append_queue::Writers>,
-    pub(crate) quorum: Option<Arc<chaski_log::RaftNode>>,
+    pub(crate) quorum: std::sync::OnceLock<Arc<chaski_log::RaftNode>>,
+    replication: replication::Replication,
     pub(crate) meta: Arc<MetaStore>,
     pub(crate) publish_locks: [tokio::sync::Mutex<()>; 128],
     /// Set once receipts and log agree again after a restart.
@@ -249,6 +254,23 @@ impl Broker {
         peers: Vec<u64>,
         transport: Arc<dyn chaski_log::RaftTransport>,
     ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
+        Self::open_quorum_with(root, id, peers, transport, Vec::new()).await
+    }
+
+    /// Like [`Broker::open_quorum`], registering control-plane handlers before the node recovers.
+    ///
+    /// Entries above the applied marker are replayed during recovery. A handler registered
+    /// afterwards would miss them, so permissions or schemas must be wired through here.
+    ///
+    /// # Errors
+    /// Same as [`Broker::open_quorum`], and when a handler prefix is invalid.
+    pub async fn open_quorum_with(
+        root: &Path,
+        id: u64,
+        peers: Vec<u64>,
+        transport: Arc<dyn chaski_log::RaftTransport>,
+        handlers: Vec<(String, Arc<dyn ControlHandler>)>,
+    ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
         if peers
             .iter()
             .copied()
@@ -263,12 +285,18 @@ impl Broker {
         }
         let dir = root.join("quorum-v1");
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
+        let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
+        for (prefix, handler) in handlers {
+            broker.register_control_handler(&prefix, handler)?;
+        }
+        // The hook needs the broker and the node needs the hook, so the node is attached last.
         let node = Arc::new(
             chaski_log::RaftNode::new(id, peers, store, transport)
+                .with_hook(broker.raft_hook())
                 .recover(&dir)
                 .await?,
         );
-        let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&node)))?;
+        broker.attach_raft(Arc::clone(&node))?;
         Ok((broker, node))
     }
 
@@ -276,14 +304,14 @@ impl Broker {
         data_dir: &Path,
         lightweight: bool,
         metadata_dir: Option<&Path>,
-        quorum: Option<Arc<chaski_log::RaftNode>>,
+        shared_log: Option<Arc<EmbeddedLogStore>>,
     ) -> BrokerResult<Arc<Self>> {
         let (metadata_path, store) = crate::volumes::open(data_dir, metadata_dir)?;
         let meta = Arc::new(store);
-        let log = if let Some(node) = &quorum {
-            Arc::clone(node.store())
-        } else {
-            Arc::new(EmbeddedLogStore::open(data_dir)?)
+        let clustered = shared_log.is_some();
+        let log = match shared_log {
+            Some(log) => log,
+            None => Arc::new(EmbeddedLogStore::open(data_dir)?),
         };
         let streams = meta.list_streams("")?;
         #[cfg(unix)]
@@ -310,7 +338,8 @@ impl Broker {
             readiness: Arc::default(),
             commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
-            quorum,
+            quorum: std::sync::OnceLock::new(),
+            replication: replication::Replication::default(),
             log,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -321,7 +350,7 @@ impl Broker {
             schema_validator: RwLock::new(None),
         });
 
-        if broker.quorum.is_none() {
+        if !clustered {
             broker.spawn_background_tasks();
         }
         Ok(broker)
@@ -415,7 +444,7 @@ impl Broker {
     /// # Errors
     /// Returns storage errors.
     pub async fn maintain_streams(&self) -> BrokerResult<()> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -487,7 +516,7 @@ impl Broker {
 
     /// Validates a stream configuration and fills in its defaults.
     pub(crate) fn checked_config(&self, mut config: StreamConfig) -> BrokerResult<StreamConfig> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             if config.compaction_enabled
                 || config.retention_max_age_ms != 0
                 || config.retention_max_bytes != 0
@@ -567,7 +596,14 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on storage failure.
     pub async fn delete_stream(&self, namespace: &str, name: &str) -> BrokerResult<bool> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
+            // The deletion would reach only this member, and recovery would restore the data
+            // from the Raft log on its next restart.
+            return Err(BrokerError::InvalidArgument(
+                "deleting a stream is not supported on a clustered broker".into(),
+            ));
+        }
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -593,7 +629,7 @@ impl Broker {
         stream: &str,
         partitions: u32,
     ) -> BrokerResult<()> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -650,6 +686,7 @@ impl Broker {
         opts: &SubscriptionOptions,
         partition: u32,
     ) -> BrokerResult<u64> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(&opts.namespace), &opts.stream);
         let group = &opts.consumer_group;
         let members = self.members.read().await;
@@ -668,8 +705,8 @@ impl Broker {
             return Err(BrokerError::InvalidArgument("seek requires an inactive durable group, a valid partition and no pending deliveries".into()));
         }
         let next = self.start_sequence(&id, partition, opts).await?;
-        self.meta
-            .set_cursor(&id, group, partition, next.saturating_sub(1))?;
+        self.group_set_cursor(&id, group, partition, next.saturating_sub(1))
+            .await?;
         Ok(next)
     }
 
@@ -696,7 +733,7 @@ impl Broker {
         namespace: &str,
         name: &str,
     ) -> BrokerResult<CompactionStats> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -777,12 +814,14 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
+    #[allow(clippy::too_many_lines)]
     pub async fn publish(
         &self,
         namespace: &str,
         stream: &str,
         mut event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
+        self.ready_leader().await?;
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
         let meta = self
@@ -805,9 +844,13 @@ impl Broker {
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
-        let _guard = self.lock_message(&id, &message_id).await?;
+        let mut guard = Some(self.lock_message(&id, &message_id).await?);
         let payload_sha256 = sha256_hex(&event.payload);
-        if let Some(existing) = self.find_receipt(&meta, &message_id).await? {
+        let known = match self.recent_receipt(&id, &message_id) {
+            Some(recent) => Some(recent),
+            None => self.find_receipt(&meta, &message_id).await?,
+        };
+        if let Some(existing) = known {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
                 return Err(BrokerError::IdempotencyConflict {
                     message_id,
@@ -827,7 +870,7 @@ impl Broker {
         let current_ns = now_ns();
         let record = envelope_to_log_record(&event);
 
-        if self.quorum.is_some() && event.deliver_at_ns > current_ns {
+        if self.raft().is_some() && event.deliver_at_ns > current_ns {
             return Err(BrokerError::InvalidArgument(
                 "delayed quorum writes are unsupported".into(),
             ));
@@ -865,33 +908,53 @@ impl Broker {
         }
 
         let partition = self.select_partition(&event.partition_key, meta.config.partitions);
-        let receipt = self
-            .append_publish(&id, partition, meta.config.fsync_policy, record)
-            .await?;
-
-        self.commits
-            .publish(
+        if self.raft().is_some() {
+            // A quorum round can take seconds. Holding the bucket would queue unrelated
+            // events behind it. Apply decides repetitions from the log, so the lock is not needed.
+            guard.take();
+        }
+        // In cluster mode the applied entry stores the receipt and wakes subscribers on every node.
+        let replicated = self
+            .replicate(
                 &id,
+                &meta,
+                partition,
+                meta.config.fsync_policy,
+                record.clone(),
                 &message_id,
-                &chaski_log::IdempotencyRecord {
-                    partition,
-                    sequence: receipt.first_sequence,
-                    timestamp_ns: receipt.timestamp_ns,
-                    payload_sha256,
-                },
-                // A standalone log can rebuild the receipt, so only the event needs a sync.
-                self.quorum.is_some(),
+                &payload_sha256,
             )
             .await?;
-
-        self.notify_stream(&id).await;
+        let (receipt, deduplicated) = if let Some(outcome) = replicated {
+            outcome
+        } else {
+            let receipt = self
+                .append_publish(&id, partition, meta.config.fsync_policy, record)
+                .await?;
+            self.commits
+                .publish(
+                    &id,
+                    &message_id,
+                    &chaski_log::IdempotencyRecord {
+                        partition,
+                        sequence: receipt.first_sequence,
+                        timestamp_ns: receipt.timestamp_ns,
+                        payload_sha256,
+                    },
+                    // A standalone log can rebuild the receipt, so only the event needs a sync.
+                    false,
+                )
+                .await?;
+            self.notify_stream(&id).await;
+            (receipt, false)
+        };
 
         Ok(PublishOutcome {
             message_id,
-            partition,
+            partition: receipt.partition,
             sequence: receipt.first_sequence,
             timestamp_ns: receipt.timestamp_ns,
-            deduplicated: false,
+            deduplicated,
         })
     }
 
@@ -939,7 +1002,7 @@ impl Broker {
                 envelope_to_log_record(&event)
             })
             .collect();
-        if let Some(node) = &self.quorum {
+        if let Some(node) = self.raft() {
             node.propose_append(id.clone(), 0, policy, records).await?;
         } else {
             self.log.append(&id, 0, policy, records).await?;
@@ -953,7 +1016,7 @@ impl Broker {
     /// # Errors
     /// Rejects invalid counts, quorum mode and repeated configuration.
     pub fn segment_writers(&self, count: usize) -> BrokerResult<()> {
-        if !(1..=16).contains(&count) || self.quorum.is_some() {
+        if !(1..=16).contains(&count) || self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "expected 1..16 standalone segment lanes".into(),
             ));
@@ -975,7 +1038,7 @@ impl Broker {
         {
             return Ok(writers.append(id, partition, record).await?);
         }
-        if let Some(node) = &self.quorum {
+        if let Some(node) = self.raft() {
             Ok(node
                 .propose_append(
                     id.clone(),
@@ -1028,7 +1091,7 @@ impl Broker {
                 payload_sha256,
             };
             self.commits
-                .publish(&id, &item.id, &settled, self.quorum.is_some())
+                .publish(&id, &item.id, &settled, self.raft().is_some())
                 .await?;
             self.meta.finish_delayed(&key)?;
             self.notify_stream(&id).await;
@@ -1151,6 +1214,7 @@ impl Broker {
         self: &Arc<Self>,
         mut opts: SubscriptionOptions,
     ) -> BrokerResult<mpsc::Receiver<Delivery>> {
+        self.ready_leader().await?;
         opts.namespace = normalize_namespace(&opts.namespace);
         let id = StreamId::new(&opts.namespace, &opts.stream);
         let meta = self
@@ -1328,6 +1392,10 @@ impl Broker {
             if tx.is_closed() {
                 return;
             }
+            // Only the leader hands out records. A follower ends the stream and the client reconnects.
+            if self.require_leader().is_err() {
+                return;
+            }
             let Ok(Some(stream)) = self.meta.get_stream(&id) else {
                 return;
             };
@@ -1368,7 +1436,7 @@ impl Broker {
                         .filter(|r| r.sequence == item.sequence && !r.is_expired(current_ns))
                     else {
                         warn!(stream=%id,partition=item.partition,sequence=item.sequence,"pending record expired or compacted");
-                        let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                        let _ = self.group_remove(&id, &group, &item.delivery_id).await;
                         continue;
                     };
                     if item.attempt >= opts.max_deliveries {
@@ -1377,7 +1445,7 @@ impl Broker {
                             .await
                             .is_ok()
                         {
-                            let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                            let _ = self.group_remove(&id, &group, &item.delivery_id).await;
                         }
                         continue;
                     }
@@ -1387,7 +1455,7 @@ impl Broker {
                         item.attempt = item.attempt.saturating_add(1);
                         item.consumer_id.clone_from(&opts.consumer_id);
                         item.visible_at_ns = now_ns().saturating_add(vis_ns);
-                        if !matches!(self.meta.renew(&id, &group, &old, &item), Ok(true)) {
+                        if !matches!(self.group_renew(&id, &group, &old, &item).await, Ok(true)) {
                             continue;
                         }
 
@@ -1432,7 +1500,7 @@ impl Broker {
                             };
                             let initial = start.saturating_sub(1);
                             if !matches!(
-                                self.meta.dispatch(&id, &group, p, None, initial, None),
+                                self.group_advance(&id, &group, p, None, initial).await,
                                 Ok(true)
                             ) {
                                 continue;
@@ -1460,26 +1528,21 @@ impl Broker {
                     };
 
                     if records.is_empty() && stats.message_count == 0 {
-                        let _ = self.meta.dispatch(
-                            &id,
-                            &group,
-                            p,
-                            Some(cursor),
-                            stats.next_sequence.saturating_sub(1),
-                            None,
-                        );
+                        let _ = self
+                            .group_advance(
+                                &id,
+                                &group,
+                                p,
+                                Some(cursor),
+                                stats.next_sequence.saturating_sub(1),
+                            )
+                            .await;
                     }
                     for rec in records {
                         if rec.is_expired(current_ns) {
                             if !matches!(
-                                self.meta.dispatch(
-                                    &id,
-                                    &group,
-                                    p,
-                                    Some(cursor),
-                                    rec.sequence,
-                                    None
-                                ),
+                                self.group_advance(&id, &group, p, Some(cursor), rec.sequence)
+                                    .await,
                                 Ok(true)
                             ) {
                                 break;
@@ -1501,7 +1564,7 @@ impl Broker {
                             visible_at_ns: now_ns().saturating_add(vis_ns),
                         };
                         if !matches!(
-                            self.commits.dispatch(&id, &group, cursor, &lease).await,
+                            self.group_dispatch(&id, &group, cursor, &lease).await,
                             Ok(true)
                         ) {
                             break;
@@ -1552,14 +1615,12 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
-        let removed = if self.audit_acks.load(Ordering::Acquire) {
-            self.commits
-                .ack_with_receipt(&id, group, delivery_id, now_ns())
-                .await?
-        } else {
-            self.commits.ack(&id, group, delivery_id).await?
-        };
+        let receipt_at_ns = self.audit_acks.load(Ordering::Acquire).then(now_ns);
+        let removed = self
+            .group_ack(&id, group, delivery_id, receipt_at_ns)
+            .await?;
         if removed && self.lightweight {
             self.notify_stream(&id).await;
         }
@@ -1578,6 +1639,11 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
+        if self.raft().is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "a clustered broker acknowledges through ack_async".into(),
+            ));
+        }
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = if self.audit_acks.load(Ordering::Acquire) {
             self.meta
@@ -1611,6 +1677,7 @@ impl Broker {
         reason: &str,
         retry_delay_ms: u64,
     ) -> BrokerResult<NackOutcome> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let meta = self
             .meta
@@ -1639,7 +1706,7 @@ impl Broker {
                 .filter(|r| r.sequence == item.sequence)
                 .ok_or_else(|| BrokerError::DeliveryNotFound(delivery_id.to_owned()))?;
             self.send_to_dlq(&id, group, rec, reason).await?;
-            self.meta.remove_in_flight(&id, group, delivery_id)?;
+            self.group_remove(&id, group, delivery_id).await?;
             return Ok(NackOutcome {
                 requeued: false,
                 dead_lettered: true,
@@ -1659,7 +1726,7 @@ impl Broker {
         let old = item.clone();
         item.delivery_id = Uuid::now_v7().to_string();
         item.visible_at_ns = now_ns().saturating_add(backoff_ns);
-        if !self.meta.renew(&id, group, &old, &item)? {
+        if !self.group_renew(&id, group, &old, &item).await? {
             return Err(BrokerError::DeliveryNotFound(delivery_id.to_owned()));
         }
 
@@ -1709,6 +1776,20 @@ impl Broker {
             .publish(&source_stream.namespace, &dlq_name, env)
             .await?;
         Ok(())
+    }
+
+    /// Lists the unacknowledged deliveries of a consumer group, ordered by delivery ID.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::Log`] on metadata failure.
+    pub fn list_group_in_flight(
+        &self,
+        namespace: &str,
+        stream: &str,
+        group: &str,
+    ) -> BrokerResult<Vec<chaski_log::InFlightRecord>> {
+        let id = StreamId::new(normalize_namespace(namespace), stream);
+        Ok(self.meta.list_in_flight(&id, group)?)
     }
 
     /// Returns cursor and in-flight information for a consumer group.
@@ -1777,7 +1858,7 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::Log`] on metadata failure.
-    pub fn reset_cursor(
+    pub async fn reset_cursor(
         &self,
         namespace: &str,
         stream: &str,
@@ -1785,6 +1866,7 @@ impl Broker {
         partition: u32,
         sequence: u64,
     ) -> BrokerResult<()> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let members = self
             .members
@@ -1806,8 +1888,7 @@ impl Broker {
                 "reset requires an inactive durable group and no pending deliveries".into(),
             ));
         }
-        self.meta.set_cursor(&id, group, partition, sequence)?;
-        Ok(())
+        self.group_set_cursor(&id, group, partition, sequence).await
     }
 
     // --- Request-Reply & Streaming Replies ---

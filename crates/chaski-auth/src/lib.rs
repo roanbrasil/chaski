@@ -18,6 +18,7 @@ pub mod guardrails;
 pub mod identity;
 pub mod ingest;
 pub mod manager;
+pub mod mandate;
 pub mod privacy;
 pub mod provenance;
 pub mod rbac;
@@ -26,8 +27,8 @@ pub mod sealed_store;
 pub mod store;
 
 pub use audit::{
-    AuditChain, AuditEntry, AuditVerifyReport, GENESIS_HASH, SECURITY_AUDIT_STREAM,
-    verify_audit_chain,
+    AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport, GENESIS_HASH,
+    SECURITY_AUDIT_STREAM, verify_audit_chain,
 };
 pub use egress::{
     EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget, check_outbound_url,
@@ -49,6 +50,10 @@ pub use identity::{
 };
 pub use ingest::IngestError;
 pub use manager::{SchemaPiiLookup, SecurityManager, Session};
+pub use mandate::{
+    CommerceAgreement, CommerceMandate, EvidenceBundle, verify_agreement_against_mandate,
+    verify_mandate,
+};
 pub use privacy::{
     DecryptSummary, ENVELOPE_ALG, ENVELOPE_MARKER, PII_ENCRYPTED_HEADER, PII_FIELDS_HEADER,
     PII_SUBJECT_HEADER, PrivacyEngine, PrivacyError, SHREDDED_PLACEHOLDER, STRING_ENVELOPE_PREFIX,

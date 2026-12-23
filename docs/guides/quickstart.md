@@ -14,7 +14,7 @@ cargo run --release -p chaski-cli -- server \
 Built-in endpoints immediately available:
 
 - **Web Console**: `http://127.0.0.1:8080/ui`
-- **Interactive OpenAPI 3.1 Docs**: `http://127.0.0.1:8080/docs` (`128` endpoints)
+- **Interactive OpenAPI 3.1 Docs**: `http://127.0.0.1:8080/docs` (API reference)
 - **AsyncAPI 3.0**: `http://127.0.0.1:8080/asyncapi.json`
 - **LLMAPI / `llms.txt` / `AGENTS.md`**: `/llmapi.json`, `/llms.txt`, `/AGENTS.md`
 - **CSA/OWASP AgBOM**: `http://127.0.0.1:8080/agbom.json`

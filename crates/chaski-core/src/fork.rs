@@ -80,7 +80,7 @@ impl Broker {
         request: ForkRequest,
     ) -> BrokerResult<StreamSummary> {
         let invalid = |reason: &str| Err(BrokerError::InvalidArgument(reason.to_owned()));
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return invalid("quorum streams cannot be forked");
         }
         let source = self.stream_metadata(namespace, source)?;

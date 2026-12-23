@@ -17,6 +17,56 @@ use tracing::error;
 
 use crate::error::{AuthError, AuthResult};
 
+/// Default bounded queue capacity for the dedicated batched audit writer.
+pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 256;
+
+/// Default maximum audit entries coalesced into a single durable batch write.
+pub const DEFAULT_AUDIT_MAX_BATCH: usize = 64;
+
+/// Governs how audit write failures or queue backpressure are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditPolicy {
+    /// Log a warning and allow the request to proceed if audit persistence fails.
+    BestEffort,
+    /// Fail closed (reject the operation) whenever audit backpressure triggers or durable
+    /// persistence fails — required for regulated environments.
+    Mandatory,
+}
+
+impl AuditPolicy {
+    /// Loads [`AuditPolicy`] from `CHASKI_AUDIT_POLICY` (`"mandatory"` or `"best_effort"`).
+    #[must_use]
+    pub fn from_env() -> Self {
+        if std::env::var("CHASKI_AUDIT_POLICY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("mandatory"))
+        {
+            Self::Mandatory
+        } else {
+            Self::BestEffort
+        }
+    }
+}
+
+/// Live operational telemetry for the dedicated batched audit writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditStats {
+    /// Active audit policy (`best_effort` or `mandatory`).
+    pub policy: AuditPolicy,
+    /// Configured bounded queue capacity.
+    pub queue_capacity: usize,
+    /// Configured maximum entries per durable batch.
+    pub max_batch_size: usize,
+    /// Total durable batches committed via `append_audit_batch`.
+    pub batches_committed: u64,
+    /// Total individual audit entries durably confirmed.
+    pub entries_committed: u64,
+    /// Requests rejected by bounded-queue backpressure before saturation.
+    pub queue_rejected: u64,
+    /// Durable batch write failures observed.
+    pub write_failures: u64,
+}
+
 /// System stream storing tamper-evident hash-chained security audit entries.
 pub const SECURITY_AUDIT_STREAM: &str = "_sys.audit.security";
 
@@ -192,8 +242,8 @@ struct Pending {
     done: Option<oneshot::Sender<AuthResult<AuditEntry>>>,
 }
 
-const QUEUE: usize = 256;
-const BATCH: usize = 64;
+const QUEUE: usize = DEFAULT_AUDIT_QUEUE_CAPACITY;
+const BATCH: usize = DEFAULT_AUDIT_MAX_BATCH;
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 const PAGE: usize = 500;

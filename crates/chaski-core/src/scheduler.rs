@@ -451,6 +451,10 @@ impl EventScheduler {
     /// Evaluates all schedules at `current_ns` and fires every due, non-paused schedule once
     /// (coalescing any missed intervals). A schedule that cannot fire stays due.
     pub async fn tick_once(&self, current_ns: i64) -> Vec<FireResult> {
+        // A clustered follower cannot publish. Keep the state for the leader.
+        if !self.broker.accepts_writes() {
+            return Vec::new();
+        }
         let _firing = self.firing.lock().await;
         let due: Vec<ScheduleRecord> = self
             .schedules

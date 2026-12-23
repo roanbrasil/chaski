@@ -3,6 +3,7 @@
 
 pub mod backpressure;
 pub mod budget;
+pub mod context_selector;
 pub mod dag;
 pub mod error;
 pub mod gather;
@@ -13,12 +14,18 @@ pub mod registry;
 pub mod saga;
 pub mod semantic;
 pub mod semantic_effect;
+pub mod semantic_idempotency;
 pub mod state;
+pub mod storm_guard;
 pub mod tasks;
 
 pub use budget::{
     BUDGETS_AUDIT_STREAM, BudgetGuard, BudgetReservation, BudgetSnapshot, CreateBudgetRequest,
     ReserveBudgetRequest, SettleBudgetRequest,
+};
+pub use context_selector::{
+    ContextChunk, ContextSelectionRequest, ContextSelectionResult, ContextSelectorStats,
+    MinimumContextSelector, SelectedContextChunk,
 };
 pub use dag::{
     DAGS_STREAM, DagNodeSpec, DagNodeState, DagNodeStatus, DagOrchestrator, DagRecord, DagStatus,
@@ -50,7 +57,15 @@ pub use semantic::{
     CosineSemanticRouter, DEFAULT_VECTOR_DIM, EmbedderFn, SemanticRouteMatch, cosine_similarity,
     hash_embed,
 };
+pub use semantic_idempotency::{
+    CorroboratingEvidence, IdempotencyEvaluation, IdempotencyOutcome, IdempotencyRecord,
+    SemanticEventCandidate, SemanticIdempotencyEngine, SemanticIdempotencyStats,
+};
 pub use state::{KvEntry, KvStore, ObjectStore};
+pub use storm_guard::{
+    CausalEventStep, EventStormGuard, StormGuardConfig, StormGuardStats, StormVerdict,
+    StormViolationKind,
+};
 pub use tasks::{
     ApprovalRequest, ApprovalStatus, SteeringSignal, TaskArtifact, TaskManager, TaskRecord,
     TaskState, hash_json_args,

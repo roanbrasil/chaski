@@ -772,6 +772,38 @@ async fn an_action_of_unknown_outcome_is_checked_before_it_runs_again() {
 }
 
 #[tokio::test]
+async fn guarded_publish_obeys_the_rules_of_every_other_publish() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("red", "orders");
+    node.stream("blue", "orders");
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let send = async |namespace: &str, stream: &str, kind: &str, id: &str| {
+        let event = json!({ "namespace": namespace, "stream": stream, "event_type": kind,
+                            "event_id": id, "agent_id": "human:boss", "entity_id": "order-1",
+                            "canonical_effect": "paid", "payload": { "ok": true } });
+        node.post("/v1/events/guarded-publish", Some(&red), event)
+            .await
+    };
+    assert_eq!(send("blue", "orders", "paid", "1").await.0, 403);
+    assert_eq!(send("red", "_sys.audit.security", "paid", "1").await.0, 403);
+    assert_eq!(send("red", "orders", "approval.decided", "1").await.0, 403);
+
+    // A failed publish leaves nothing behind that would swallow the retry.
+    assert_eq!(send("red", "missing", "paid", "1").await.0, 404);
+    let (status, body) = send("red", "orders", "paid", "1").await;
+    assert_eq!(status, 201, "{body}");
+    let stored = node.running.broker.read_events("red", "orders", 1, 10);
+    let stored = stored.await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].event.as_ref().unwrap().sender, "agent:red");
+    let (status, body) = send("red", "orders", "paid", "1").await;
+    assert_eq!((status.as_u16(), &body["published"]), (200, &json!(false)));
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn forks_need_permissions_on_both_streams() {
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;

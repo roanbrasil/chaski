@@ -55,6 +55,11 @@ pub fn build_auth_router(security: Arc<SecurityManager>) -> Router {
         .route("/admin/v1/auth/audit/verify", get(verify_audit))
         .route("/admin/v1/auth/enforce", post(set_enforce))
         .route("/admin/v1/auth/check", post(check_authz))
+        .route("/admin/v1/auth/audit/stats", get(get_audit_stats))
+        .route(
+            "/admin/v1/auth/audit/policy",
+            get(get_audit_policy).put(set_audit_policy),
+        )
         .route(
             "/admin/v1/auth/egress",
             get(get_egress_policy).put(update_egress_policy),
@@ -498,6 +503,31 @@ async fn verify_delegation(
             )
                 .into_response()
         })
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditPolicyBody {
+    policy: chaski_auth::AuditPolicy,
+}
+
+async fn get_audit_stats(State(state): State<AuthState>) -> Json<Value> {
+    Json(serde_json::to_value(state.security.audit_stats()).unwrap_or_default())
+}
+
+async fn get_audit_policy(State(state): State<AuthState>) -> Json<Value> {
+    Json(json!({ "policy": state.security.audit_policy() }))
+}
+
+async fn set_audit_policy(
+    Extension(caller): Extension<Caller>,
+    State(state): State<AuthState>,
+    Json(body): Json<AuditPolicyBody>,
+) -> Result<Json<Value>, AuthHttpError> {
+    state
+        .security
+        .set_audit_policy(body.policy, &caller.actor(""))
+        .await?;
+    Ok(Json(json!({ "policy": state.security.audit_policy() })))
 }
 
 async fn list_privacy_subjects(State(state): State<AuthState>) -> Json<Value> {

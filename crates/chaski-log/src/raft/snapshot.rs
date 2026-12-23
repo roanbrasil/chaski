@@ -1,6 +1,8 @@
 //! Local append-only state snapshots. Preserve command boundaries for old peers.
 use super::durable::{TABLE, err};
-use super::{FsyncPolicy, LogResult, RaftCommand, RaftEntry, RaftNode, ReplicatedRecord, StreamId};
+use super::{
+    DedupKey, FsyncPolicy, LogResult, RaftCommand, RaftEntry, RaftNode, ReplicatedRecord, StreamId,
+};
 use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
@@ -15,33 +17,64 @@ struct Header {
     partition: u32,
     fsync: FsyncPolicy,
     records: Vec<(usize, usize, usize, i64, u64, i64)>,
+    /// Fields added with the replicated apply path. Pages written before it decode with defaults.
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    dedup: Option<DedupKey>,
+    /// `(kind, body)` of a control command. An append has none.
+    #[serde(default)]
+    control: Option<(String, String)>,
 }
 fn encode(entry: &RaftEntry) -> LogResult<Vec<u8>> {
-    let RaftCommand::AppendBatch {
-        stream,
-        partition,
-        fsync,
-        records,
-    } = &entry.command;
-    let header = Header {
-        term: entry.term,
-        index: entry.index,
-        stream: stream.clone(),
-        partition: *partition,
-        fsync: *fsync,
-        records: records
-            .iter()
-            .map(|r| {
-                (
-                    r.key.len(),
-                    r.headers.len(),
-                    r.payload.len(),
-                    r.timestamp_ns,
-                    r.ttl_ms,
-                    r.deliver_at_ns,
-                )
-            })
-            .collect(),
+    let (header, records): (Header, &[ReplicatedRecord]) = match &entry.command {
+        RaftCommand::AppendBatch {
+            stream,
+            partition,
+            fsync,
+            records,
+            context,
+            dedup,
+        } => (
+            Header {
+                term: entry.term,
+                index: entry.index,
+                stream: stream.clone(),
+                partition: *partition,
+                fsync: *fsync,
+                records: records
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.key.len(),
+                            r.headers.len(),
+                            r.payload.len(),
+                            r.timestamp_ns,
+                            r.ttl_ms,
+                            r.deliver_at_ns,
+                        )
+                    })
+                    .collect(),
+                context: context.clone(),
+                dedup: dedup.clone(),
+                control: None,
+            },
+            records,
+        ),
+        RaftCommand::Control { kind, body } => (
+            Header {
+                term: entry.term,
+                index: entry.index,
+                stream: StreamId::new("", ""),
+                partition: 0,
+                fsync: FsyncPolicy::default(),
+                records: Vec::new(),
+                context: None,
+                dedup: None,
+                control: Some((kind.clone(), body.clone())),
+            },
+            &[],
+        ),
     };
     let mut bytes = serde_json::to_vec(&header).map_err(err)?;
     bytes.push(b'\n');
@@ -80,15 +113,21 @@ fn decode(data: &[u8]) -> LogResult<RaftEntry> {
     if !rest.is_empty() {
         return Err(err("snapshot trailing bytes"));
     }
-    Ok(RaftEntry {
-        term: h.term,
-        index: h.index,
-        command: RaftCommand::AppendBatch {
+    let command = match h.control {
+        Some((kind, body)) => RaftCommand::Control { kind, body },
+        None => RaftCommand::AppendBatch {
             stream: h.stream,
             partition: h.partition,
             fsync: h.fsync,
             records,
+            context: h.context,
+            dedup: h.dedup,
         },
+    };
+    Ok(RaftEntry {
+        term: h.term,
+        index: h.index,
+        command,
     })
 }
 

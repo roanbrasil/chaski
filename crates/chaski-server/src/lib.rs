@@ -2,15 +2,18 @@
 
 pub mod a2a_http;
 mod actions_http;
+pub mod agentic_publish_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
 mod boundary;
 pub mod budget_http;
 pub mod cluster_http;
+pub mod commerce_http;
 pub mod config;
 pub mod connect_http;
 pub mod context_http;
+pub mod context_selector_http;
 pub mod dag_http;
 pub mod db_http;
 pub mod discovery_http;
@@ -38,8 +41,12 @@ pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
 mod security_profile;
+pub mod semantic_cache_http;
 mod semantic_delivery;
+pub mod semantic_drift_http;
+pub mod semantic_idempotency_http;
 pub mod snapshot_http;
+pub mod storm_guard_http;
 mod stream_access;
 mod subscription_preview;
 pub mod ui;
@@ -307,6 +314,11 @@ where
         Arc::clone(&agent_registry),
         Arc::clone(&task_manager),
     ));
+    // In quorum mode no operator calls an election: the node elects and heartbeats on its own.
+    let quorum_driver = replicated
+        .as_ref()
+        .filter(|_| cluster.auto_elect)
+        .map(|(node, _)| node.spawn_driver());
     let (raft_node, raft_transport) = if let Some(pair) = replicated {
         pair
     } else {
@@ -506,33 +518,60 @@ where
             Arc::clone(&chaskidb),
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
-        ))
-        .merge(auth_http::build_auth_router(sec_for_task))
-        .merge(cluster_http::build_cluster_router(
-            raft_for_task,
-            raft_transport_for_task,
-            local_http_url,
-            raft_secret,
-        ))
-        .merge(scheduler_http::build_scheduler_router(sched_for_task))
-        .merge(memory_http::build_memory_router(
-            Arc::clone(&broker_for_task),
-            mem_for_task,
-        ))
-        .merge(ingest)
-        .merge(obs_http::build_obs_router(
-            Arc::clone(&broker_for_task),
-            schema_for_task,
-            agents_for_task.clone(),
-            tasks_for_task,
-            ai_for_task,
-            mcp_for_task,
-            a2a_for_task,
-            Arc::clone(&chaskidb),
-            egress_for_obs,
-        ))
-        .merge(openapi_http::build_openapi_router())
-        .merge(ui::build_ui_router());
+        ));
+        let drift_detector = Arc::new(chaski_schema::SemanticDriftDetector::default());
+        let idempotency_engine = Arc::new(chaski_agents::SemanticIdempotencyEngine::default());
+        let storm_guard = Arc::new(chaski_agents::EventStormGuard::default());
+        let router = router
+            .merge(commerce_http::build_commerce_router(Arc::clone(
+                &sec_for_task,
+            )))
+            .merge(semantic_drift_http::build_semantic_drift_router(
+                Arc::clone(&drift_detector),
+            ))
+            .merge(
+                semantic_idempotency_http::build_semantic_idempotency_router(Arc::clone(
+                    &idempotency_engine,
+                )),
+            )
+            .merge(context_selector_http::build_context_selector_router())
+            .merge(storm_guard_http::build_storm_guard_router(Arc::clone(
+                &storm_guard,
+            )))
+            .merge(semantic_cache_http::build_semantic_cache_router())
+            .merge(agentic_publish_http::build_agentic_publish_router(
+                Arc::clone(&broker_for_task),
+                Arc::clone(&sec_for_task),
+                storm_guard,
+                idempotency_engine,
+                drift_detector,
+            ))
+            .merge(auth_http::build_auth_router(sec_for_task))
+            .merge(cluster_http::build_cluster_router(
+                raft_for_task,
+                raft_transport_for_task,
+                local_http_url,
+                raft_secret,
+            ))
+            .merge(scheduler_http::build_scheduler_router(sched_for_task))
+            .merge(memory_http::build_memory_router(
+                Arc::clone(&broker_for_task),
+                mem_for_task,
+            ))
+            .merge(ingest)
+            .merge(obs_http::build_obs_router(
+                Arc::clone(&broker_for_task),
+                schema_for_task,
+                agents_for_task.clone(),
+                tasks_for_task,
+                ai_for_task,
+                mcp_for_task,
+                a2a_for_task,
+                Arc::clone(&chaskidb),
+                egress_for_obs,
+            ))
+            .merge(openapi_http::build_openapi_router())
+            .merge(ui::build_ui_router());
         let router = if let Some(policy) = governance {
             router.layer(axum::Extension(policy))
         } else {
@@ -560,6 +599,9 @@ where
         };
 
         let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
+        if let Some(driver) = quorum_driver {
+            driver.abort();
+        }
         let _ = chaskidb.checkpoint_hnsw().await;
         sec_for_shutdown.drain_audit().await;
         broker_for_task.flush().await?;

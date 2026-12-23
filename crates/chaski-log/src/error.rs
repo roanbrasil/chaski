@@ -86,6 +86,15 @@ pub enum LogError {
         needed: usize,
     },
 
+    /// An earlier append with the same key stored different content.
+    #[error("idempotency conflict: stored digest {expected}, new digest {actual}")]
+    IdempotencyConflict {
+        /// Digest of the stored content.
+        expected: String,
+        /// Digest of the rejected content.
+        actual: String,
+    },
+
     /// Raft transport or replication error.
     #[error("raft error: {0}")]
     Raft(String),

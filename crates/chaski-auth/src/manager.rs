@@ -9,7 +9,10 @@ use chaski_core::{Broker, now_ns};
 use serde_json::json;
 use tokio::sync::RwLock;
 
-use crate::audit::{AuditChain, AuditEntry, AuditVerifyReport};
+use crate::audit::{
+    AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport, DEFAULT_AUDIT_MAX_BATCH,
+    DEFAULT_AUDIT_QUEUE_CAPACITY, audit_timing,
+};
 use crate::egress::{EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget};
 use crate::error::{AuthError, AuthResult};
 use crate::governance::{
@@ -31,6 +34,7 @@ use crate::store::SecurityStore;
 const STORE_KEY_EGRESS: &str = "egress.policy";
 const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
 const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
+const STORE_KEY_AUDIT_POLICY: &str = "auth.audit_policy";
 
 /// Looks up the PII field paths a stream's registered schema declares, by `(namespace, stream)`.
 pub type SchemaPiiLookup = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
@@ -66,6 +70,7 @@ pub struct SecurityManager {
     audit: AuditChain,
     /// An allowed operation waits until its audit entry is on disk.
     audit_required: AtomicBool,
+    audit_locked: AtomicBool,
     egress: Arc<EgressFirewall>,
     guardrails: Arc<DataPlaneGuardrails>,
     provenance: Arc<ProvenanceEngine>,
@@ -103,6 +108,7 @@ impl SecurityManager {
             rbac: RbacEngine::with_default_rules(),
             audit,
             audit_required: AtomicBool::new(false),
+            audit_locked: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(EgressPolicy::from_env())),
             guardrails: Arc::new(DataPlaneGuardrails::new(
                 DataPlaneGuardrailPolicy::from_env(),
@@ -131,6 +137,10 @@ impl SecurityManager {
     pub fn open(broker: Arc<Broker>, enforce_locked: bool, db_path: &Path) -> AuthResult<Self> {
         let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::Storage)?);
         let audit = AuditChain::new(Arc::clone(&broker));
+        let audit_required = store
+            .load::<AuditPolicy>(STORE_KEY_AUDIT_POLICY)
+            .map_err(AuthError::Storage)?
+            == Some(AuditPolicy::Mandatory);
         let egress_policy = store
             .load::<EgressPolicy>(STORE_KEY_EGRESS)
             .map_err(AuthError::Storage)?
@@ -151,7 +161,8 @@ impl SecurityManager {
             jwt_verifier: RwLock::new(None),
             rbac: RbacEngine::with_store(Arc::clone(&store))?,
             audit,
-            audit_required: AtomicBool::new(false),
+            audit_required: AtomicBool::new(audit_required),
+            audit_locked: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(egress_policy)),
             guardrails: Arc::new(DataPlaneGuardrails::new(guardrail_policy)),
             provenance: Arc::new(
@@ -191,9 +202,13 @@ impl SecurityManager {
     }
 
     /// Chooses whether an allowed operation must wait until its audit entry is on disk, and is
-    /// refused if that fails. Otherwise entries are written in the background.
+    /// refused if that fails. Otherwise the saved policy applies, which by default writes entries
+    /// in the background.
     pub fn require_audit(&self, required: bool) {
-        self.audit_required.store(required, Ordering::Relaxed);
+        self.audit_locked.store(required, Ordering::Relaxed);
+        if required {
+            self.audit_required.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Waits until the audit entries queued so far have been handled.
@@ -471,6 +486,63 @@ impl SecurityManager {
                 "",
                 "applied",
                 if enforce { "enabled" } else { "disabled" },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Returns counters of the audit writer.
+    #[must_use]
+    pub fn audit_stats(&self) -> AuditStats {
+        let timing = audit_timing();
+        AuditStats {
+            policy: self.audit_policy(),
+            queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
+            max_batch_size: DEFAULT_AUDIT_MAX_BATCH,
+            batches_committed: timing.batches,
+            entries_committed: timing.locks,
+            queue_rejected: timing.refused,
+            write_failures: timing.failures,
+        }
+    }
+
+    /// Whether an operation waits for its audit entry.
+    #[must_use]
+    pub fn audit_policy(&self) -> AuditPolicy {
+        if self.audit_required.load(Ordering::Relaxed) {
+            AuditPolicy::Mandatory
+        } else {
+            AuditPolicy::BestEffort
+        }
+    }
+
+    /// Changes the audit policy. The choice survives restarts.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::LockedOut`] when relaxing a policy that the configuration demands, and
+    /// [`AuthError::Storage`] if the choice cannot be saved.
+    pub async fn set_audit_policy(&self, policy: AuditPolicy, actor: &str) -> AuthResult<()> {
+        let mandatory = policy == AuditPolicy::Mandatory;
+        if !mandatory && self.audit_locked.load(Ordering::Relaxed) {
+            return Err(AuthError::LockedOut(
+                "the configuration of this broker requires a durable audit".to_owned(),
+            ));
+        }
+        self.persist(STORE_KEY_AUDIT_POLICY, &policy)?;
+        self.audit_required.store(mandatory, Ordering::SeqCst);
+        self.audit
+            .append(
+                actor,
+                "audit_policy.update",
+                "default",
+                "security",
+                "",
+                "applied",
+                if mandatory {
+                    "mandatory"
+                } else {
+                    "best_effort"
+                },
             )
             .await;
         Ok(())

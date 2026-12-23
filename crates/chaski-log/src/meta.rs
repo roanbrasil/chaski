@@ -159,6 +159,40 @@ impl MetaStore {
 
     // --- Streams ---
 
+    /// Stores a stream decided elsewhere (a Raft entry), keeping its original identity.
+    ///
+    /// Creates the stream when absent. When it exists with another `stream_id`, the replicated
+    /// identity wins so that every member names the same incarnation. Partitions only grow.
+    ///
+    /// # Errors
+    /// Returns [`LogError::Meta`] on storage failure.
+    pub fn adopt_stream(&self, adopted: &StreamMetadata) -> LogResult<()> {
+        let tx = self.db.begin_write().map_err(meta_error)?;
+        {
+            let mut streams = tx.open_table(STREAMS_TABLE).map_err(meta_error)?;
+            let key = adopted.config.id().key();
+            let current: Option<StreamMetadata> =
+                match streams.get(key.as_str()).map_err(meta_error)? {
+                    Some(raw) => Some(serde_json::from_str(raw.value())?),
+                    None => None,
+                };
+            let merged = match current {
+                None => adopted.clone(),
+                Some(mut current) => {
+                    current.stream_id.clone_from(&adopted.stream_id);
+                    current.config.partitions =
+                        current.config.partitions.max(adopted.config.partitions);
+                    current
+                }
+            };
+            let encoded = serde_json::to_string(&merged)?;
+            streams
+                .insert(key.as_str(), encoded.as_str())
+                .map_err(meta_error)?;
+        }
+        tx.commit().map_err(meta_error)
+    }
+
     /// Persists a new stream configuration. Fails if the stream already exists.
     ///
     /// # Errors
