@@ -37,6 +37,7 @@ mod security_profile;
 pub mod semantic_cache_http;
 mod semantic_delivery;
 pub mod semantic_drift_http;
+pub mod semantic_idempotency_http;
 pub mod snapshot_http;
 mod stream_access;
 mod subscription_preview;
@@ -492,6 +493,9 @@ where
         .merge(semantic_drift_http::build_semantic_drift_router(
             Arc::clone(&sec_for_task),
         ))
+        .merge(
+            semantic_idempotency_http::build_semantic_idempotency_router(Arc::clone(&sec_for_task)),
+        )
         .merge(cluster_http::build_cluster_router(
             raft_for_task,
             raft_transport_for_task,

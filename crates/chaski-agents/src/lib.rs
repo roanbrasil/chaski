@@ -13,6 +13,7 @@ pub mod registry;
 pub mod saga;
 pub mod semantic;
 pub mod semantic_effect;
+pub mod semantic_idempotency;
 pub mod state;
 pub mod tasks;
 
@@ -49,6 +50,10 @@ pub use saga::{
 pub use semantic::{
     CosineSemanticRouter, DEFAULT_VECTOR_DIM, EmbedderFn, SemanticRouteMatch, cosine_similarity,
     hash_embed,
+};
+pub use semantic_idempotency::{
+    CorroboratingEvidence, IdempotencyEvaluation, IdempotencyOutcome, IdempotencyRecord,
+    SemanticEventCandidate, SemanticIdempotencyEngine, SemanticIdempotencyStats,
 };
 pub use state::{KvEntry, KvStore, ObjectStore};
 pub use tasks::{
