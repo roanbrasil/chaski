@@ -922,7 +922,7 @@ impl Broker {
             normalize_envelope(event);
             records.push(envelope_to_log_record(event));
         }
-        let receipt = if let Some(node) = &self.quorum {
+        let receipt = if let Some(node) = self.quorum.get() {
             node.propose_append(id.clone(), 0, chaski_log::FsyncPolicy::Always, records)
                 .await?
         } else {
