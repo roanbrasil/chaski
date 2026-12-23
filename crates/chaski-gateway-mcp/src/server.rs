@@ -13,6 +13,9 @@ use chaski_auth::{
     Action, AuthzRequest, IngestError, Principal, SecurityManager, ToolDecision,
     ToolEvaluationRequest,
 };
+use chaski_core::actions::{
+    ACTIONS_RESOURCE, ActionError, ActionLedger, BeginAction, RESOLVED_EVENT,
+};
 use chaski_core::{
     Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EVALS_AUDIT_STREAM,
     EvalCompareRequest, EventPipeEngine, EventScheduler, ForkRequest, StreamQuery, StreamSummary,
@@ -68,6 +71,7 @@ pub struct McpGateway {
     scheduler: Arc<EventScheduler>,
     pipes: Arc<EventPipeEngine>,
     budgets: Arc<BudgetGuard>,
+    actions: Option<Arc<ActionLedger>>,
     proxy: Arc<McpProxy>,
     security: Option<Arc<SecurityManager>>,
     triggers: Arc<WebhookTriggerManager>,
@@ -105,6 +109,7 @@ impl McpGateway {
             scheduler,
             pipes,
             budgets,
+            actions: None,
             proxy,
             security: None,
             triggers,
@@ -159,6 +164,13 @@ impl McpGateway {
         self.sagas = sagas;
         self.scheduler = scheduler;
         self.pipes = pipes;
+        self
+    }
+
+    /// Attaches the [`ActionLedger`] behind the action tools.
+    #[must_use]
+    pub fn with_actions(mut self, actions: Arc<ActionLedger>) -> Self {
+        self.actions = Some(actions);
         self
     }
 
@@ -497,6 +509,54 @@ impl McpGateway {
                     "properties": {
                         "namespace": { "type": "string", "default": "default" },
                         "fork": { "type": "string" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_action_begin",
+                "Ask before running an action with external effects, such as a payment or an e-mail. Follow 'decision': execute (run it, then call chaski_action_finish with the token), wait, use_result (it already happened), or check (its outcome is unknown: look in the external system and call chaski_action_resolve; do not run it).",
+                json!({
+                    "type": "object",
+                    "required": ["action_id", "tool"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "action_id": { "type": "string", "description": "Names the business action, the same in every retry, e.g. refund-order-1042" },
+                        "tool": { "type": "string", "description": "Operation, e.g. payments.refund" },
+                        "arguments": { "type": "object" },
+                        "lease_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 60 },
+                        "idempotent": { "type": "boolean", "default": false, "description": "Only true if the external system itself ignores a repeated action_id" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_action_finish",
+                "Report the outcome of an action you were told to execute. If you do not know whether it happened, do not call this.",
+                json!({
+                    "type": "object",
+                    "required": ["action_id", "token", "happened"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "action_id": { "type": "string" },
+                        "token": { "type": "string" },
+                        "happened": { "type": "boolean", "description": "false only if it certainly did not happen" },
+                        "result": { "description": "Result to give to later callers" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_action_resolve",
+                "Settle an action whose outcome is unknown, after checking the external system.",
+                json!({
+                    "type": "object",
+                    "required": ["action_id", "happened"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "action_id": { "type": "string" },
+                        "happened": { "type": "boolean" },
+                        "result": { "description": "What the check found" }
                     }
                 }),
                 false,
@@ -959,6 +1019,9 @@ impl McpGateway {
             "chaski_query_stream" => self.tool_query_stream(ctx, &args).await,
             "chaski_fork_stream" => self.tool_fork_stream(ctx, &args).await,
             "chaski_promote_fork" => self.tool_promote_fork(ctx, &args).await,
+            "chaski_action_begin" => self.tool_action_begin(ctx, &args).await,
+            "chaski_action_finish" => self.tool_action_finish(ctx, &args).await,
+            "chaski_action_resolve" => self.tool_action_resolve(ctx, &args).await,
             "chaski_saga_start" => self.tool_saga_start(ctx, &args).await,
             "chaski_saga_get" => self.tool_saga_get(ctx, &args).await,
             "chaski_schedule_create" => self.tool_schedule_create(ctx, &args).await,
@@ -1292,19 +1355,9 @@ impl McpGateway {
         self.authorize_read(ctx, &ns, name).await?;
         let changes = self.broker.fork_changes(&ns, name).await?;
         let source = changes.source.clone();
-        if let Some(security) = self.enforcing() {
-            for event_type in &changes.event_types {
-                let request = AuthzRequest {
-                    action: Action::Publish,
-                    namespace: &source.namespace,
-                    stream: &source.name,
-                    event_type,
-                };
-                security
-                    .authorize(proven(ctx)?, &request)
-                    .await
-                    .map_err(|e| McpError::Forbidden(e.to_string()))?;
-            }
+        for event_type in &changes.event_types {
+            self.authorize_event(ctx, &source.namespace, &source.name, event_type)
+                .await?;
         }
         let done = self.broker.promote_fork(&ns, name, changes).await?;
         Ok(ToolCallResult::ok_json(json!({
@@ -1312,6 +1365,101 @@ impl McpGateway {
             "promoted": done.promoted,
             "already_present": done.already_present,
         })))
+    }
+
+    async fn authorize_event(
+        &self,
+        ctx: &RequestContext,
+        namespace: &str,
+        stream: &str,
+        event_type: &str,
+    ) -> McpResult<()> {
+        let Some(security) = self.enforcing() else {
+            return Ok(());
+        };
+        let request = AuthzRequest {
+            action: Action::Publish,
+            namespace,
+            stream,
+            event_type,
+        };
+        security
+            .authorize(proven(ctx)?, &request)
+            .await
+            .map_err(|e| McpError::Forbidden(e.to_string()))
+    }
+
+    /// Runs a synced ledger operation off the async threads.
+    async fn on_ledger<T: serde::Serialize + Send + 'static>(
+        &self,
+        work: impl FnOnce(&ActionLedger) -> Result<T, ActionError> + Send + 'static,
+    ) -> McpResult<ToolCallResult> {
+        let ledger = self
+            .actions
+            .clone()
+            .ok_or_else(|| McpError::NotFound("action ledger".to_owned()))?;
+        let done = tokio::task::spawn_blocking(move || work(&ledger))
+            .await
+            .unwrap_or_else(|e| Err(ActionError::Storage(e.to_string())))
+            .map_err(|e| match e {
+                ActionError::NotFound(_) => McpError::NotFound(e.to_string()),
+                ActionError::Storage(reason) => {
+                    chaski_core::BrokerError::ControlPlane(reason).into()
+                }
+                ActionError::Invalid(_) | ActionError::Conflict(_) => {
+                    McpError::InvalidParams(e.to_string())
+                }
+            })?;
+        Ok(ToolCallResult::ok_json(serde_json::to_value(done)?))
+    }
+
+    async fn tool_action_begin(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let mut body = args.clone();
+        if let Some(body) = body.as_object_mut() {
+            body.remove("namespace");
+        }
+        let request: BeginAction =
+            serde_json::from_value(body).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+        self.authorize_event(ctx, &ns, ACTIONS_RESOURCE, &request.tool)
+            .await?;
+        let executor = subject(ctx);
+        self.on_ledger(move |ledger| ledger.begin(&ns, &executor, &request))
+            .await
+    }
+
+    async fn tool_action_finish(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let id = required_arg(args, "action_id")?.to_owned();
+        let token = required_arg(args, "token")?.to_owned();
+        let (happened, result) = outcome(args)?;
+        self.authorize(ctx, Action::Publish, &ns, ACTIONS_RESOURCE)
+            .await?;
+        self.on_ledger(move |ledger| ledger.finish(&ns, &id, &token, happened, result))
+            .await
+    }
+
+    async fn tool_action_resolve(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let id = required_arg(args, "action_id")?.to_owned();
+        let (happened, result) = outcome(args)?;
+        self.authorize_event(ctx, &ns, ACTIONS_RESOURCE, RESOLVED_EVENT)
+            .await?;
+        let resolver = subject(ctx);
+        self.on_ledger(move |ledger| ledger.resolve(&ns, &id, &resolver, happened, result))
+            .await
     }
 
     async fn tool_saga_start(
@@ -1746,6 +1894,20 @@ fn proven(ctx: &RequestContext) -> McpResult<&Principal> {
     ctx.principal
         .as_ref()
         .ok_or_else(|| McpError::Forbidden("credential required".to_owned()))
+}
+
+fn subject(ctx: &RequestContext) -> String {
+    ctx.principal
+        .as_ref()
+        .map_or_else(|| "anonymous".to_owned(), |p| p.subject.clone())
+}
+
+fn outcome(args: &Value) -> McpResult<(bool, Value)> {
+    let happened = args
+        .get("happened")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| McpError::InvalidParams("missing 'happened'".to_owned()))?;
+    Ok((happened, args.get("result").cloned().unwrap_or_default()))
 }
 
 fn namespace_arg(ctx: &RequestContext, args: &Value) -> String {

@@ -1,6 +1,7 @@
 //! Single-binary Chaski broker server library.
 
 pub mod a2a_http;
+mod actions_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
@@ -55,6 +56,7 @@ use chaski_agents::{
     ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::{SealedStore, SecurityManager};
+use chaski_core::actions::ActionLedger;
 use chaski_core::{
     Broker, CoalescingWindowEngine, Durable, DurableInbox, EventPipeEngine, EventScheduler,
     MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
@@ -281,6 +283,7 @@ where
     let _ = sagas.rebuild_from_log("default").await;
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
+    let actions = Arc::new(ActionLedger::open(&config.data_dir.join("actions.redb"))?);
     let mcp_gateway = Arc::new(
         McpGateway::new(
             Arc::clone(&broker),
@@ -290,6 +293,7 @@ where
         )
         .with_memory_store(Arc::clone(&memory_store))
         .with_budget_guard(Arc::clone(&budgets))
+        .with_actions(Arc::clone(&actions))
         .with_workflow_engines(
             Arc::clone(&sagas),
             Arc::clone(&scheduler),
@@ -463,6 +467,7 @@ where
             Arc::clone(&sec_for_task),
         ))
         .merge(forks_http::router(Arc::clone(&broker_for_task)))
+        .merge(actions_http::router(actions))
         .merge(snapshot_http::build_snapshot_router(Arc::clone(
             &broker_for_task,
         )))

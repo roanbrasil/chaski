@@ -14,7 +14,7 @@ cargo run --release -p chaski-cli -- server \
 Built-in endpoints immediately available:
 
 - **Web Console**: `http://127.0.0.1:8080/ui`
-- **Interactive OpenAPI 3.1 Docs**: `http://127.0.0.1:8080/docs` (`123` endpoints)
+- **Interactive OpenAPI 3.1 Docs**: `http://127.0.0.1:8080/docs` (`128` endpoints)
 - **AsyncAPI 3.0**: `http://127.0.0.1:8080/asyncapi.json`
 - **LLMAPI / `llms.txt` / `AGENTS.md`**: `/llmapi.json`, `/llms.txt`, `/AGENTS.md`
 - **CSA/OWASP AgBOM**: `http://127.0.0.1:8080/agbom.json`
@@ -77,7 +77,7 @@ Built-in endpoints immediately available:
 
 ## 3. Native MCP & A2A Discovery
 
-Chaski exposes **21 native MCP tools** over stateless Streamable HTTP (`/mcp`) and an **A2A v1.0 Agent Card** (`/.well-known/agent-card.json`):
+Chaski exposes **24 native MCP tools** over stateless Streamable HTTP (`/mcp`) and an **A2A v1.0 Agent Card** (`/.well-known/agent-card.json`):
 
 ```bash
 # List native MCP tools

@@ -687,6 +687,91 @@ async fn the_audit_chain_verifies_past_one_page_and_across_restarts() {
 }
 
 #[tokio::test]
+async fn an_action_of_unknown_outcome_is_checked_before_it_runs_again() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let (blue, _) = node.key(Some(&admin), "agent:blue", "blue", "agent").await;
+    for rule in [
+        json!({ "id": "no-wires", "effect": "deny", "subjects": ["agent:*"],
+                "actions": ["publish"], "namespaces": ["*"],
+                "streams": ["_actions"], "event_types": ["bank.*"] }),
+        json!({ "id": "humans-settle", "effect": "deny", "subjects": ["agent:*"],
+                "actions": ["publish"], "namespaces": ["*"],
+                "streams": ["_actions"], "event_types": ["action.resolved"] }),
+    ] {
+        let rule = json!({ "rule": rule });
+        let policies = "/admin/v1/auth/policies";
+        let (status, body) = node.post(policies, Some(&admin), rule).await;
+        assert!(status.is_success(), "{body}");
+    }
+    let actions = "/admin/v1/actions/red";
+    let refund = |tool: &str| {
+        json!({ "action_id": "refund-1", "tool": tool,
+                "arguments": { "order": 1 }, "lease_seconds": 1 })
+    };
+    let pay = refund("payments.refund");
+    assert_eq!(node.post(actions, None, pay.clone()).await.0, 401);
+    assert_eq!(node.post(actions, Some(&blue), pay.clone()).await.0, 403);
+    assert_eq!(
+        node.post(actions, Some(&red), refund("bank.wire")).await.0,
+        403
+    );
+    let (status, body) = node.post(actions, Some(&red), pay.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["decision"], "execute");
+    assert_eq!(body["action"]["executor"], "agent:red");
+    let token = body["token"].clone();
+
+    // The agent disappears, and so does the broker.
+    node.stop().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let node = Node::start(dir.path()).await;
+    let tool = async |name: &str, arguments: Value| {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": { "name": name, "arguments": arguments } });
+        node.post("/mcp", Some(&red), call).await.1
+    };
+    let mut again = pay.clone();
+    again["namespace"] = json!("red");
+    let again = tool("chaski_action_begin", again).await.to_string();
+    assert!(
+        again.contains("check") && !again.contains("token"),
+        "{again}"
+    );
+    let open = format!("{actions}?status=uncertain");
+    let (status, body) = node.call(Method::GET, &open, Some(&red), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body[0]["action_id"], "refund-1");
+    assert!(body[0]["token"].is_null());
+    let (status, _) = node.call(Method::GET, &open, Some(&blue), None).await;
+    assert_eq!(status, 403);
+
+    // This policy leaves the decision to people.
+    let resolve = format!("{actions}/refund-1/resolve");
+    let found = json!({ "happened": false, "result": "no refund at the bank" });
+    assert_eq!(node.post(&resolve, Some(&red), found.clone()).await.0, 403);
+    let refused = json!({ "namespace": "red", "action_id": "refund-1", "happened": false });
+    let refused = tool("chaski_action_resolve", refused).await;
+    assert!(!refused["error"].is_null(), "{refused}");
+    assert_eq!(node.post(&resolve, Some(&admin), found).await.0, 200);
+
+    let (_, body) = node.post(actions, Some(&red), pay.clone()).await;
+    assert_eq!(body["decision"], "execute");
+    assert_eq!(body["action"]["attempt"], 2);
+    let finish = format!("{actions}/refund-1/finish");
+    let done = |token: &Value| json!({ "token": token, "happened": true, "result": { "id": 9 } });
+    assert_eq!(node.post(&finish, Some(&red), done(&token)).await.0, 409);
+    let (status, body) = node.post(&finish, Some(&red), done(&body["token"])).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = node.post(actions, Some(&red), pay).await;
+    assert_eq!(body["decision"], "use_result");
+    assert_eq!(body["action"]["result"]["id"], 9);
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn forks_need_permissions_on_both_streams() {
     let dir = tempdir().unwrap();
     let node = Node::start(dir.path()).await;

@@ -473,6 +473,7 @@ pub(crate) fn has_own_secret(path: &str) -> bool {
 fn is_checked_by_handler(method: &Method, path: &str) -> bool {
     is_stream_route(path)
         || path.starts_with("/a2a/v1/")
+        || path.starts_with("/admin/v1/actions/{ns}")
         || matches!(
             path,
             "/v1/namespaces/{ns}/streams/{stream}/query"

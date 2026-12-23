@@ -158,6 +158,30 @@ class TestPythonSdkParity(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_actions_and_forks_send_what_the_server_expects(self) -> None:
+        _MockChaskiHandler.requests_log.clear()
+        srv = HTTPServer(("127.0.0.1", 0), _MockChaskiHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        client = ChaskiClient(f"http://127.0.0.1:{srv.server_address[1]}")
+        client.begin_action("refund/1", "payments.refund", {"order": 1})
+        client.finish_action("refund/1", "t", happened=True, result={"id": 9})
+        client.resolve_action("refund/1", happened=False)
+        client.fork_stream("orders", "try-1", ttl_seconds=60)
+        client.promote_fork("try-1")
+        srv.shutdown()
+        srv.server_close()
+        paths = [path for _, path, _ in _MockChaskiHandler.requests_log]
+        self.assertEqual(
+            paths,
+            [
+                "/admin/v1/actions/default",
+                "/admin/v1/actions/default/refund%2F1/finish",
+                "/admin/v1/actions/default/refund%2F1/resolve",
+                "/admin/v1/streams/default/orders/forks",
+                "/admin/v1/streams/default/try-1/promote",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
