@@ -710,6 +710,92 @@ async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeati
     }
 }
 
+#[derive(Debug, Default)]
+struct Recorder(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl chaski_core::ControlHandler for Recorder {
+    async fn apply(&self, kind: &str, body: &str) -> chaski_log::LogResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((kind.to_owned(), body.to_owned()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn control_plane_changes_reach_every_member_in_order_and_only_through_the_leader() {
+    use chaski_log::{InMemoryNodeTransport, InMemoryRaftNetwork};
+    use std::sync::Arc;
+    let root = tempdir().unwrap();
+    let network = Arc::new(InMemoryRaftNetwork::new());
+    let mut brokers = Vec::new();
+    let mut nodes = Vec::new();
+    let mut recorders = Vec::new();
+    for id in 1..=3 {
+        let recorder = Arc::new(Recorder::default());
+        let (broker, node) = Broker::open_quorum_with(
+            &root.path().join(id.to_string()),
+            id,
+            vec![1, 2, 3],
+            Arc::new(InMemoryNodeTransport::new(id, network.clone())),
+            vec![("auth.".to_owned(), recorder.clone())],
+        )
+        .await
+        .unwrap();
+        network.register(node.clone()).await;
+        brokers.push(broker);
+        nodes.push(node);
+        recorders.push(recorder);
+    }
+    assert!(nodes[0].start_election().await);
+    for (i, body) in ["key-1", "rule-2", "key-3"].into_iter().enumerate() {
+        let kind = if i == 1 { "auth.rule" } else { "auth.key" };
+        assert!(
+            brokers[0]
+                .replicate_control(kind, body.to_owned())
+                .await
+                .unwrap()
+        );
+    }
+    // A follower refuses, and a kind without a handler is rejected, not dropped.
+    assert!(
+        brokers[1]
+            .replicate_control("auth.key", "x".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        brokers[0]
+            .replicate_control("schema.add", "x".into())
+            .await
+            .is_err()
+    );
+    // Reserved and overlapping prefixes cannot be claimed.
+    let other: Arc<dyn chaski_core::ControlHandler> = Arc::new(Recorder::default());
+    assert!(
+        brokers[0]
+            .register_control_handler("stream.x", other.clone())
+            .is_err()
+    );
+    assert!(
+        brokers[0]
+            .register_control_handler("auth.key", other)
+            .is_err()
+    );
+
+    nodes[0].heartbeat().await.unwrap();
+    let expected = vec![
+        ("auth.key".to_owned(), "key-1".to_owned()),
+        ("auth.rule".to_owned(), "rule-2".to_owned()),
+        ("auth.key".to_owned(), "key-3".to_owned()),
+    ];
+    for recorder in &recorders {
+        assert_eq!(*recorder.0.lock().unwrap(), expected);
+    }
+}
+
 #[tokio::test]
 async fn grouped_segment_receipts_match_data_after_reopen() {
     let root = tempdir().unwrap();
