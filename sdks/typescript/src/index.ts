@@ -1048,4 +1048,112 @@ export class ChaskiClient {
   evaluateSandboxTool(req: Record<string, unknown>): Promise<Record<string, unknown>> {
     return this.request("POST", "/admin/v1/auth/sandbox/evaluate", req);
   }
+
+  // --- Agentic Commerce Broker (Mandates, Co-Signed Agreements & Evidence Bundles) ---
+
+  verifyCommerceMandate(mandate: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/mandates/verify", { mandate });
+  }
+
+  verifyCommerceAgreement(opts: {
+    mandate: Record<string, unknown>;
+    agreement: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/agreements/verify", opts);
+  }
+
+  buildCommerceEvidence(opts: {
+    mandate: Record<string, unknown>;
+    agreement: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+    rail_receipt: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/evidence/build", opts);
+  }
+
+  verifyCommerceEvidence(opts: {
+    bundle: Record<string, unknown>;
+    buyer_public_key_b64: string;
+    seller_public_key_b64: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/commerce/evidence/verify", opts);
+  }
+
+  // --- P2 AI-Native Governance (Semantic Cache Invalidation, Drift, Idempotency, Context, Storm) ---
+
+  semanticCacheInsert(entry: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/ai/cache/entries", entry);
+  }
+
+  semanticCacheLookup(opts: {
+    query: string;
+    query_embedding: number[];
+    namespace?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/ai/cache/lookup", {
+      namespace: opts.namespace ?? this.namespace,
+      query: opts.query,
+      query_embedding: opts.query_embedding,
+    });
+  }
+
+  semanticCacheEvent(event: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/ai/cache/events", event);
+  }
+
+  semanticCacheStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/ai/cache/stats");
+  }
+
+  semanticCacheDecisions(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/ai/cache/decisions");
+  }
+
+  semanticDriftRegisterContract(contract: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/schemas/drift/contracts", contract);
+  }
+
+  semanticDriftListContracts(subject: string): Promise<Record<string, unknown>> {
+    return this.request("GET", `/v1/schemas/drift/contracts/${encodeURIComponent(subject)}`);
+  }
+
+  semanticDriftObserve(subject: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/schemas/drift/observe", { subject, payload });
+  }
+
+  semanticDriftStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/schemas/drift/stats");
+  }
+
+  semanticIdempotencyEvaluate(candidate: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/events/idempotency/evaluate", candidate);
+  }
+
+  semanticIdempotencyRecords(namespace?: string): Promise<Record<string, unknown>> {
+    const ns = encodeURIComponent(namespace ?? this.namespace);
+    return this.request("GET", `/v1/events/idempotency/records?namespace=${ns}`);
+  }
+
+  semanticIdempotencyStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/events/idempotency/stats");
+  }
+
+  selectMinimumContext(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/context/select", req);
+  }
+
+  contextSelectorStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/context/selector/stats");
+  }
+
+  stormGuardCheck(step: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/events/storm/check", step);
+  }
+
+  stormGuardStats(): Promise<Record<string, unknown>> {
+    return this.request("GET", "/v1/events/storm/stats");
+  }
 }

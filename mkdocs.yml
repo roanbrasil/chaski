@@ -1,6 +1,8 @@
 site_name: CHASKI
 site_description: Single-Binary Rust Event-Driven Agentic Architecture (EDAA) Broker & Embedded Hybrid Vector/GraphRAG Database
+site_author: Daath.ai
 site_url: https://chaski.daath.ai/
+copyright: Developed by <a href="https://daath.ai">Daath.ai</a> — Apache-2.0 License
 repo_name: roanbrasil/chaski
 repo_url: https://github.com/roanbrasil/chaski
 edit_uri: edit/main/docs/
@@ -87,6 +89,12 @@ nav:
       - Reliable storage and broker comparison: benchmarks/reliability.md
       - Write queue, replication and vector migration: benchmarks/queue-and-replication.md
       - Core Architecture: design/00-architecture.md
+      - Agentic Commerce Broker: design/agentic-commerce-broker.md
+      - Event-Driven Semantic Cache Invalidation: design/event-driven-semantic-cache.md
+      - Semantic Contract Drift Detection: design/semantic-contract-drift.md
+      - Semantic Idempotency & Deduplication: design/semantic-idempotency.md
+      - Minimum Sufficient Context Selection: design/minimum-sufficient-context.md
+      - Event Storm Prevention: design/event-storm-prevention.md
       - Roadmap: design/01-roadmap.md
       - Semantic Event Architecture: design/02-semantic-architecture-roadmap.md
       - Phase 1 Benchmarks: benchmarks/phase-1.md
