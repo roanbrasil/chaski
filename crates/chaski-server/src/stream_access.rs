@@ -185,7 +185,7 @@ impl Access {
         bool::from(self.admin.ct_eq(Sha256::digest(token).as_slice()))
     }
     pub(crate) fn permit(self: &Arc<Self>, token: &str) -> Option<Permit> {
-        let hash = format!("{:x}", Sha256::digest(token));
+        let hash = chaski_core::sha256_hex(token.as_bytes());
         let grant = self.grants.read().ok()?.get(&hash)?.clone();
         let permit = Permit {
             grant,
@@ -292,7 +292,7 @@ async fn issue(
     };
     state
         .update(|m| {
-            m.insert(format!("{:x}", Sha256::digest(&token)), grant.clone());
+            m.insert(chaski_core::sha256_hex(token.as_bytes()), grant.clone());
             Ok(())
         })
         .await?;

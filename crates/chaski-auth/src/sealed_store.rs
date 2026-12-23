@@ -6,8 +6,8 @@
 
 use std::path::Path;
 
-use aes_gcm::aead::{Aead as _, KeyInit as _, OsRng, Payload};
-use aes_gcm::{AeadCore as _, Aes256Gcm, Nonce};
+use aes_gcm::aead::{Aead as _, Generate as _, KeyInit as _, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use chaski_core::RegistryStore;
 
 use crate::privacy::configured_kek;
@@ -71,9 +71,12 @@ impl SealedStore {
         let (nonce, msg) = sealed
             .split_at_checked(NONCE_LEN)
             .ok_or_else(|| format!("'{key}' is truncated"))?;
+        let nonce: &Nonce<_> = nonce
+            .try_into()
+            .map_err(|_| format!("'{key}' is truncated"))?;
         cipher
             .decrypt(
-                Nonce::from_slice(nonce),
+                nonce,
                 Payload {
                     msg,
                     aad: key.as_bytes(),
@@ -99,7 +102,7 @@ impl RegistryStore for SealedStore {
         let Some(cipher) = &self.cipher else {
             return Ok(value.to_vec());
         };
-        let nonce = Aes256Gcm::generate_nonce(OsRng);
+        let nonce = Nonce::generate();
         let sealed = cipher
             .encrypt(
                 &nonce,
@@ -146,5 +149,28 @@ mod tests {
         assert!(SealedStore::with_kek(&path, Some(&other)).is_err());
         assert!(SealedStore::with_kek(&path, None).is_err());
         assert!(SealedStore::with_kek(&path, Some(&kek)).is_ok());
+    }
+
+    /// Data at rest must stay readable when the cipher library changes. The bytes come from
+    /// another AES-256-GCM implementation.
+    #[test]
+    fn values_sealed_by_another_implementation_still_open() {
+        const SEALED: [u8; 30] = [
+            0x34, 0x6b, 0xb1, 0x75, 0xac, 0x8b, 0xa5, 0x36, 0xfe, 0x24, 0xf4, 0xf9, 0xd4, 0x9d,
+            0x03, 0xee, 0xd7, 0x3b, 0xfc, 0x58, 0x65, 0xfd, 0x4c, 0xea, 0x26, 0x0f, 0xe0, 0x2b,
+            0x18, 0x9b,
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let kek: [u8; 32] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let nonce: [u8; NONCE_LEN] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let store = SealedStore::with_kek(&dir.path().join("control.redb"), Some(&kek)).unwrap();
+
+        let raw = [SEALED_PREFIX, &nonce, &SEALED].concat();
+        assert_eq!(
+            store.open_sealed("webhooks", raw).unwrap(),
+            b"signing-secret"
+        );
+        let truncated = [SEALED_PREFIX, &nonce[..5]].concat();
+        assert!(store.open_sealed("webhooks", truncated).is_err());
     }
 }

@@ -86,6 +86,7 @@ pub(crate) fn open(data: &Path, metadata: Option<&Path>) -> LogResult<(PathBuf, 
 
 fn copy_file(source: &Path, target: &Path) -> LogResult<()> {
     use sha2::{Digest, Sha256};
+    use std::io::Read as _;
     let mut input = File::open(source)?;
     let mut output = File::create_new(target)?;
     output.set_permissions(input.metadata()?.permissions())?;
@@ -93,8 +94,16 @@ fn copy_file(source: &Path, target: &Path) -> LogResult<()> {
     output.sync_all()?;
     let hash = |path: &Path| -> LogResult<_> {
         let mut h = Sha256::new();
-        std::io::copy(&mut File::open(path)?, &mut h)?;
-        Ok(h.finalize())
+        let mut file = File::open(path)?;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => return Ok(h.finalize()),
+                Ok(read) => h.update(&buffer[..read]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     };
     if hash(source)? != hash(target)? {
         return Err(invalid("copy verification failed"));

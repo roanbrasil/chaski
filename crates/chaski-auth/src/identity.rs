@@ -3,8 +3,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aes_gcm::aead::OsRng;
-use aes_gcm::aead::rand_core::RngCore as _;
 use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -307,9 +305,7 @@ pub fn is_live(record: &ApiKeyRecord) -> bool {
 }
 
 fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    b64url_encode(&bytes)
+    b64url_encode(&crate::privacy::random_key())
 }
 
 /// JWT claims payload supported by [`JwtVerifier`].

@@ -12,7 +12,6 @@ use chaski_core::Broker;
 use chaski_log::FsyncPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -70,10 +69,8 @@ pub(crate) fn router(
 }
 
 fn digest(value: &impl Serialize) -> Result<String, StatusCode> {
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(value).map_err(|_| BAD)?)
-    ))
+    let json = serde_json::to_vec(value).map_err(|_| BAD)?;
+    Ok(chaski_core::sha256_hex(&json))
 }
 
 fn safe(name: &str) -> bool {
