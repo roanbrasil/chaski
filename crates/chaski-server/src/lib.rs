@@ -35,6 +35,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
+pub mod schema_replication;
 mod security_profile;
 pub mod semantic_cache_http;
 mod semantic_delivery;
@@ -205,6 +206,17 @@ where
     let credential = security_profile::credential(&config)?;
     let cluster_shared_secret = cluster.shared_secret.clone();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
+    // In a cluster the registry exists before the broker: its handler must be registered before
+    // the node recovers, so that entries replayed at startup reach it. Elsewhere it opens after
+    // the broker, because split storage requires the directories to be empty until then.
+    let early_schemas = if replicate {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        Some((registry, control))
+    } else {
+        None
+    };
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -215,11 +227,15 @@ where
             cluster_shared_secret.clone(),
             credential.clone(),
         ));
-        let (broker, node) = Broker::open_quorum(
+        let (broker, node) = Broker::open_quorum_with(
             &config.data_dir,
             cluster.node_id,
             cluster.peers.keys().copied().collect(),
             transport.clone(),
+            early_schemas
+                .iter()
+                .map(|(_, control)| (schema_replication::PREFIX.to_owned(), control.clone() as _))
+                .collect(),
         )
         .await?;
         (broker, Some((node, Some(transport))))
@@ -230,8 +246,19 @@ where
         )
     };
     configure_ingress(&broker, replicate)?;
+    let (schema_registry, schema_control) = if let Some(pair) = early_schemas {
+        pair
+    } else {
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        (registry, control)
+    };
+    let schema_writer =
+        schema_replication::SchemaWriter::new(Arc::clone(&schema_registry), schema_control);
+    if replicate {
+        schema_writer.attach(Arc::clone(&broker));
+    }
     let governance = schema_governance::Governance::load(&broker)?;
-    let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
     let access = stream_access::Access::load(
         &config.data_dir,
         &broker,
@@ -384,6 +411,7 @@ where
 
     let broker_for_task = Arc::clone(&broker);
     let schema_for_task = Arc::clone(&schema_registry);
+    let schema_writer_for_task = Arc::clone(&schema_writer);
     let agents_for_task = Arc::clone(&agent_registry);
     let tasks_for_task = Arc::clone(&task_manager);
     let ai_for_task = Arc::clone(&ai_gateway);
@@ -463,7 +491,7 @@ where
             sagas_for_task,
         ))
         .merge(schema_http::build_schema_router(Arc::clone(
-            &schema_for_task,
+            &schema_writer_for_task,
         )))
         .merge(agents_http::build_agents_router(
             Arc::clone(&agents_for_task),
@@ -775,8 +803,12 @@ where
         false,
         &config.data_dir.join("security.redb"),
     )?);
-    let mut router = http::lightweight(broker.clone(), schemas.clone(), security.clone())
-        .merge(schema_http::build_schema_router(schemas.clone()));
+    let mut router = http::lightweight(broker.clone(), schemas.clone(), security.clone()).merge(
+        schema_http::build_schema_router(schema_replication::SchemaWriter::new(
+            schemas.clone(),
+            schema_replication::SchemaControl::new(schemas.clone()),
+        )),
+    );
     if let Some(policy) = schema_governance::Governance::load(&broker)? {
         router = router.layer(axum::Extension(policy));
     }
