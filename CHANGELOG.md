@@ -68,13 +68,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Control-plane replication hook.** `Broker::open_quorum_with` registers a `ControlHandler` per kind prefix before recovery, and `Broker::replicate_control` returns after a majority committed the change and this node applied it. Permissions and schemas plug into it instead of writing locally.
 
+- **Replicated schema registry.** In quorum mode every registry write (register, delete version/subject, compatibility config, metadata) is a Raft entry applied in order on every member, so a new leader holds the same schemas, IDs and compatibility history. A refused schema is answered as a client error; only a storage failure faults a node. A follower or a leader without a majority answers HTTP 503 (`error_code` 50003).
+
 ### Changed
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- Permissions, schemas and audit-writer state; snapshots are not transferable between nodes.
+- Permissions and audit-writer state; snapshots are not transferable between nodes.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 
