@@ -226,6 +226,19 @@ where
     } else {
         None
     };
+    // The same holds for permissions.
+    let cluster_security = if replicate {
+        Some(SecurityManager::replicated_store(
+            &config.data_dir.join("security.redb"),
+        )?)
+    } else {
+        None
+    };
+    let cluster_grants = if replicate && credential.is_some() {
+        Some(stream_access::replicated(&config.data_dir)?)
+    } else {
+        None
+    };
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -243,6 +256,16 @@ where
             early_schemas
                 .iter()
                 .map(|(_, control)| (schema_replication::PREFIX.to_owned(), control.clone() as _))
+                .chain(
+                    cluster_security
+                        .iter()
+                        .map(|s| (chaski_auth::SECURITY_KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_grants
+                        .iter()
+                        .map(|s| (stream_access::KIND.to_owned(), s.clone() as _)),
+                )
                 .collect(),
         )
         .await?;
@@ -267,16 +290,26 @@ where
         schema_writer.attach(Arc::clone(&broker));
     }
     let governance = schema_governance::Governance::load(&broker)?;
-    let access =
-        stream_access::Access::load(&config.data_dir, &broker, &schema_registry, credential)?;
+    let access = stream_access::Access::load(
+        &config.data_dir,
+        &broker,
+        &schema_registry,
+        credential,
+        cluster_grants.as_ref(),
+    )
+    .await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
-    let security = Arc::new(SecurityManager::open(
-        Arc::clone(&broker),
-        access.is_some(),
-        &config.data_dir.join("security.redb"),
-    )?);
+    let security = if let Some(cluster) = &cluster_security {
+        SecurityManager::open_replicated(Arc::clone(&broker), access.is_some(), cluster).await?
+    } else {
+        Arc::new(SecurityManager::open(
+            Arc::clone(&broker),
+            access.is_some(),
+            &config.data_dir.join("security.redb"),
+        )?)
+    };
     security_profile::check_exposure(&config, security.is_enforcing())?;
     security.require_audit(security_profile::audit_required()?);
     cluster_http::check_exposure(&cluster, security.is_enforcing(), config.http_addr)?;
@@ -814,7 +847,8 @@ where
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker, false)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
+    let access =
+        stream_access::Access::load(&config.data_dir, &broker, &schemas, credential, None).await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
     broker.set_schema_validator(validator).await;
     let security = Arc::new(SecurityManager::open(

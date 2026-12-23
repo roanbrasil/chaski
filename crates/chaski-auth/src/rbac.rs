@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{AuthError, AuthResult};
 use crate::identity::{Principal, PrincipalKind};
+use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
-const STORE_KEY_RULES: &str = "auth.rbac_rules";
+pub(crate) const STORE_KEY_RULES: &str = "auth.rbac_rules";
 
 /// Broker action subject to RBAC/ACL evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,6 +94,8 @@ pub struct AuthzRequest<'a> {
 #[derive(Debug)]
 pub struct RbacEngine {
     rules: RwLock<BTreeMap<String, AclRule>>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: Mutex<()>,
     store: Option<Arc<SecurityStore>>,
 }
 
@@ -100,6 +103,19 @@ impl Default for RbacEngine {
     fn default() -> Self {
         Self::with_default_rules()
     }
+}
+
+fn saved_rules(store: &SecurityStore) -> Result<Option<BTreeMap<String, AclRule>>, String> {
+    let mut saved: Option<BTreeMap<String, AclRule>> = store.load(STORE_KEY_RULES)?;
+    // Earlier builds saved this default without the read restriction.
+    if let Some(rule) = saved
+        .as_mut()
+        .and_then(|rules| rules.get_mut("deny-agent-sys-streams"))
+        && rule.actions == [Action::Publish, Action::DeleteStream]
+    {
+        rule.actions.push(Action::Subscribe);
+    }
+    Ok(saved)
 }
 
 impl RbacEngine {
@@ -189,6 +205,7 @@ impl RbacEngine {
         }
         Self {
             rules: RwLock::new(map),
+            changing: Mutex::new(()),
             store: None,
         }
     }
@@ -199,27 +216,36 @@ impl RbacEngine {
     /// Returns [`AuthError::Storage`] if saved rules exist but cannot be read.
     pub fn with_store(store: Arc<SecurityStore>) -> AuthResult<Self> {
         let mut engine = Self::with_default_rules();
-        let saved: Option<BTreeMap<String, AclRule>> =
-            store.load(STORE_KEY_RULES).map_err(AuthError::Storage)?;
-        if let Some(mut saved) = saved {
-            // Earlier builds saved this default without the read restriction.
-            if let Some(rule) = saved.get_mut("deny-agent-sys-streams")
-                && rule.actions == [Action::Publish, Action::DeleteStream]
-            {
-                rule.actions.push(Action::Subscribe);
-            }
+        if let Some(saved) = saved_rules(&store).map_err(AuthError::Storage)? {
             engine.rules = RwLock::new(saved);
         }
         engine.store = Some(store);
         Ok(engine)
     }
 
-    fn save(&self, rules: &BTreeMap<String, AclRule>) -> AuthResult<()> {
-        self.store.as_ref().map_or(Ok(()), |store| {
-            store
-                .put_json(STORE_KEY_RULES, rules)
-                .map_err(AuthError::Storage)
-        })
+    /// Loads the saved rules again.
+    pub(crate) async fn reload(&self) -> Result<(), String> {
+        if let Some(saved) = self
+            .store
+            .as_ref()
+            .map_or(Ok(None), |store| saved_rules(store))?
+        {
+            *self.rules.write().await = saved;
+        }
+        Ok(())
+    }
+
+    async fn begin(&self) -> AuthResult<Edit<'_>> {
+        Edit::begin(self.store.as_ref(), STORE_KEY_RULES)
+            .await
+            .map_err(AuthError::Storage)
+    }
+
+    async fn save(&self, edit: Edit<'_>, rules: BTreeMap<String, AclRule>) -> AuthResult<()> {
+        if !edit.save(&rules).await.map_err(AuthError::Storage)? {
+            *self.rules.write().await = rules;
+        }
+        Ok(())
     }
 
     /// Inserts or updates an [`AclRule`] live (zero restart).
@@ -227,13 +253,11 @@ impl RbacEngine {
     /// # Errors
     /// Returns [`AuthError::Storage`] if the rule cannot be persisted. The active set is unchanged.
     pub async fn upsert_rule(&self, rule: AclRule) -> AuthResult<()> {
-        let mut guard = self.rules.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.rules.read().await.clone();
         next.insert(rule.id.clone(), rule);
-        self.save(&next)?;
-        *guard = next;
-        drop(guard);
-        Ok(())
+        self.save(edit, next).await
     }
 
     /// Deletes an [`AclRule`] by `id`. Returns `true` if removed.
@@ -241,14 +265,13 @@ impl RbacEngine {
     /// # Errors
     /// Returns [`AuthError::Storage`] if the deletion cannot be persisted.
     pub async fn delete_rule(&self, id: &str) -> AuthResult<bool> {
-        let mut guard = self.rules.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.rules.read().await.clone();
         if next.remove(id).is_none() {
             return Ok(false);
         }
-        self.save(&next)?;
-        *guard = next;
-        drop(guard);
+        self.save(edit, next).await?;
         Ok(true)
     }
 

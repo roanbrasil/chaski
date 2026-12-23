@@ -10,12 +10,13 @@ use std::sync::Arc;
 use chaski_core::now_ns;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::rbac::matches_glob;
+use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
-const STORE_KEY_POLICIES: &str = "sandbox.policies";
+pub(crate) const STORE_KEY_POLICIES: &str = "sandbox.policies";
 
 /// Comparison operator for a [`ParamPredicate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +146,8 @@ type CallWindowMap = HashMap<(String, String), VecDeque<i64>>;
 #[derive(Debug, Default)]
 pub struct ToolSandboxEngine {
     policies: Arc<RwLock<HashMap<String, ToolSandboxPolicy>>>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: Arc<Mutex<()>>,
     call_windows: Arc<RwLock<CallWindowMap>>,
     store: Option<Arc<SecurityStore>>,
 }
@@ -168,15 +171,33 @@ impl ToolSandboxEngine {
             .unwrap_or_default();
         Ok(Self {
             policies: Arc::new(RwLock::new(policies)),
+            changing: Arc::default(),
             call_windows: Arc::new(RwLock::new(HashMap::new())),
             store: Some(store),
         })
     }
 
-    fn save(&self, policies: &HashMap<String, ToolSandboxPolicy>) -> Result<(), String> {
-        self.store
+    /// Loads the saved policies again.
+    pub(crate) async fn reload(&self) -> Result<(), String> {
+        if let Some(policies) = self
+            .store
             .as_ref()
-            .map_or(Ok(()), |store| store.put_json(STORE_KEY_POLICIES, policies))
+            .map_or(Ok(None), |store| store.load(STORE_KEY_POLICIES))?
+        {
+            *self.policies.write().await = policies;
+        }
+        Ok(())
+    }
+
+    async fn save(
+        &self,
+        edit: Edit<'_>,
+        policies: HashMap<String, ToolSandboxPolicy>,
+    ) -> Result<(), String> {
+        if !edit.save(&policies).await? {
+            *self.policies.write().await = policies;
+        }
+        Ok(())
     }
 
     /// Inserts or updates a [`ToolSandboxPolicy`].
@@ -187,12 +208,11 @@ impl ToolSandboxEngine {
         &self,
         policy: ToolSandboxPolicy,
     ) -> Result<ToolSandboxPolicy, String> {
-        let mut guard = self.policies.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = Edit::begin(self.store.as_ref(), STORE_KEY_POLICIES).await?;
+        let mut next = self.policies.read().await.clone();
         next.insert(policy.id.clone(), policy.clone());
-        self.save(&next)?;
-        *guard = next;
-        drop(guard);
+        self.save(edit, next).await?;
         Ok(policy)
     }
 
@@ -201,14 +221,13 @@ impl ToolSandboxEngine {
     /// # Errors
     /// Returns an error if the deletion cannot be persisted.
     pub async fn delete_policy(&self, id: &str) -> Result<bool, String> {
-        let mut guard = self.policies.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = Edit::begin(self.store.as_ref(), STORE_KEY_POLICIES).await?;
+        let mut next = self.policies.read().await.clone();
         if next.remove(id).is_none() {
             return Ok(false);
         }
-        self.save(&next)?;
-        *guard = next;
-        drop(guard);
+        self.save(edit, next).await?;
         Ok(true)
     }
 

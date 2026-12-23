@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use chaski_core::{Broker, now_ns};
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::audit::{
     AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport, DEFAULT_AUDIT_MAX_BATCH,
@@ -28,6 +28,7 @@ use crate::identity::{
 use crate::privacy::{PrivacyEngine, PrivacyError, SubjectKeyStatus};
 use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
+use crate::replicated::{Edit, Refresh, ReplicatedStore};
 use crate::sandbox::{ToolDecision, ToolEvaluationRequest, ToolSandboxEngine};
 use crate::store::SecurityStore;
 
@@ -35,6 +36,21 @@ const STORE_KEY_EGRESS: &str = "egress.policy";
 const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
 const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
 const STORE_KEY_AUDIT_POLICY: &str = "auth.audit_policy";
+
+/// Kind of the Raft entries that carry security state.
+pub const SECURITY_KIND: &str = "security.state";
+/// Sections that every member of a cluster holds.
+const REPLICATED: &[&str] = &[
+    crate::identity::STORE_KEY_API_KEYS,
+    crate::rbac::STORE_KEY_RULES,
+    crate::sandbox::STORE_KEY_POLICIES,
+    crate::provenance::STORE_KEY_RECORDS,
+    crate::provenance::STORE_KEY_REQUIRE_SIGNED,
+    STORE_KEY_EGRESS,
+    STORE_KEY_GUARDRAILS,
+    STORE_KEY_ENFORCE,
+    STORE_KEY_AUDIT_POLICY,
+];
 
 /// Looks up the PII field paths a stream's registered schema declares, by `(namespace, stream)`.
 pub type SchemaPiiLookup = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
@@ -77,6 +93,8 @@ pub struct SecurityManager {
     privacy: Arc<PrivacyEngine>,
     sandbox: Arc<ToolSandboxEngine>,
     store: Option<Arc<SecurityStore>>,
+    /// Held while a policy of this struct changes.
+    changing: Mutex<()>,
     enforce_mode: AtomicBool,
     /// Set when the operator configured an administrator credential: enforcement cannot be
     /// switched off through the API.
@@ -90,6 +108,48 @@ impl std::fmt::Debug for SecurityManager {
             .field("enforce_mode", &self.enforce_mode)
             .field("enforce_locked", &self.enforce_locked)
             .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl Refresh for SecurityManager {
+    async fn refresh(&self, key: &str) -> Result<(), String> {
+        match key {
+            crate::identity::STORE_KEY_API_KEYS => self.api_keys.reload().await?,
+            crate::rbac::STORE_KEY_RULES => self.rbac.reload().await?,
+            crate::sandbox::STORE_KEY_POLICIES => self.sandbox.reload().await?,
+            crate::provenance::STORE_KEY_RECORDS | crate::provenance::STORE_KEY_REQUIRE_SIGNED => {
+                self.provenance.reload().await.map_err(|e| e.to_string())?;
+            }
+            STORE_KEY_EGRESS => {
+                if let Some(policy) = self.saved(key)? {
+                    self.egress.set_policy(policy).await;
+                }
+            }
+            STORE_KEY_GUARDRAILS => {
+                if let Some(policy) = self.saved(key)? {
+                    self.guardrails.set_policy(policy).await;
+                }
+            }
+            // The configuration of this member can demand more than the cluster, never less.
+            STORE_KEY_ENFORCE => {
+                if let Some(enforce) = self.saved::<bool>(key)? {
+                    self.enforce_mode
+                        .store(enforce || self.enforce_locked, Ordering::SeqCst);
+                }
+            }
+            STORE_KEY_AUDIT_POLICY => {
+                if let Some(policy) = self.saved::<AuditPolicy>(key)? {
+                    self.audit_required.store(
+                        policy == AuditPolicy::Mandatory
+                            || self.audit_locked.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
+                }
+            }
+            _ => return Err(format!("unknown security section '{key}'")),
+        }
+        Ok(())
     }
 }
 
@@ -117,6 +177,7 @@ impl SecurityManager {
             privacy: Arc::new(PrivacyEngine::from_env_or_random()),
             sandbox: Arc::new(ToolSandboxEngine::new()),
             store: None,
+            changing: Mutex::new(()),
             enforce_mode: AtomicBool::new(enforce_mode),
             enforce_locked: false,
             schema_pii: OnceLock::new(),
@@ -136,6 +197,47 @@ impl SecurityManager {
     /// start with more permissive defaults than the operator saved.
     pub fn open(broker: Arc<Broker>, enforce_locked: bool, db_path: &Path) -> AuthResult<Self> {
         let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::Storage)?);
+        Self::open_store(broker, enforce_locked, store)
+    }
+
+    /// Opens the store at `path` as a member of a cluster. Pass the result to the broker as the
+    /// handler of [`SECURITY_KIND`] and then to [`Self::open_replicated`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the store cannot be opened.
+    pub fn replicated_store(path: &Path) -> AuthResult<Arc<ReplicatedStore>> {
+        let store = Arc::new(SecurityStore::open(path).map_err(AuthError::Storage)?);
+        Ok(ReplicatedStore::new(store, SECURITY_KIND, REPLICATED))
+    }
+
+    /// Like [`Self::open`] on a member of a cluster: keys, rules and policies change on every
+    /// member. PII data keys stay on the member that created them.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`].
+    pub async fn open_replicated(
+        broker: Arc<Broker>,
+        enforce_locked: bool,
+        cluster: &Arc<ReplicatedStore>,
+    ) -> AuthResult<Arc<Self>> {
+        let manager = Arc::new(Self::open_store(
+            Arc::clone(&broker),
+            enforce_locked,
+            Arc::clone(cluster.store()),
+        )?);
+        let memory: Arc<dyn Refresh> = manager.clone();
+        cluster
+            .attach(&broker, &memory)
+            .await
+            .map_err(AuthError::Storage)?;
+        Ok(manager)
+    }
+
+    fn open_store(
+        broker: Arc<Broker>,
+        enforce_locked: bool,
+        store: Arc<SecurityStore>,
+    ) -> AuthResult<Self> {
         let audit = AuditChain::new(Arc::clone(&broker));
         let audit_required = store
             .load::<AuditPolicy>(STORE_KEY_AUDIT_POLICY)
@@ -177,6 +279,7 @@ impl SecurityManager {
                 ToolSandboxEngine::with_store(Arc::clone(&store)).map_err(AuthError::Storage)?,
             ),
             store: Some(store),
+            changing: Mutex::new(()),
             enforce_mode: AtomicBool::new(enforce),
             enforce_locked,
             schema_pii: OnceLock::new(),
@@ -195,10 +298,22 @@ impl SecurityManager {
             .map_or_else(Vec::new, |lookup| lookup(namespace, stream))
     }
 
-    fn persist<T: serde::Serialize>(&self, key: &str, value: &T) -> AuthResult<()> {
-        self.store.as_ref().map_or(Ok(()), |store| {
-            store.put_json(key, value).map_err(AuthError::Storage)
-        })
+    /// Saves a policy. Returns `true` if a cluster applied it here already.
+    async fn persist<T: serde::Serialize + Sync>(
+        &self,
+        key: &'static str,
+        value: &T,
+    ) -> AuthResult<bool> {
+        let edit = Edit::begin(self.store.as_ref(), key)
+            .await
+            .map_err(AuthError::Storage)?;
+        edit.save(value).await.map_err(AuthError::Storage)
+    }
+
+    fn saved<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
+        self.store
+            .as_ref()
+            .map_or(Ok(None), |store| store.load(key))
     }
 
     /// Chooses whether an allowed operation must wait until its audit entry is on disk, and is
@@ -369,8 +484,10 @@ impl SecurityManager {
             policy.prompt_injection_mode,
             policy.exempt_streams.len(),
         );
-        self.persist(STORE_KEY_GUARDRAILS, &policy)?;
-        self.guardrails.set_policy(policy).await;
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_GUARDRAILS, &policy).await? {
+            self.guardrails.set_policy(policy).await;
+        }
         self.audit
             .append(
                 actor,
@@ -413,8 +530,10 @@ impl SecurityManager {
     /// # Errors
     /// Returns [`AuthError::Storage`] if the policy cannot be persisted.
     pub async fn set_egress_policy(&self, policy: EgressPolicy, actor: &str) -> AuthResult<()> {
-        self.persist(STORE_KEY_EGRESS, &policy)?;
-        self.egress.set_policy(policy.clone()).await;
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_EGRESS, &policy).await? {
+            self.egress.set_policy(policy.clone()).await;
+        }
         let reason = format!(
             "enabled={}, allow_private_ips={}, require_https={}, allowed={}, blocked={}",
             policy.enabled,
@@ -475,8 +594,10 @@ impl SecurityManager {
                     .to_owned(),
             ));
         }
-        self.persist(STORE_KEY_ENFORCE, &enforce)?;
-        self.enforce_mode.store(enforce, Ordering::SeqCst);
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_ENFORCE, &enforce).await? {
+            self.enforce_mode.store(enforce, Ordering::SeqCst);
+        }
         self.audit
             .append(
                 actor,
@@ -528,8 +649,10 @@ impl SecurityManager {
                 "the configuration of this broker requires a durable audit".to_owned(),
             ));
         }
-        self.persist(STORE_KEY_AUDIT_POLICY, &policy)?;
-        self.audit_required.store(mandatory, Ordering::SeqCst);
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_AUDIT_POLICY, &policy).await? {
+            self.audit_required.store(mandatory, Ordering::SeqCst);
+        }
         self.audit
             .append(
                 actor,

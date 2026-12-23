@@ -9,13 +9,14 @@ use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
+use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
-const STORE_KEY_API_KEYS: &str = "auth.api_keys";
+pub(crate) const STORE_KEY_API_KEYS: &str = "auth.api_keys";
 
 /// Category of an authenticated Chaski principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,8 @@ struct StoredKey {
 #[derive(Debug, Default)]
 pub struct ApiKeyStore {
     keys: RwLock<HashMap<String, StoredKey>>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: Mutex<()>,
     store: Option<Arc<SecurityStore>>,
 }
 
@@ -159,16 +162,34 @@ impl ApiKeyStore {
             .unwrap_or_default();
         Ok(Self {
             keys: RwLock::new(keys),
+            changing: Mutex::new(()),
             store: Some(store),
         })
     }
 
-    fn save(&self, keys: &HashMap<String, StoredKey>) -> AuthResult<()> {
-        self.store.as_ref().map_or(Ok(()), |store| {
-            store
-                .put_json(STORE_KEY_API_KEYS, keys)
-                .map_err(AuthError::Storage)
-        })
+    /// Loads the saved keys again.
+    pub(crate) async fn reload(&self) -> Result<(), String> {
+        if let Some(keys) = self
+            .store
+            .as_ref()
+            .map_or(Ok(None), |store| store.load(STORE_KEY_API_KEYS))?
+        {
+            *self.keys.write().await = keys;
+        }
+        Ok(())
+    }
+
+    async fn begin(&self) -> AuthResult<Edit<'_>> {
+        Edit::begin(self.store.as_ref(), STORE_KEY_API_KEYS)
+            .await
+            .map_err(AuthError::Storage)
+    }
+
+    async fn save(&self, edit: Edit<'_>, keys: HashMap<String, StoredKey>) -> AuthResult<()> {
+        if !edit.save(&keys).await.map_err(AuthError::Storage)? {
+            *self.keys.write().await = keys;
+        }
+        Ok(())
     }
 
     /// Issues a new API key (`chk_ak_<id>.<secret>`) for `principal`.
@@ -194,8 +215,9 @@ impl ApiKeyStore {
             revoked: false,
         };
         let token = format!("chk_ak_{key_id}.{secret}");
-        let mut guard = self.keys.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.keys.read().await.clone();
         next.insert(
             key_id,
             StoredKey {
@@ -204,8 +226,7 @@ impl ApiKeyStore {
                 derived_hash,
             },
         );
-        self.save(&next)?;
-        *guard = next;
+        self.save(edit, next).await?;
         Ok((token, record))
     }
 
@@ -259,14 +280,14 @@ impl ApiKeyStore {
     /// # Errors
     /// Returns [`AuthError::Storage`] if the revocation cannot be persisted.
     pub async fn revoke_key(&self, key_id: &str) -> AuthResult<bool> {
-        let mut guard = self.keys.write().await;
-        let mut next = guard.clone();
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.keys.read().await.clone();
         let Some(entry) = next.get_mut(key_id) else {
             return Ok(false);
         };
         entry.record.revoked = true;
-        self.save(&next)?;
-        *guard = next;
+        self.save(edit, next).await?;
         Ok(true)
     }
 
