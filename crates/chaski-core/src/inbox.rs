@@ -68,9 +68,29 @@ struct InboxEntry {
 
 #[derive(Debug, Default)]
 struct GroupInbox {
+    next_expiry_ns: Option<i64>,
     entries: HashMap<(String, String), InboxEntry>,
     total_claimed: AtomicU64,
     duplicates_absorbed: AtomicU64,
+}
+
+impl GroupInbox {
+    // Avoid scanning the entire table under the shared write lock on every claim.
+    fn prune(&mut self, now: i64) {
+        if self.next_expiry_ns.is_none_or(|expiry| expiry > now) {
+            return;
+        }
+
+        self.next_expiry_ns = None;
+        self.entries.retain(|_, entry| {
+            let expiry = entry.expires_at_ns;
+            if expiry <= now {
+                return false;
+            }
+            self.next_expiry_ns = Some(self.next_expiry_ns.unwrap_or(expiry).min(expiry));
+            true
+        });
+    }
 }
 
 /// In-memory TTL-bounded deduplication inbox store keyed by consumer group.
@@ -96,7 +116,7 @@ impl InboxStore {
         let mut guard = self.groups.write().await;
         let now = now_ns();
         let group = guard.entry(consumer_group.to_owned()).or_default();
-        group.entries.retain(|_, v| v.expires_at_ns > now);
+        group.prune(now);
 
         let identity = (req.source.clone(), req.event_id.clone());
         if let Some(existing) = group.entries.get(&identity) {
@@ -111,6 +131,12 @@ impl InboxStore {
         }
 
         let expires_at_ns = now.saturating_add(ttl_ns);
+        group.next_expiry_ns = Some(
+            group
+                .next_expiry_ns
+                .unwrap_or(expires_at_ns)
+                .min(expires_at_ns),
+        );
         group.entries.insert(
             identity,
             InboxEntry {
@@ -141,7 +167,7 @@ impl InboxStore {
                 duplicates_absorbed: 0,
             };
         };
-        group.entries.retain(|_, v| v.expires_at_ns > now);
+        group.prune(now);
         InboxStats {
             consumer_group: consumer_group.to_owned(),
             active_keys: group.entries.len(),
@@ -169,4 +195,29 @@ async fn distinct_sources_with_delimiters_are_independent() {
     );
     assert!(store.claim("g", &first).await.already_processed);
     assert_eq!(store.stats("g").await.active_keys, 2);
+}
+
+#[tokio::test]
+async fn earlier_deadline_prunes_only_due_claims() -> anyhow::Result<()> {
+    let store = InboxStore::new();
+    let request = |id: &str, ttl_ms| InboxClaimRequest {
+        source: String::new(),
+        event_id: id.into(),
+        ttl_ms,
+    };
+    let long = store.claim("g", &request("long", 600_000)).await;
+    let short = store.claim("g", &request("short", 60_000)).await;
+    let mut groups = store.groups.write().await;
+    let group = groups
+        .get_mut("g")
+        .ok_or_else(|| anyhow::anyhow!("missing group"))?;
+    group.prune(short.expires_at_ns - 1);
+    assert_eq!(group.entries.len(), 2);
+    group.prune(short.expires_at_ns);
+    assert_eq!(group.entries.len(), 1);
+    assert_eq!(group.next_expiry_ns, Some(long.expires_at_ns));
+    group.prune(long.expires_at_ns);
+    assert!(group.entries.is_empty());
+    assert_eq!(group.next_expiry_ns, None);
+    Ok(())
 }
