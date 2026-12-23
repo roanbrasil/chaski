@@ -271,6 +271,15 @@ impl fmt::Debug for TaskManager {
     }
 }
 
+/// What the agent has to hear about the latest change of `task`, and the ID of that event.
+fn notice(task: &TaskRecord) -> Option<(&'static str, String)> {
+    if task.state == TaskState::Canceled {
+        return Some(("canceled", format!("{}:canceled", task.task_id)));
+    }
+    let signal = task.steering_signals.last()?;
+    (!task.state.is_terminal()).then(|| ("steered", signal.signal_id.clone()))
+}
+
 /// Tasks kept in memory before finished ones are forgotten.
 const MAX_TASKS: usize = 20_000;
 
@@ -323,6 +332,14 @@ impl TaskManager {
                     warn!(task_id = %task.task_id, error = %err, "could not redeliver a task");
                 }
             }
+        }
+        // Changes happen one at a time, so only the last one can have been stored without
+        // reaching the agent.
+        if let Some(task) = tasks.values().max_by_key(|t| t.updated_at_ns)
+            && let Some((what, event_id)) = notice(task)
+            && let Err(err) = task_log::notify_agent(&broker, task, what, &event_id).await
+        {
+            warn!(task_id = %task.task_id, error = %err, "could not repeat a notice to the agent");
         }
         Ok(Self {
             tasks: RwLock::new(tasks),
@@ -402,9 +419,8 @@ impl TaskManager {
                 observer(&task);
             }
         }
-        if ended && task.state == TaskState::Canceled {
-            self.tell_agent(&task, "canceled", &format!("{}:canceled", task.task_id))
-                .await;
+        if ended {
+            self.tell_agent(&task).await;
         }
         Ok(task)
     }
@@ -417,9 +433,10 @@ impl TaskManager {
 
     /// Tells the agent about a change that is already stored. The task itself is the authority, so
     /// a failure here is logged and not returned.
-    async fn tell_agent(&self, task: &TaskRecord, what: &str, event_id: &str) {
+    async fn tell_agent(&self, task: &TaskRecord) {
         if let Some(broker) = &self.broker
-            && let Err(err) = task_log::notify_agent(broker, task, what, event_id).await
+            && let Some((what, event_id)) = notice(task)
+            && let Err(err) = task_log::notify_agent(broker, task, what, &event_id).await
         {
             warn!(task_id = %task.task_id, error = %err, "could not notify the assigned agent");
         }
@@ -613,8 +630,9 @@ impl TaskManager {
         Ok(artifact)
     }
 
-    /// Cancels `task_id` and recursively cancels all non-terminal child tasks.
-    /// Returns the list of all canceled task IDs.
+    /// Cancels `task_id` and recursively cancels all non-terminal child tasks, each after its own
+    /// children: if the broker dies halfway, the task is still open and can be canceled again.
+    /// Returns the list of all canceled task IDs, parents first.
     ///
     /// # Errors
     /// Returns [`AgentError::TaskNotFound`] if the root task does not exist, or
@@ -623,19 +641,22 @@ impl TaskManager {
         let mut clock = self.writer.lock().await;
         self.find(task_id).await?;
         let mut stack = vec![task_id.to_owned()];
-        let mut canceled = Vec::new();
+        let mut family = Vec::new();
         while let Some(id) = stack.pop() {
-            let Some(mut task) = self.get_task(&id).await else {
-                continue;
-            };
-            stack.extend(task.children.iter().cloned());
+            if let Some(task) = self.get_task(&id).await {
+                stack.extend(task.children.iter().cloned());
+                family.push(task);
+            }
+        }
+        let mut canceled = Vec::new();
+        for mut task in family.into_iter().rev() {
             if !task.state.is_terminal() {
                 task.state = TaskState::Canceled;
                 task.error = Some(reason.to_owned());
-                self.commit(&mut clock, task, Vec::new()).await?;
-                canceled.push(id);
+                canceled.push(self.commit(&mut clock, task, Vec::new()).await?.task_id);
             }
         }
+        canceled.reverse();
         Ok(canceled)
     }
 
@@ -668,7 +689,7 @@ impl TaskManager {
         };
         task.steering_signals.push(signal.clone());
         let task = self.commit(&mut clock, task, Vec::new()).await?;
-        self.tell_agent(&task, "steered", &signal.signal_id).await;
+        self.tell_agent(&task).await;
         Ok(signal)
     }
 

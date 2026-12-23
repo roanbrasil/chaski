@@ -32,7 +32,7 @@ Give each A2A message a `messageId`. Sending the same message again returns the 
 
 ## Restarts and limits
 
-- Every change is appended to `_sys.tasks` in the namespace of the task, then takes effect. Tasks and approvals are rebuilt from it at startup. The history contains task inputs and approval arguments, so restrict who may read it.
+- Every change is appended to `_sys.tasks` in the namespace of the task, then takes effect. Tasks and approvals are rebuilt from it at startup. If the broker died before it could tell the agent about the last change, it does so then. The history contains task inputs and approval arguments, so restrict who may read it.
 - The history follows the background disk sync, like other streams. A process crash loses nothing. A power loss can lose the last few milliseconds.
 - Agents are not stored. They register again after a restart, and report running work with `in_flight` in their heartbeat.
 - A task that no agent could take stays `SUBMITTED`. It is not assigned later, so set a deadline.
