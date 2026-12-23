@@ -61,12 +61,22 @@ spec:
             {{- end }}
             - name: CHASKI_VERSION
               value: {{ .Values.version | quote }}
+            - name: CHASKI_META_CACHE_MIB
+              value: {{ .Values.metaCacheMib | quote }}
           args: ["server", "--data-dir", "/var/lib/chaski", "--grpc-addr", "0.0.0.0:{{ .Values.service.grpcPort }}", "--http-addr", "0.0.0.0:{{ .Values.service.httpPort }}"]
           ports:
             - name: grpc
               containerPort: {{ .Values.service.grpcPort }}
             - name: http
               containerPort: {{ .Values.service.httpPort }}
+          # Startup reads the log and syncs files, so it takes longer with more data or a slow
+          # disk. The liveness probe starts only after this probe succeeds.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
           livenessProbe:
             httpGet:
               path: /healthz

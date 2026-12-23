@@ -1,4 +1,5 @@
 version: lightweight
+metaCacheMib: 64
 resources:
   requests:
     cpu: 50m

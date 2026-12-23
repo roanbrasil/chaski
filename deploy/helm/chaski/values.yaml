@@ -24,6 +24,15 @@ resources:
     cpu: 2
     memory: 2Gi
 
+# Memory for the cache of meta.redb, in MiB. The broker alone would use up to 1024. Keep it well
+# below the memory limit, or Kubernetes stops the container as traffic fills the cache.
+metaCacheMib: 256
+
+# Kubernetes restarts the container if it has not started after this many checks, one every 5 s.
+# The default allows 10 minutes.
+startupProbe:
+  failureThreshold: 120
+
 # Pods allowed to reach the broker. Empty selectors admit only the release namespace.
 networkPolicy:
   enabled: true
