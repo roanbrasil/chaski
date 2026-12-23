@@ -80,6 +80,8 @@ fn sigkill_mid_write_preserves_all_acked_records() {
                 rec.payload,
                 Bytes::from(format!("durable-payload-{expected_seq}"))
             );
+            assert_eq!(rec.key, Bytes::from_static(b"k"));
+            assert_eq!(rec.headers, Bytes::from_static(b"hdr"));
         }
     });
 }
