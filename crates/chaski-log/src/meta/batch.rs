@@ -292,10 +292,10 @@ impl CommitQueue {
     }
 
     /// Bind deferred settlement to the stream identity observed before append.
-    /// Pass None for an immediately durable receipt.
+    /// Pass None for an immediately durable receipt. The receipt of a deleted stream is dropped.
     ///
     /// # Errors
-    /// Returns an error when the stream changed or the transaction failed.
+    /// Returns an error when the stream was replaced or the transaction failed.
     pub async fn publish_for(
         &self,
         stream: &StreamId,
@@ -316,6 +316,14 @@ impl CommitQueue {
             ))
             .await?;
         if !applied {
+            // A reader can consume the event and delete the stream before this commit, as the
+            // owner of a reply stream does. The publication came first, so it succeeded. After a
+            // replacement, the event may be in the new stream without a receipt.
+            let store = self.store.upgrade();
+            let store = store.ok_or_else(|| LogError::Meta("metadata store closed".into()))?;
+            if store.get_stream(stream)?.is_none() {
+                return Ok(());
+            }
             return Err(LogError::Meta(
                 "stream changed before receipt commit".into(),
             ));

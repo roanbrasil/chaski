@@ -165,4 +165,13 @@ async fn recreated_stream_cannot_inherit_pending_receipts() {
     assert!(db.get_idempotency(&stream, "stale").unwrap().is_none());
     queue.settle(old).await.unwrap();
     assert_eq!(db.unsettled_partitions().unwrap(), vec![key]);
+
+    // Deleting the stream after its event was read does not fail the publication.
+    let current = db.get_stream(&stream).unwrap().unwrap().stream_id;
+    db.delete_stream(&stream).unwrap();
+    queue
+        .publish_for(&stream, "late", &stale, Some(&current))
+        .await
+        .unwrap();
+    assert!(db.get_idempotency(&stream, "late").unwrap().is_none());
 }
