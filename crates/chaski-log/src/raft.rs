@@ -445,6 +445,9 @@ struct RaftState {
     role: RaftRole,
     leader_id: Option<NodeId>,
     log: Vec<Arc<RaftEntry>>,
+    /// Index and term of the entry just before `log[0]`: `(0, 0)` while nothing was dropped.
+    base: u64,
+    base_term: u64,
     commit_index: u64,
     last_applied: u64,
     /// Last log index when this node won its election. A leader serves only once it applied it.
@@ -470,19 +473,28 @@ struct RaftState {
 
 impl RaftState {
     fn last_log_index(&self) -> u64 {
-        self.log.last().map_or(0, |e| e.index)
+        self.log.last().map_or(self.base, |e| e.index)
     }
 
     fn last_log_term(&self) -> u64 {
-        self.log.last().map_or(0, |e| e.term)
+        self.log.last().map_or(self.base_term, |e| e.term)
+    }
+
+    /// Position in `log` of the entry with `index`, or `None` below the base or above the end.
+    fn pos(&self, index: u64) -> Option<usize> {
+        usize::try_from(index.checked_sub(self.base)?.checked_sub(1)?).ok()
+    }
+
+    /// Number of entries from `index` (inclusive) to skip when iterating `log` from that entry.
+    fn skip_to(&self, index: u64) -> usize {
+        usize::try_from(index.saturating_sub(self.base + 1)).unwrap_or(usize::MAX)
     }
 
     fn term_at(&self, index: u64) -> Option<u64> {
-        if index == 0 {
-            return Some(0);
+        if index == self.base {
+            return Some(self.base_term);
         }
-        let pos = usize::try_from(index.checked_sub(1)?).ok()?;
-        self.log.get(pos).map(|e| e.term)
+        self.log.get(self.pos(index)?).map(|e| e.term)
     }
 }
 
@@ -543,6 +555,8 @@ impl RaftNode {
                 role: RaftRole::Follower,
                 leader_id: None,
                 log: Vec::new(),
+                base: 0,
+                base_term: 0,
                 commit_index: 0,
                 last_applied: 0,
                 barrier: 0,
@@ -888,7 +902,7 @@ impl RaftNode {
             }
         }
         if let Some(first) = dirty {
-            let keep = usize::try_from(first - 1).unwrap_or(usize::MAX);
+            let keep = st.skip_to(first);
             if keep < st.log.len() {
                 st.log_epoch += 1;
                 st.durable_index = st.durable_index.min(first - 1);
@@ -1203,11 +1217,11 @@ impl RaftNode {
                 let probe = st.probing.contains(&peer);
                 let mut entries = Vec::new();
                 let mut bytes = 0usize;
-                for entry in st
-                    .log
-                    .iter()
-                    .skip(usize::try_from(prev).unwrap_or(usize::MAX))
-                    .take(if probe { 0 } else { usize::MAX })
+                for entry in
+                    st.log
+                        .iter()
+                        .skip(st.skip_to(next))
+                        .take(if probe { 0 } else { usize::MAX })
                 {
                     if entries.len() >= self.timing.max_batch_entries
                         || (bytes >= self.timing.max_batch_bytes && !entries.is_empty())
@@ -1311,8 +1325,11 @@ impl RaftNode {
                 result = Err(fault());
                 break;
             }
-            let pos = usize::try_from(st.last_applied).unwrap_or(usize::MAX);
-            let Some(entry) = st.log.get(pos).cloned() else {
+            let Some(entry) = st
+                .pos(st.last_applied + 1)
+                .and_then(|pos| st.log.get(pos))
+                .cloned()
+            else {
                 break;
             };
             match self.apply_one(st, &entry).await {
@@ -1558,5 +1575,72 @@ impl LogStore for RaftLogStore {
 
     async fn delete_stream_data(&self, stream: &StreamId) -> LogResult<()> {
         self.node.store().delete_stream_data(stream).await
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod base_tests {
+    use super::*;
+
+    fn entry(index: u64, term: u64) -> Arc<RaftEntry> {
+        Arc::new(RaftEntry {
+            index,
+            term,
+            command: RaftCommand::Control {
+                kind: "raft.noop".to_owned(),
+                body: String::new(),
+            },
+        })
+    }
+
+    async fn node_with(base: u64, base_term: u64, entries: &[(u64, u64)]) -> RaftNode {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EmbeddedLogStore::open(dir.path()).unwrap());
+        let node = RaftNode::new(1, vec![2], store, Arc::new(SingleNodeTransport));
+        {
+            let mut st = node.state.lock().await;
+            st.base = base;
+            st.base_term = base_term;
+            st.log = entries.iter().map(|(i, t)| entry(*i, *t)).collect();
+        }
+        node
+    }
+
+    #[tokio::test]
+    async fn addressing_without_a_base_matches_the_one_based_log() {
+        let node = node_with(0, 0, &[(1, 1), (2, 1), (3, 2)]).await;
+        let st = node.state.lock().await;
+        assert_eq!((st.last_log_index(), st.last_log_term()), (3, 2));
+        assert_eq!(st.term_at(0), Some(0));
+        assert_eq!(st.term_at(2), Some(1));
+        assert_eq!(st.term_at(4), None);
+        assert_eq!(st.pos(1), Some(0));
+        assert_eq!(st.skip_to(1), 0);
+        assert_eq!(st.skip_to(3), 2);
+    }
+
+    #[tokio::test]
+    async fn addressing_above_a_base_skips_the_dropped_prefix() {
+        // Entries 1..=100 were dropped; the log holds 101..=103.
+        let node = node_with(100, 7, &[(101, 7), (102, 8), (103, 8)]).await;
+        let st = node.state.lock().await;
+        assert_eq!((st.last_log_index(), st.last_log_term()), (103, 8));
+        assert_eq!(st.term_at(100), Some(7), "the base keeps its term");
+        assert_eq!(st.term_at(99), None, "below the base is unknown");
+        assert_eq!(st.term_at(0), None);
+        assert_eq!(st.term_at(102), Some(8));
+        assert_eq!(st.pos(101), Some(0));
+        assert_eq!(st.pos(100), None);
+        assert_eq!(st.skip_to(101), 0);
+        assert_eq!(st.skip_to(103), 2);
+    }
+
+    #[tokio::test]
+    async fn an_emptied_log_reports_its_base() {
+        let node = node_with(100, 7, &[]).await;
+        let st = node.state.lock().await;
+        assert_eq!((st.last_log_index(), st.last_log_term()), (100, 7));
+        assert_eq!(st.term_at(100), Some(7));
     }
 }
