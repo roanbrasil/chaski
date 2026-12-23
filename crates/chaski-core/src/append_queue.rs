@@ -1,9 +1,10 @@
-//! Bound synchronous segment work and coalesce adjacent requests without a timer.
+//! Bound synchronous segment work and coalesce interleaved requests without a timer.
 use chaski_log::{
     AppendReceipt, EmbeddedLogStore, FsyncPolicy, LogError, LogRecord, LogResult, LogStore,
     StreamId,
 };
 use std::{
+    collections::VecDeque,
     hash::{BuildHasher, RandomState},
     sync::{
         Arc,
@@ -25,6 +26,44 @@ impl Request {
     }
 }
 
+// Freeze a bounded window before grouping. Never admit newer records until
+// all partitions in this window have had their turn. Keep the overflow
+// request for the next window without skipping over it.
+fn fill_window(
+    rx: &mut mpsc::Receiver<Request>,
+    pending: &mut VecDeque<Request>,
+    mut bytes: usize,
+) -> Option<Request> {
+    while pending.len() < 127 {
+        let Ok(next) = rx.try_recv() else { break };
+        bytes = bytes.saturating_add(next.size());
+        if bytes > 4 * 1024 * 1024 {
+            return Some(next);
+        }
+        pending.push_back(next);
+    }
+    None
+}
+
+fn take_matching<'a>(
+    pending: &'a mut VecDeque<Request>,
+    stream: &'a StreamId,
+    partition: u32,
+) -> impl Iterator<Item = Request> + 'a {
+    let mut remaining = pending.len();
+    std::iter::from_fn(move || {
+        while remaining > 0 {
+            remaining -= 1;
+            let next = pending.pop_front()?;
+            if &next.stream == stream && next.partition == partition {
+                return Some(next);
+            }
+            pending.push_back(next);
+        }
+        None
+    })
+}
+
 pub(crate) struct Writers {
     lanes: Vec<mpsc::Sender<Request>>,
     hash: RandomState,
@@ -44,10 +83,15 @@ impl Writers {
             std::thread::Builder::new()
                 .name("chaski-segment".into())
                 .spawn(move || {
-                    let mut pending = None;
-                    while let Some(first) = pending.take().or_else(|| rx.blocking_recv()) {
+                    let mut pending = VecDeque::new();
+                    let mut overflow = None;
+                    while let Some(first) = pending
+                        .pop_front()
+                        .or_else(|| overflow.take())
+                        .or_else(|| rx.blocking_recv())
+                    {
                         let Some(log) = weak.upgrade() else { break };
-                        let mut bytes = first.size();
+                        let bytes = first.size();
                         let Request {
                             stream,
                             partition,
@@ -57,19 +101,13 @@ impl Writers {
                         let mut batch = vec![record];
                         let mut replies = vec![response];
                         let linger = lane_linger.load(Ordering::Relaxed);
-                        if linger > 0 && rx.is_empty() {
+                        if linger > 0 && pending.is_empty() && overflow.is_none() && rx.is_empty() {
                             std::thread::sleep(Duration::from_micros(linger));
                         }
-                        while batch.len() < 128 {
-                            let Ok(next) = rx.try_recv() else { break };
-                            bytes = bytes.saturating_add(next.size());
-                            if bytes > 4 * 1024 * 1024
-                                || stream != next.stream
-                                || partition != next.partition
-                            {
-                                pending = Some(next);
-                                break;
-                            }
+                        if pending.is_empty() && overflow.is_none() {
+                            overflow = fill_window(&mut rx, &mut pending, bytes);
+                        }
+                        for next in take_matching(&mut pending, &stream, partition) {
                             batch.push(next.record);
                             replies.push(next.response);
                         }
@@ -90,13 +128,17 @@ impl Writers {
                                         ..*receipt
                                     }
                                 })
-                                .map_err(|e| LogError::Io(std::io::Error::other(e.to_string())));
+                                .map_err(|e| match e {
+                                    LogError::Fenced => LogError::Fenced,
+                                    _ => e.capacity().map_or_else(
+                                        || LogError::Io(std::io::Error::other(e.to_string())),
+                                        LogError::Capacity,
+                                    ),
+                                });
                             let _ = reply.send(outcome);
                         }
-                        // An uncertain sync outcome fences the lane until restart.
-                        if result.is_err() {
-                            break;
-                        }
+                        // The log owns partition fencing. Other partitions on the
+                        // same lane must keep working after a failed batch.
                     }
                 })?;
             lanes.push(tx);
@@ -137,5 +179,66 @@ impl Writers {
             timestamp_ns,
             ..receipt
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(stream: &str, partition: u32, timestamp_ns: i64) -> Request {
+        Request {
+            stream: StreamId::new("default", stream),
+            partition,
+            record: LogRecord {
+                key: bytes::Bytes::new(),
+                headers: bytes::Bytes::new(),
+                payload: vec![0].into(),
+                timestamp_ns,
+                ttl_ms: 0,
+                deliver_at_ns: 0,
+            },
+            response: oneshot::channel().0,
+        }
+    }
+
+    #[test]
+    fn interleaved_window_preserves_each_partition_and_waiter_order() {
+        let mut queue = VecDeque::from([
+            request("a", 1, 1),
+            request("b", 0, 2),
+            request("a", 0, 3),
+            request("a", 1, 4),
+            request("a", 0, 5),
+        ]);
+        let stream = StreamId::new("default", "a");
+        assert_eq!(
+            take_matching(&mut queue, &stream, 0)
+                .map(|r| r.record.timestamp_ns)
+                .collect::<Vec<_>>(),
+            [3, 5]
+        );
+        assert_eq!(
+            queue
+                .iter()
+                .map(|r| r.record.timestamp_ns)
+                .collect::<Vec<_>>(),
+            [1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn bounded_windows_preserve_the_first_overflow_record() {
+        let (tx, mut rx) = mpsc::channel(129);
+        for n in 1..=129 {
+            assert!(tx.try_send(request("a", 0, n)).is_ok());
+        }
+        let mut pending = VecDeque::new();
+        let overflow = fill_window(&mut rx, &mut pending, 4 * 1024 * 1024);
+        assert_eq!(overflow.map(|r| r.record.timestamp_ns), Some(1));
+        assert!(pending.is_empty());
+        assert!(fill_window(&mut rx, &mut pending, 1).is_none());
+        assert_eq!(pending.len(), 127);
+        assert_eq!(rx.try_recv().ok().map(|r| r.record.timestamp_ns), Some(129));
     }
 }

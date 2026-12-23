@@ -4,7 +4,6 @@
 //! - `POST /admin/v1/webhooks` — Create an outbound HTTP push subscription on a stream
 //! - `DELETE /admin/v1/webhooks/{id}` — Remove an outbound webhook subscription
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,12 +12,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
-use chaski_auth::{EgressFirewall, SecurityStore};
-use chaski_core::{normalize_namespace, now_ns};
+use chaski_auth::EgressFirewall;
+use chaski_core::{BrokerError, BrokerResult, Durable, Registry, normalize_namespace, now_ns};
 use chaski_gateway_mcp::sign_webhook_payload;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
 /// Request body to register an outbound HTTP push webhook subscription.
 #[derive(Debug, Clone, Deserialize)]
@@ -55,8 +53,6 @@ const fn default_timeout_ms() -> u64 {
     5_000
 }
 
-const STORE_KEY_WEBHOOKS: &str = "webhooks.rules";
-
 /// Public snapshot of an outbound webhook subscription (secret redacted).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundWebhookRule {
@@ -92,14 +88,22 @@ struct StoredWebhook {
     signing_secret: String,
 }
 
+/// Why a webhook subscription was not changed.
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookError {
+    /// The request is invalid or its target is not allowed.
+    #[error("{0}")]
+    Rejected(String),
+    /// The change could not be saved, for example on a member that is not the leader.
+    #[error(transparent)]
+    Broker(#[from] BrokerError),
+}
+
 /// Engine managing outbound HTTP push subscriptions and delivering events with HMAC-SHA256 signing.
 #[derive(Debug)]
 pub struct OutboundWebhookEngine {
-    client: reqwest::Client,
     egress: Arc<EgressFirewall>,
-    store: Option<Arc<SecurityStore>>,
-    rules: RwLock<HashMap<String, StoredWebhook>>,
-    seq: std::sync::atomic::AtomicU64,
+    rules: Registry<StoredWebhook>,
 }
 
 impl Default for OutboundWebhookEngine {
@@ -118,72 +122,41 @@ impl OutboundWebhookEngine {
     /// Creates a new [`OutboundWebhookEngine`] backed by a shared [`EgressFirewall`].
     #[must_use]
     pub fn with_egress(egress: Arc<EgressFirewall>) -> Self {
-        Self::with_egress_and_store(egress, None)
-    }
-
-    /// Creates a new [`OutboundWebhookEngine`] backed by a shared [`EgressFirewall`]
-    /// and an optional durable [`SecurityStore`] so subscriptions survive restarts.
-    #[must_use]
-    pub fn with_egress_and_store(
-        egress: Arc<EgressFirewall>,
-        store: Option<Arc<SecurityStore>>,
-    ) -> Self {
-        // Disable automatic HTTP redirects to prevent SSRF bypass via 3xx Location headers.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let mut initial = HashMap::new();
-        let mut max_seq = 0u64;
-        if let Some(st) = &store
-            && let Some(saved) = st.get_json::<Vec<StoredWebhook>>(STORE_KEY_WEBHOOKS)
-        {
-            for item in saved {
-                if let Some(num) = item
-                    .rule
-                    .id
-                    .strip_prefix("wh-")
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    max_seq = max_seq.max(num);
-                }
-                initial.insert(item.rule.id.clone(), item);
-            }
-        }
         Self {
-            client,
             egress,
-            store,
-            rules: RwLock::new(initial),
-            seq: std::sync::atomic::AtomicU64::new(max_seq.saturating_add(1)),
+            rules: Registry::default(),
         }
     }
 
-    fn persist_rules(&self, map: &HashMap<String, StoredWebhook>) {
-        if let Some(st) = &self.store {
-            let snapshot: Vec<StoredWebhook> = map.values().cloned().collect();
-            let _ = st.put_json(STORE_KEY_WEBHOOKS, &snapshot);
-        }
+    /// Restores the subscriptions saved in `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns an error if saved subscriptions cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.rules = Registry::open(durable)?;
+        Ok(self)
     }
 
     /// Registers a new outbound webhook subscription.
     ///
     /// # Errors
-    /// Returns an error message if `source_stream` or `target_url` is invalid or blocked by SSRF policy.
+    /// Returns an error if `source_stream` or `target_url` is invalid or blocked by SSRF policy, or
+    /// if the subscription cannot be saved.
     pub async fn create(
         &self,
         req: CreateOutboundWebhookRequest,
-    ) -> Result<OutboundWebhookRule, String> {
+    ) -> Result<OutboundWebhookRule, WebhookError> {
         if req.source_stream.trim().is_empty() {
-            return Err("source_stream must not be empty".to_owned());
+            return Err(WebhookError::Rejected(
+                "source_stream must not be empty".to_owned(),
+            ));
         }
         self.egress
             .validate_url(&req.target_url)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| WebhookError::Rejected(e.to_string()))?;
         let id = if req.id.trim().is_empty() {
-            let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            format!("wh-{n}")
+            format!("wh-{}", uuid::Uuid::now_v7().simple())
         } else {
             req.id.trim().to_owned()
         };
@@ -202,69 +175,39 @@ impl OutboundWebhookEngine {
             last_status: None,
             last_error: None,
         };
-        {
-            let mut map = self.rules.write().await;
-            map.insert(
-                id,
-                StoredWebhook {
-                    rule: rule.clone(),
-                    signing_secret: req.signing_secret,
-                },
-            );
-            self.persist_rules(&map);
-        }
+        let stored = StoredWebhook {
+            rule: rule.clone(),
+            signing_secret: req.signing_secret,
+        };
+        let saved = self.rules.change(|rules| Ok(rules.insert(id, stored)));
+        saved.await?;
         Ok(rule)
     }
 
     /// Lists all outbound webhook subscriptions sorted by `id`.
-    pub async fn list(&self) -> Vec<OutboundWebhookRule> {
+    pub fn list(&self) -> Vec<OutboundWebhookRule> {
         let mut out: Vec<OutboundWebhookRule> = self
             .rules
-            .read()
-            .await
-            .values()
-            .map(|s| s.rule.clone())
-            .collect();
+            .read(|rules| rules.values().map(|s| s.rule.clone()).collect());
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
 
     /// Deletes an outbound webhook subscription by `id`.
-    pub async fn delete(&self, id: &str) -> bool {
-        let mut map = self.rules.write().await;
-        let removed = map.remove(id).is_some();
-        if removed {
-            self.persist_rules(&map);
-        }
-        removed
-    }
-
-    /// Validates `target_url` via the SSRF egress firewall and returns an HTTP client
-    /// pinned to the validated [`std::net::SocketAddr`]s (no second DNS lookup, no redirects).
-    async fn build_pinned_client(&self, target_url: &str) -> Result<reqwest::Client, String> {
-        let validated = self
-            .egress
-            .validate_url(target_url)
-            .await
-            .map_err(|v| v.to_string())?;
-        let pinned_addrs = validated.socket_addrs();
-        if !pinned_addrs.is_empty() && validated.host.parse::<std::net::IpAddr>().is_err() {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve_to_addrs(&validated.host, &pinned_addrs)
-                .build()
-                .map_err(|e| format!("pinned client error: {e}"))
-        } else {
-            Ok(self.client.clone())
-        }
+    ///
+    /// # Errors
+    /// Returns an error if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
+        let removed = self.rules.change(|rules| Ok(rules.remove(id).is_some()));
+        removed.await
     }
 
     /// Dispatches a published event to all matching outbound webhook subscriptions.
+    #[allow(clippy::too_many_lines)]
     pub async fn dispatch_event(&self, namespace: &str, stream: &str, env: &CloudEventEnvelope) {
         let ns = normalize_namespace(namespace);
-        let matching: Vec<StoredWebhook> = {
-            let guard = self.rules.read().await;
-            guard
+        let matching: Vec<StoredWebhook> = self.rules.read(|rules| {
+            rules
                 .values()
                 .filter(|s| {
                     s.rule.namespace == ns
@@ -273,7 +216,7 @@ impl OutboundWebhookEngine {
                 })
                 .cloned()
                 .collect()
-        };
+        });
 
         if matching.is_empty() {
             return;
@@ -305,15 +248,21 @@ impl OutboundWebhookEngine {
             let mut last_err = None;
             let mut delivered = false;
 
-            let dispatch_client = match self.build_pinned_client(&target.rule.target_url).await {
+            let dispatch_client = match self
+                .egress
+                .client_for(
+                    &target.rule.target_url,
+                    Duration::from_millis(target.rule.timeout_ms),
+                )
+                .await
+            {
                 Ok(c) => c,
-                Err(err_msg) => {
-                    let mut guard = self.rules.write().await;
-                    if let Some(stored) = guard.get_mut(&target.rule.id) {
+                Err(violation) => {
+                    self.rules.note(&target.rule.id, |stored| {
                         stored.rule.last_status = None;
-                        stored.rule.last_error = Some(err_msg);
+                        stored.rule.last_error = Some(violation.to_string());
                         stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
-                    }
+                    });
                     continue;
                 }
             };
@@ -356,8 +305,7 @@ impl OutboundWebhookEngine {
                 }
             }
 
-            let mut guard = self.rules.write().await;
-            if let Some(stored) = guard.get_mut(&target.rule.id) {
+            self.rules.note(&target.rule.id, |stored| {
                 stored.rule.last_status = last_status;
                 stored.rule.last_error = last_err;
                 if delivered {
@@ -365,7 +313,7 @@ impl OutboundWebhookEngine {
                 } else {
                     stored.rule.failed_count = stored.rule.failed_count.saturating_add(1);
                 }
-            }
+            });
         }
     }
 }
@@ -399,7 +347,7 @@ pub fn build_webhooks_router(engine: Arc<OutboundWebhookEngine>) -> Router {
 }
 
 async fn list_webhooks(State(state): State<WebhooksState>) -> impl IntoResponse {
-    let webhooks = state.engine.list().await;
+    let webhooks = state.engine.list();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "webhooks": webhooks })),
@@ -415,7 +363,13 @@ async fn create_webhook(
         .create(req)
         .await
         .map(|rule| (StatusCode::CREATED, Json(rule)))
-        .map_err(|msg| {
+        .map_err(|error| {
+            let msg = match error {
+                WebhookError::Broker(error) => {
+                    return crate::http::HttpError(error).into_response();
+                }
+                WebhookError::Rejected(msg) => msg,
+            };
             let status = if msg.starts_with("SSRF blocked")
                 || msg.starts_with("egress host")
                 || msg.starts_with("HTTPS is required")
@@ -432,11 +386,15 @@ async fn delete_webhook(
     State(state): State<WebhooksState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let deleted = state.engine.delete(&id).await;
-    let status = if deleted {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
-    };
-    (status, Json(serde_json::json!({ "deleted": deleted })))
+    match state.engine.delete(&id).await {
+        Ok(deleted) => {
+            let status = if deleted {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            (status, Json(serde_json::json!({ "deleted": deleted }))).into_response()
+        }
+        Err(error) => crate::http::HttpError(error).into_response(),
+    }
 }

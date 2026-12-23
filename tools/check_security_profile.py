@@ -18,6 +18,92 @@ from bench_semantic import port
 BIN = Path(os.environ["CHASKI_BIN"]).resolve()
 
 
+def check_shared_admission(request, grpc_port, admin, producer):
+    """HTTP, gRPC and MCP must apply the same policies. Returns an agent API key."""
+    auth = "/admin/v1/auth"
+    agent = request(
+        auth + "/keys",
+        201,
+        [admin],
+        "POST",
+        {
+            "subject": "agent:pilot",
+            "kind": "agent",
+            "namespaces": ["default"],
+            "roles": ["agent"],
+        },
+    )["token"]
+    events = "/v1/namespaces/default/streams/alpha/events"
+    call = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "chaski_publish",
+            "arguments": {
+                "stream": "alpha",
+                "event_type": "test",
+                "payload": {"ok": True},
+            },
+        },
+    }
+    result = request("/mcp", 200, [agent], "POST", call)
+    assert not result.get("error") and not result["result"].get("isError")
+    request("/mcp", 403, [producer], "POST", call)
+
+    policies = [
+        (
+            "guardrails",
+            {"secret_mode": "block", "prompt_injection_mode": "block", "exempt_streams": []},
+            {"secret_mode": "off", "prompt_injection_mode": "off", "exempt_streams": []},
+            {"note": "AKIA1234567890ABCDEF"},
+        ),
+        (
+            "provenance/policy",
+            {"require_signed": True},
+            {"require_signed": False},
+            {"note": "unsigned"},
+        ),
+    ]
+    for path, closed, opened, payload in policies:
+        request(f"{auth}/{path}", 200, [admin], "PUT", closed)
+        with grpc.insecure_channel(f"127.0.0.1:{grpc_port}") as channel:
+            client = rpc.BrokerServiceStub(channel)
+            event = pb.CloudEventEnvelope(event_type="test", payload=json.dumps(payload).encode())
+            item = pb.PublishRequest(namespace="default", stream="alpha", event=event)
+            for key in (agent, producer):
+                metadata = [("authorization", "Bearer " + key)]
+                for publish in (
+                    lambda: client.Publish(item, metadata=metadata, timeout=5),
+                    lambda: list(client.PublishStream(iter([item]), metadata=metadata, timeout=5)),
+                ):
+                    try:
+                        publish()
+                    except grpc.RpcError as error:
+                        assert error.code() in (
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            grpc.StatusCode.PERMISSION_DENIED,
+                        ), error
+                    else:
+                        raise AssertionError(f"gRPC skipped {path}")
+        for key in (agent, producer):
+            try:
+                request(events, 202, [key], "POST", {"event_type": "test", "payload": payload})
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError(f"HTTP skipped {path}")
+        call["params"]["arguments"]["payload"] = payload
+        try:
+            result = request("/mcp", 200, [agent], "POST", call)
+        except AssertionError:
+            pass
+        else:
+            assert result.get("error") or result["result"].get("isError"), f"MCP skipped {path}"
+        request(f"{auth}/{path}", 200, [admin], "PUT", opened)
+    return agent
+
+
 def check(version, root):
     http_port, grpc_port = port(), port()
     while grpc_port == http_port:
@@ -181,6 +267,8 @@ def check(version, root):
                     assert code is None
                 except grpc.RpcError as error:
                     assert error.code() == code, (error.code(), code)
+        if version == "default":
+            agent = check_shared_admission(request, grpc_port, admin, producer)
         request(grants + "/" + issued["grant"]["id"], 204, [admin], "DELETE")
         request(events, 401, [producer], "POST", message)
     old_admin = admin
@@ -190,7 +278,11 @@ def check(version, root):
         request(streams, 403, [old_admin])
         request(events, 401, [producer], "POST", message)
         listed = request(streams, 200, [admin])
-        assert next(s for s in listed if s["name"] == "alpha")["total_messages"] == 1
+        published = 2 if version == "default" else 1
+        assert next(s for s in listed if s["name"] == "alpha")["total_messages"] == published
+        if version == "default":
+            request(events, 200, [agent])
+            assert request("/admin/v1/auth/audit/verify", 200, [admin])["valid"]
     print(version, "restricted profile and persisted revocation passed")
 
 

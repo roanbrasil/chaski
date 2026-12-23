@@ -7,7 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- A broker without an administrator credential now listens on loopback only. Set `CHASKI_STREAM_ADMIN_TOKEN_FILE`, or `CHASKI_ALLOW_INSECURE_LISTEN=true` on an isolated network.
+- `x-client-cert-subject` counts only together with `CHASKI_MTLS_PROXY_SECRET`.
+- Once enforcement is on, every route needs a credential, including metrics and API descriptions. Give Prometheus a key with the `metrics` role.
+- Audit chains that an earlier version restarted contain a real break, which verification now reports.
+- With enforcement on, `/ai/v1/*` accepts AI Gateway virtual keys and administrators, not other API keys.
+- The default durability is now comparable to Kafka's: no publication waits for a disk sync unless you ask for it. Deduplication receipts of streams without `sync_on_publish` used to be synced one by one and now follow the background sync of their events. See [durability levels](docs/guides/runtime.md#durability-levels).
+- `CHASKI_AUDIT_DURABILITY=required` makes each authorized publish wait until its audit entry is on disk. It is then refused with 503 if the audit log is unavailable or overloaded, and with 507 if storage is full. The restricted profile always does this.
+- MCP upstreams on private addresses need `allow_private_urls`.
+- With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
+- Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
+- The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
+- Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
+- In a cluster, register webhooks, webhook sources, MCP triggers, schedules, pipes and AI gateway keys again. Earlier versions kept them on one node, and those records are not used. A warning at startup counts them.
+- In a cluster, every member needs the same Master KEK.
+- In a cluster, write KV entries and AI prices again. Values that one node stored on its own are not used.
+- Recreate webhooks, schedules and AI Gateway keys registered with an unreleased build of `main` after 1.3.0. They were kept in other files.
+
+### Security
+- HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
+- Every external event passes the same authorization, guardrail, provenance and PII checks, whichever protocol carries it.
+- API keys, policies, enforcement and the audit chain survive restarts. Audit verification covers the whole chain.
+- Tool sandbox policies apply to the authenticated agent. MCP and A2A callers stay inside their namespaces.
+- Outbound requests check the address after DNS resolution. The egress firewall reads URLs with the parser of the HTTP client, which closes a bypass with a backslash.
+- PII subject IDs are limited to 256 bytes, and a new subject no longer rewrites the keys of all others.
+- An AI Gateway key could skip its budget, model list and namespace with extra spaces in the `Authorization` header.
+- AI calls reserve budget for the prompt and `max_tokens`, and are charged even if a guardrail withholds the answer or the client disconnects.
+- History reads stay within 8 MiB on streams with many partitions. Finished tasks are forgotten once 20,000 tasks are in memory.
+- Raft peer RPCs need a shared secret outside an open loopback cluster.
+- A replayed inbound webhook is deduplicated.
+- `/v1/events/guarded-publish` checks the caller's permission and applies the same guardrail, provenance and PII checks as every other publish. A failed publish no longer makes the retry count as a duplicate.
+- The semantic cache, storm guard and semantic idempotency routes are limited to the caller's namespaces. Drift contracts, counters and decision logs need an administrator.
+- MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
+
+### Fixed
+- A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
+- A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
+- A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
+- With `sync_on_publish`, an event needs one disk sync instead of two, and consecutive syncs are faster because the space is written ahead. Versions before this one treat that space as a damaged end after a crash, and cut it off.
+- The background sync no longer holds the partition, so publishing goes on while the disk works.
+- After a power loss, a consumer group ahead of the log no longer skips new events, and an event that was lost can be published again.
+- After a failed disk sync, the partition refuses writes until the broker restarts.
+- A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
+- A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
+
 ### Added
+- [Action ledger](docs/guides/action-ledger.md): an agent asks before an action with external effects. If it disappears without reporting, the action is marked uncertain and is not repeated until someone has checked. Available over HTTP, in the Python client and as the MCP tools `chaski_action_begin`, `chaski_action_finish` and `chaski_action_resolve`.
+- [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
+- Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
+- Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
+- The web console has a sign-in page.
+- Experimental cluster settings from the environment: `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS`, `CHASKI_CLUSTER_QUORUM`.
+- Index files of the active segment stay open between writes, and `CHASKI_COMMIT_LINGER_US` also applies to append lanes.
+- `/openapi.json` declares authentication and now covers every public route, including API keys, policies and schemas. Two `/contracts` operations that never existed are gone.
+- GitHub Actions are pinned by commit. Releases include an SBOM and build provenance.
 - **Raft quorum engine (`chaski-log`, `chaski-core`, `chaski-server`)**
   - Parallel fan-out with commit at quorum, group commit of proposals, apply-time deduplication (`DedupKey`), a leader no-op that commits inherited entries, and `RaftNode::resign()`.
   - `Broker::open_quorum` replicates stream definitions (with their original `stream_id`) and idempotency receipts through an `ApplyHook`. `Broker::create_stream_replicated` returns after a majority holds the stream.
@@ -20,13 +74,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Replicated schema registry.** In quorum mode every registry write (register, delete version/subject, compatibility config, metadata) is a Raft entry applied in order on every member, so a new leader holds the same schemas, IDs and compatibility history. A refused schema is answered as a client error; only a storage failure faults a node. A follower or a leader without a majority answers HTTP 503 (`error_code` 50003).
 
+- **Replicated permissions.** In a cluster, API keys, ACL rules, stream grants, enforcement, egress, guardrail, sandbox, provenance and audit policies are Raft entries. A change made on one member holds on all of them and after a change of leader. Two simultaneous changes cannot overwrite each other. Members other than the leader answer 503 to a change.
+- **Votes before an action.** `CHASKI_ACTION_APPROVALS='payments.*=2'` makes the action ledger wait until others approve. One vote against rejects. New route `/admin/v1/actions/{ns}/{action_id}/vote` and MCP tool `chaski_action_vote`.
+- The action ledger is replicated in a cluster.
+- **Replicated registrations.** In a cluster, schedules, pipes, outbound webhooks, webhook sources, MCP triggers and AI gateway keys survive the loss of the node that accepted them. AI gateway keys with a budget are served by the leader only.
+- KV entries and the AI price catalog are replicated in a cluster. A compare-and-swap is decided by the leader on the current version.
+- `tools/check_power_loss.py` cuts the power of a virtual machine and checks that confirmed synced events survive.
+
 ### Changed
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- Permissions and audit-writer state; snapshots are not transferable between nodes.
+- PII data keys, objects, the knowledge graph, the durable inbox and registered MCP servers stay on the node that stored them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 

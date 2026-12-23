@@ -612,26 +612,35 @@ async fn mcp_tool_sandbox_enforced_when_agent_header_omitted() {
 }
 
 #[tokio::test]
-async fn mcp_and_a2a_ssrf_guard_blocks_dns_to_private_ips() {
-    let timeout = Duration::from_secs(2);
+async fn mcp_and_a2a_calls_never_reach_a_private_address() {
+    use chaski_auth::egress::{check_outbound_url, outbound_client};
 
-    // Hostname resolving to loopback (`localhost`), IPv4-mapped IPv6, and RFC 6890 doc range
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Literal addresses are refused before any connection.
     for url in [
-        "http://localhost:8080/mcp",
-        "http://[::ffff:127.0.0.1]:8080/mcp",
-        "http://192.0.2.1:8080/mcp",
+        format!("http://[::ffff:127.0.0.1]:{port}/mcp"),
+        "http://192.0.2.1:8080/mcp".to_owned(),
     ] {
-        assert!(
-            chaski_gateway_mcp::ssrf::build_pinned_http_client(url, false, timeout)
-                .await
-                .is_err(),
-            "MCP SSRF guard should reject {url}"
-        );
-        assert!(
-            chaski_gateway_a2a::ssrf::build_pinned_http_client(url, false, timeout)
-                .await
-                .is_err(),
-            "A2A SSRF guard should reject {url}"
-        );
+        assert!(check_outbound_url(&url, false).is_err(), "{url}");
+        assert!(chaski_gateway_mcp::ssrf::validate_upstream_url(&url, false).is_err());
+        assert!(chaski_gateway_a2a::ssrf::validate_a2a_url(&url, false).is_err());
     }
+
+    // A name is checked where it is resolved, so the answer checked is the one connected to.
+    let url = format!("http://localhost:{port}/mcp");
+    let timeout = Duration::from_secs(2);
+    let guarded = outbound_client(timeout, false).unwrap();
+    assert!(guarded.get(&url).send().await.is_err());
+    let contacted = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+    assert!(contacted.is_err(), "the guarded client opened a connection");
+
+    // The same name is reachable once private addresses are allowed.
+    let open = outbound_client(timeout, true).unwrap();
+    let (_, accepted) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(500), open.get(&url).send()),
+        tokio::time::timeout(Duration::from_secs(2), listener.accept()),
+    );
+    assert!(accepted.unwrap().is_ok());
 }

@@ -180,7 +180,7 @@ async fn write_applied(broker: Weak<Broker>, mut work: mpsc::UnboundedReceiver<P
             };
             let broker = Arc::clone(&broker);
             commits.spawn(async move {
-                let result = broker.commits.publish(&stream, &id, &record).await;
+                let result = broker.commits.publish(&stream, &id, &record, true).await;
                 if result.is_ok() {
                     let mut recent = broker
                         .replication
@@ -213,7 +213,7 @@ async fn write_applied(broker: Weak<Broker>, mut work: mpsc::UnboundedReceiver<P
         };
         if let Err(e) = broker
             .commits
-            .publish(&marker_stream(), MARKER_ID, &marker)
+            .publish(&marker_stream(), MARKER_ID, &marker, true)
             .await
         {
             warn!(error = %e, "replication marker was not committed");
@@ -280,7 +280,10 @@ impl Broker {
     ///
     /// A new leader first applies what was acknowledged before its term. The wait is short; a
     /// node that is not the leader, or that stays unready, answers a retryable `NotLeader`.
-    pub(super) async fn ready_leader(&self) -> BrokerResult<()> {
+    ///
+    /// # Errors
+    /// Returns [`LogError::NotLeader`] as described. A standalone broker is always ready.
+    pub async fn ready_leader(&self) -> BrokerResult<()> {
         let Some(node) = self.raft() else {
             return Ok(());
         };

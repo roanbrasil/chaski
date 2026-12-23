@@ -88,6 +88,10 @@ pub enum AgentError {
     #[error("state store error: {0}")]
     Store(String),
 
+    /// The broker could not replicate the change.
+    #[error(transparent)]
+    Broker(#[from] chaski_core::BrokerError),
+
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

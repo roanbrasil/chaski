@@ -34,6 +34,7 @@ def probe(host, image):
             ).strip()
 
         local = port()
+        raft_secret = secrets.token_hex(32)
 
         def call(path, body=None):
             data = None if body is None else json.dumps(body).encode()
@@ -41,7 +42,7 @@ def probe(host, image):
                 urllib.request.Request(
                     f"http://127.0.0.1:{local}" + path,
                     data,
-                    {"Content-Type": "application/json"},
+                    {"Content-Type": "application/json", "X-Chaski-Raft-Token": raft_secret},
                 ),
                 timeout=5,
             ) as r:
@@ -68,6 +69,10 @@ def probe(host, image):
                 "CHASKI_HTTP_ADDR=0.0.0.0:8080",
                 "-e",
                 "CHASKI_DATA_DIR=/tmp/check",
+                "-e",
+                "CHASKI_ALLOW_INSECURE_LISTEN=true",
+                "-e",
+                "CHASKI_RAFT_SHARED_SECRET=" + raft_secret,
                 image,
             )
             if len(sys.argv) == 4:

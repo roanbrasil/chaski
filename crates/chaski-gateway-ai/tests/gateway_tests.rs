@@ -56,8 +56,7 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
             input_per_1m_usd_micros: 10_000_000,
             output_per_1m_usd_micros: 10_000_000,
         },
-    )
-    .await;
+    );
 
     gw.add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
         .await;
@@ -77,16 +76,17 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
         .await;
     assert!(matches!(inj, Err(GatewayError::GuardrailBlocked { .. })));
 
-    // 2. Virtual key with tight budget ($0.001 = 1000 micros)
+    // 2. Virtual key with tight budget ($0.002: one call reserves up to 1291 micros)
     let (raw_key, _) = gw
         .create_virtual_key(
             "agent-1",
             "default",
-            1_000,
+            2_000,
             10,
             vec!["smart-alias".to_owned()],
         )
-        .await;
+        .await
+        .unwrap();
 
     let ctx = CallContext {
         virtual_key: Some(raw_key.clone()),
@@ -142,7 +142,8 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
     // 6. Tighter virtual key ($0.0001 < $0.0005 upfront reservation) rejected by Reserve -> Settle!
     let (tiny_key, _) = gw
         .create_virtual_key("broke-agent", "default", 100, 10, vec![])
-        .await;
+        .await
+        .unwrap();
     let over = gw
         .chat_completion(
             CallContext {

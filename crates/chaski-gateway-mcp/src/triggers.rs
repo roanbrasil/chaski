@@ -1,21 +1,20 @@
 //! MCP Event Triggers: cursor-based `events/poll` and HMAC-SHA256 signed serverless webhooks
 //! with SSRF CIDR protection, retry, DLQ routing, and session context hydration.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_auth::outbound_client;
+use chaski_core::{Broker, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
-use crate::ssrf::{build_pinned_http_client, validate_upstream_url};
+use crate::ssrf::validate_upstream_url;
 
 /// Parameters for MCP `events/poll` (cursor-based event pull).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +96,7 @@ pub struct WebhookTriggerConfig {
     /// Destination serverless webhook URL (validated by SSRF CIDR guard).
     pub url: String,
     /// Shared secret for `X-Chaski-Signature-256: t=<ts>,v1=<hmac_hex>` (redacted on list).
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub signing_secret: String,
     /// Maximum retry attempts before routing to `<stream>.webhook.dlq`.
     #[serde(default = "default_retries")]
@@ -279,9 +278,11 @@ pub async fn poll_stream_events(
     })
 }
 
-#[derive(Debug, Clone)]
+/// Saved form of a trigger. The secret is a separate field because `config` never serializes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TriggerState {
     config: WebhookTriggerConfig,
+    signing_secret: String,
     next_cursor: u64,
     delivered_total: u64,
     dlq_total: u64,
@@ -291,7 +292,7 @@ struct TriggerState {
 #[derive(Debug)]
 pub struct WebhookTriggerManager {
     broker: Arc<Broker>,
-    triggers: RwLock<HashMap<String, TriggerState>>,
+    triggers: Registry<TriggerState>,
 }
 
 impl WebhookTriggerManager {
@@ -300,8 +301,17 @@ impl WebhookTriggerManager {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            triggers: RwLock::new(HashMap::new()),
+            triggers: Registry::default(),
         }
+    }
+
+    /// Restores the triggers and cursors saved in `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`McpError::Broker`] if saved triggers cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> McpResult<Self> {
+        self.triggers = Registry::open(durable)?;
+        Ok(self)
     }
 
     /// Registers a new HMAC-signed webhook trigger after enforcing SSRF CIDR rules.
@@ -326,25 +336,33 @@ impl WebhookTriggerManager {
         config.namespace = normalize_namespace(&config.namespace);
 
         let st = TriggerState {
+            signing_secret: config.signing_secret.clone(),
             config: config.clone(),
             next_cursor: 1,
             delivered_total: 0,
             dlq_total: 0,
         };
         let summary = to_summary(&st);
-        self.triggers.write().await.insert(config.id, st);
+        self.triggers
+            .change(|map| Ok(map.insert(config.id, st)))
+            .await?;
         Ok(summary)
     }
 
     /// Unregisters a webhook trigger by `id`.
-    pub async fn unregister(&self, id: &str) -> bool {
-        self.triggers.write().await.remove(id).is_some()
+    ///
+    /// # Errors
+    /// Returns [`McpError::Broker`] if the removal cannot be saved.
+    pub async fn unregister(&self, id: &str) -> McpResult<bool> {
+        let removed = self.triggers.change(|map| Ok(map.remove(id).is_some()));
+        Ok(removed.await?)
     }
 
     /// Lists all registered webhook triggers (redacting signing secrets).
-    pub async fn list(&self) -> Vec<WebhookTriggerSummary> {
-        let guard = self.triggers.read().await;
-        let mut list: Vec<WebhookTriggerSummary> = guard.values().map(to_summary).collect();
+    pub fn list(&self) -> Vec<WebhookTriggerSummary> {
+        let mut list: Vec<WebhookTriggerSummary> = self
+            .triggers
+            .read(|map| map.values().map(to_summary).collect());
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -354,11 +372,12 @@ impl WebhookTriggerManager {
     /// # Errors
     /// Returns [`McpError::NotFound`] or [`McpError::Broker`].
     pub async fn dispatch_pending(&self, trigger_id: &str) -> McpResult<WebhookDeliveryReport> {
-        let snapshot = {
-            let guard = self.triggers.read().await;
-            guard.get(trigger_id).cloned()
-        }
-        .ok_or_else(|| McpError::NotFound(format!("webhook trigger '{trigger_id}'")))?;
+        // Only the leader can save the cursor. Another member would deliver the events again.
+        self.broker.ready_leader().await?;
+        let snapshot = self
+            .triggers
+            .get(trigger_id)
+            .ok_or_else(|| McpError::NotFound(format!("webhook trigger '{trigger_id}'")))?;
 
         let poll = poll_stream_events(
             &self.broker,
@@ -372,6 +391,11 @@ impl WebhookTriggerManager {
         )
         .await?;
 
+        let client = outbound_client(Duration::from_secs(5), snapshot.config.allow_private_urls)
+            .map_err(|e| McpError::Upstream {
+                server: trigger_id.to_owned(),
+                message: format!("failed to build HTTP client: {e}"),
+            })?;
         let mut delivered_count = 0usize;
         let mut dlq_count = 0usize;
         let retries = snapshot.config.max_retries.max(1);
@@ -379,18 +403,11 @@ impl WebhookTriggerManager {
         for item in &poll.events {
             let body = serde_json::to_vec(item)?;
             let ts_secs = u64::try_from(now_ns() / 1_000_000_000).unwrap_or(0);
-            let sig = sign_webhook_payload(&snapshot.config.signing_secret, ts_secs, &body);
-
-            let dispatch_client = build_pinned_http_client(
-                &snapshot.config.url,
-                snapshot.config.allow_private_urls,
-                Duration::from_secs(5),
-            )
-            .await?;
+            let sig = sign_webhook_payload(&snapshot.signing_secret, ts_secs, &body);
 
             let mut ok = false;
             for _ in 0..retries {
-                let res = dispatch_client
+                let res = client
                     .post(&snapshot.config.url)
                     .header("Content-Type", "application/json")
                     .header("X-Chaski-Signature-256", &sig)
@@ -414,11 +431,16 @@ impl WebhookTriggerManager {
             }
         }
 
-        if let Some(st) = self.triggers.write().await.get_mut(trigger_id) {
-            st.next_cursor = poll.next_cursor;
-            st.delivered_total = st.delivered_total.saturating_add(delivered_count as u64);
-            st.dlq_total = st.dlq_total.saturating_add(dlq_count as u64);
-        }
+        self.triggers
+            .change(|map| {
+                if let Some(st) = map.get_mut(trigger_id) {
+                    st.next_cursor = poll.next_cursor;
+                    st.delivered_total = st.delivered_total.saturating_add(delivered_count as u64);
+                    st.dlq_total = st.dlq_total.saturating_add(dlq_count as u64);
+                }
+                Ok(())
+            })
+            .await?;
 
         Ok(WebhookDeliveryReport {
             trigger_id: trigger_id.to_owned(),

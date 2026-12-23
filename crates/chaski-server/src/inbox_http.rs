@@ -12,19 +12,33 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
-use chaski_core::{Broker, DurableInbox, InboxClaimRequest, InboxClaimResponse, InboxStats};
+use chaski_auth::SecurityManager;
+use chaski_core::{
+    Broker, DurableInbox, InboxClaimRequest, InboxClaimResponse, InboxStats, normalize_namespace,
+};
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
+
+use crate::boundary::Caller;
 
 #[derive(Clone)]
 struct InboxState {
     broker: Arc<Broker>,
+    security: Arc<SecurityManager>,
     inbox: Arc<DurableInbox>,
 }
 
 /// Builds the outbox batch flush & consumer inbox deduplication router.
-pub fn build_inbox_router(broker: Arc<Broker>, inbox: Arc<DurableInbox>) -> Router {
-    let state = InboxState { broker, inbox };
+pub fn build_inbox_router(
+    broker: Arc<Broker>,
+    inbox: Arc<DurableInbox>,
+    security: Arc<SecurityManager>,
+) -> Router {
+    let state = InboxState {
+        broker,
+        security,
+        inbox,
+    };
     Router::new()
         .route(
             "/v1/namespaces/{ns}/streams/{stream}/outbox/flush",
@@ -68,6 +82,18 @@ struct OutboxFlushItemResult {
     error: Option<String>,
 }
 
+impl OutboxFlushItemResult {
+    fn failed(index: usize, message_id: String, error: &impl ToString) -> Self {
+        Self {
+            index,
+            message_id,
+            status: "error".to_owned(),
+            sequence: None,
+            error: Some(error.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct OutboxFlushResponse {
     total: usize,
@@ -77,12 +103,32 @@ struct OutboxFlushResponse {
     results: Vec<OutboxFlushItemResult>,
 }
 
+const MAX_OUTBOX_BATCH: usize = 10_000;
+
 async fn outbox_flush(
+    caller: Option<axum::Extension<Caller>>,
     State(state): State<InboxState>,
     Path((ns, stream)): Path<(String, String)>,
     Json(body): Json<OutboxFlushRequest>,
 ) -> (StatusCode, Json<OutboxFlushResponse>) {
+    let caller = caller.map_or_else(
+        || Caller::unverified(Arc::clone(&state.security)),
+        |axum::Extension(caller)| caller,
+    );
+    let principal = caller.principal();
     let total = body.events.len();
+    if total > MAX_OUTBOX_BATCH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(OutboxFlushResponse {
+                total,
+                published: 0,
+                deduplicated: 0,
+                failed: total,
+                results: Vec::new(),
+            }),
+        );
+    }
     let mut published = 0usize;
     let mut deduplicated = 0usize;
     let mut failed = 0usize;
@@ -93,18 +139,12 @@ async fn outbox_flush(
             Ok(b) => b,
             Err(e) => {
                 failed = failed.saturating_add(1);
-                results.push(OutboxFlushItemResult {
-                    index,
-                    message_id: item.id,
-                    status: "error".to_owned(),
-                    sequence: None,
-                    error: Some(e.to_string()),
-                });
+                results.push(OutboxFlushItemResult::failed(index, item.id, &e));
                 continue;
             }
         };
 
-        let env = CloudEventEnvelope {
+        let mut env = CloudEventEnvelope {
             id: item.id.clone(),
             source: item.source,
             event_type: item.event_type,
@@ -116,6 +156,27 @@ async fn outbox_flush(
             payload: Bytes::from(payload_bytes),
             ..Default::default()
         };
+
+        let admitted = match caller.check_publish(&ns, &stream) {
+            Ok(()) => {
+                state
+                    .security
+                    .admit_event(
+                        &principal,
+                        &normalize_namespace(&ns),
+                        &stream,
+                        &mut env,
+                        true,
+                    )
+                    .await
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = admitted {
+            failed = failed.saturating_add(1);
+            results.push(OutboxFlushItemResult::failed(index, item.id, &e));
+            continue;
+        }
 
         match state.broker.publish(&ns, &stream, env).await {
             Ok(out) => {
@@ -138,13 +199,7 @@ async fn outbox_flush(
             }
             Err(e) => {
                 failed = failed.saturating_add(1);
-                results.push(OutboxFlushItemResult {
-                    index,
-                    message_id: item.id,
-                    status: "error".to_owned(),
-                    sequence: None,
-                    error: Some(e.to_string()),
-                });
+                results.push(OutboxFlushItemResult::failed(index, item.id, &e));
             }
         }
     }

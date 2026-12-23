@@ -35,6 +35,13 @@ async fn openapi_31_spec_and_interactive_docs_e2e() {
         .unwrap();
     assert_eq!(spec["openapi"], "3.1.0");
     let paths = spec["paths"].as_object().unwrap();
+    for (path, method) in registered_routes() {
+        assert!(
+            !spec["paths"][&path][&method].is_null(),
+            "{method} {path} is not described"
+        );
+    }
+    assert_path_parameters(paths);
     for expected in [
         "/admin/v1/streams",
         "/v1/namespaces/{ns}/streams/{stream}/query",
@@ -78,4 +85,68 @@ async fn openapi_31_spec_and_interactive_docs_e2e() {
 
     let _ = tx.send(());
     let _ = srv.handle.await;
+}
+
+/// Reads the routes from the source, so that a new one cannot be left out of the description.
+fn registered_routes() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap();
+        for route in source.split(".route(").skip(1) {
+            let mut depth = 1;
+            let end = route
+                .find(|c| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0
+                })
+                .unwrap();
+            let mut parts = route[..end].splitn(3, '"');
+            let (path, handlers) = (parts.nth(1).unwrap(), parts.next().unwrap());
+            let internal = path.starts_with("/internal/") || path.starts_with("/ui");
+            if internal || matches!(path, "/" | "/docs" | "/openapi.json") {
+                continue;
+            }
+            for method in ["get", "post", "put", "delete", "patch"] {
+                let call = format!("{method}(");
+                let mut calls = handlers.match_indices(&call);
+                if calls.any(|(at, _)| {
+                    !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                }) {
+                    found.push((path.to_owned(), method.to_owned()));
+                }
+            }
+        }
+    }
+    assert!(found.len() > 200, "only {} routes found", found.len());
+    found
+}
+
+fn assert_path_parameters(paths: &serde_json::Map<String, serde_json::Value>) {
+    for (path, methods) in paths {
+        for (method, operation) in methods.as_object().unwrap() {
+            let mut expected: Vec<_> = path
+                .split('{')
+                .skip(1)
+                .map(|part| part.split_once('}').unwrap().0)
+                .collect();
+            let mut declared: Vec<_> = operation["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["in"] == "path")
+                .map(|p| {
+                    assert_eq!(p["required"], true, "{method} {path}");
+                    assert!(p["schema"].is_object(), "{method} {path}");
+                    p["name"].as_str().unwrap()
+                })
+                .collect();
+            expected.sort_unstable();
+            declared.sort_unstable();
+            assert_eq!(declared, expected, "{method} {path}");
+        }
+    }
 }

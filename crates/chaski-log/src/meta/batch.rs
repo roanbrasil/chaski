@@ -2,7 +2,7 @@
 use redb::ReadableTable;
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -50,14 +50,18 @@ fn linger(max: u64, last: Duration, grouped: bool, age: Duration) -> Duration {
 
 use tokio::sync::{mpsc, oneshot};
 
+use super::settle::{self, Unsettled};
 use super::{
     CURSORS_TABLE, IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE, MetaStore, cursor_key, in_flight_key,
-    meta_error,
+    meta_error, settle::UNSETTLED,
 };
 use crate::{IdempotencyRecord, InFlightRecord, LogError, LogResult, StreamId};
 
 enum Change {
-    Publish(String, String),
+    /// Receipt key and value. The note is set if the event may not be synced yet.
+    Publish(String, String, Option<Unsettled>),
+    /// The events behind these receipts are synced.
+    Settle(Vec<Unsettled>),
     Dispatch {
         cursor: String,
         expected: u64,
@@ -71,8 +75,20 @@ enum Change {
 
 type Pending = (Change, oneshot::Sender<LogResult<bool>>, Instant);
 
-fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
-    let tx = store.db.begin_write().map_err(meta_error)?;
+fn commit(
+    store: &MetaStore,
+    requests: &[Pending],
+    ahead: &mut settle::Ahead,
+) -> LogResult<Vec<bool>> {
+    let mut tx = store.db.begin_write().map_err(meta_error)?;
+    // Receipts of unsynced events need no sync of their own: both are recovered from the log.
+    if requests
+        .iter()
+        .all(|(op, _, _)| matches!(op, Change::Publish(_, _, Some(_))))
+    {
+        tx.set_durability(redb::Durability::None)
+            .map_err(meta_error)?;
+    }
     let mut results = Vec::with_capacity(requests.len());
     {
         // Open each affected table once. Preserve FIFO, including duplicate ACKs
@@ -80,6 +96,8 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
         let mut receipts = None;
         let mut cursors = None;
         let mut leases = None;
+        let mut notes = None;
+        let mut generations = settle::Generations::default();
         for (op, _, _) in requests {
             macro_rules! table {
                 ($slot:ident, $definition:ident) => {
@@ -90,7 +108,22 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
                 };
             }
             let applied = match op {
-                Change::Publish(key, value) => {
+                Change::Settle(items) => {
+                    // `settle` opens the same table.
+                    notes = None;
+                    settle::settle(&tx, items, ahead)?;
+                    true
+                }
+                Change::Publish(key, value, note) => {
+                    if let Some(note) = note {
+                        if !generations.matches(&tx, note)? {
+                            results.push(false);
+                            continue;
+                        }
+                        table!(notes, UNSETTLED)
+                            .insert(note.row().as_str(), key.as_str())
+                            .map_err(meta_error)?;
+                    }
                     table!(receipts, IDEMPOTENCY_TABLE)
                         .insert(key.as_str(), value.as_str())
                         .map_err(meta_error)?;
@@ -146,8 +179,10 @@ fn commit(store: &MetaStore, requests: &[Pending]) -> LogResult<Vec<bool>> {
 /// Bounded, single-writer metadata queue. Extra collection time is disabled by default.
 #[derive(Debug)]
 pub struct CommitQueue {
+    store: std::sync::Weak<MetaStore>,
     sender: mpsc::Sender<Pending>,
     feedback: Arc<Feedback>,
+    unsettled: Mutex<Vec<Unsettled>>,
 }
 
 impl CommitQueue {
@@ -162,7 +197,8 @@ impl CommitQueue {
     /// # Errors
     /// Returns an I/O error if the writer cannot be started.
     pub fn start(store: &Arc<MetaStore>) -> LogResult<Self> {
-        let store = Arc::downgrade(store);
+        let lookup = Arc::downgrade(store);
+        let store = lookup.clone();
         let (sender, mut receiver) = mpsc::channel::<Pending>(1024);
         let feedback = Arc::new(Feedback::default());
         let stats = Arc::clone(&feedback);
@@ -172,6 +208,7 @@ impl CommitQueue {
                 let mut batch = Vec::with_capacity(128);
                 let mut last = Duration::ZERO;
                 let mut grouped = false;
+                let mut ahead = settle::Ahead::new();
                 while let Some(first) = receiver.blocking_recv() {
                     let max = stats.linger_us.load(Relaxed);
                     if max > 0 && receiver.is_empty() && matches!(first.0, Change::Publish(..)) {
@@ -194,7 +231,11 @@ impl CommitQueue {
                     for (op, _, at) in &batch {
                         stats.observe(start.duration_since(*at), matches!(op, Change::Publish(..)));
                     }
-                    let result = commit(&db, &batch);
+                    let result = commit(&db, &batch, &mut ahead);
+                    if result.is_err() {
+                        // A rolled-back transaction must not advance a later checkpoint.
+                        ahead.clear();
+                    }
                     last = start.elapsed();
                     grouped = batch.len() > 1 && result.is_ok();
                     drop(db);
@@ -203,7 +244,12 @@ impl CommitQueue {
                     }
                 }
             })?;
-        Ok(Self { sender, feedback })
+        Ok(Self {
+            store: lookup,
+            sender,
+            feedback,
+            unsettled: Mutex::default(),
+        })
     }
 
     async fn submit(&self, change: Change) -> LogResult<bool> {
@@ -216,7 +262,8 @@ impl CommitQueue {
         rx.await.map_err(meta_error)?
     }
 
-    /// Persist a deduplication receipt before confirming publication.
+    /// Store a deduplication receipt before confirming publication. With `synced`, the receipt
+    /// is on disk when this returns. Without, it becomes durable at the next [`Self::settle`].
     ///
     /// # Errors
     /// Returns transaction or encoding errors.
@@ -225,13 +272,92 @@ impl CommitQueue {
         stream: &StreamId,
         id: &str,
         receipt: &IdempotencyRecord,
+        synced: bool,
     ) -> LogResult<()> {
-        self.submit(Change::Publish(
-            format!("{}/{id}", stream.key()),
-            serde_json::to_string(receipt)?,
-        ))
-        .await?;
+        let generation = if synced {
+            None
+        } else {
+            let db = self
+                .store
+                .upgrade()
+                .ok_or_else(|| LogError::Meta("metadata store closed".into()))?;
+            Some(
+                db.get_stream(stream)?
+                    .ok_or_else(|| LogError::Meta("missing stream".into()))?
+                    .stream_id,
+            )
+        };
+        self.publish_for(stream, id, receipt, generation.as_deref())
+            .await
+    }
+
+    /// Bind deferred settlement to the stream identity observed before append.
+    /// Pass None for an immediately durable receipt. The receipt of a deleted stream is dropped.
+    ///
+    /// # Errors
+    /// Returns an error when the stream was replaced or the transaction failed.
+    pub async fn publish_for(
+        &self,
+        stream: &StreamId,
+        id: &str,
+        receipt: &IdempotencyRecord,
+        generation: Option<&str>,
+    ) -> LogResult<()> {
+        let note = generation.map(|stream_id| Unsettled {
+            stream_id: stream_id.to_owned(),
+            partition: settle::partition_key(stream, receipt.partition),
+            sequence: receipt.sequence,
+        });
+        let applied = self
+            .submit(Change::Publish(
+                format!("{}/{id}", stream.key()),
+                serde_json::to_string(receipt)?,
+                note.clone(),
+            ))
+            .await?;
+        if !applied {
+            // A reader can consume the event and delete the stream before this commit, as the
+            // owner of a reply stream does. The publication came first, so it succeeded. After a
+            // replacement, the event may be in the new stream without a receipt.
+            let store = self.store.upgrade();
+            let store = store.ok_or_else(|| LogError::Meta("metadata store closed".into()))?;
+            if store.get_stream(stream)?.is_none() {
+                return Ok(());
+            }
+            return Err(LogError::Meta(
+                "stream changed before receipt commit".into(),
+            ));
+        }
+        if let Some(note) = note {
+            self.unsettled().push(note);
+        }
         Ok(())
+    }
+
+    fn unsettled(&self) -> std::sync::MutexGuard<'_, Vec<Unsettled>> {
+        self.unsettled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Number of receipts written ahead and not yet settled.
+    #[must_use]
+    pub fn unsettled_len(&self) -> usize {
+        self.unsettled().len()
+    }
+
+    /// Takes the receipts written ahead so far. Sync the log, then pass them to [`Self::settle`].
+    #[must_use]
+    pub fn take_unsettled(&self) -> Vec<Unsettled> {
+        std::mem::take(&mut *self.unsettled())
+    }
+
+    /// Records that the events behind `items` are synced, and makes earlier receipts durable.
+    ///
+    /// # Errors
+    /// Returns transaction errors.
+    pub async fn settle(&self, items: Vec<Unsettled>) -> LogResult<()> {
+        self.submit(Change::Settle(items)).await.map(|_| ())
     }
 
     /// Advance the cursor and store its lease together if the cursor still matches.

@@ -438,3 +438,44 @@ pre.json-view {
     grid-template-columns: 1fr;
   }
 }
+
+.sign-in {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+}
+
+.sign-in form {
+  display: grid;
+  gap: 12px;
+  width: min(420px, 100%);
+}
+
+.sign-in h1,
+.sign-in p {
+  margin: 0;
+}
+
+.sign-in p {
+  color: var(--muted);
+}
+
+.sign-in [role="alert"] {
+  color: var(--red);
+}
+
+.sign-in input {
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.sign-out {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+}

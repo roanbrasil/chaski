@@ -36,7 +36,7 @@ Point any MCP-compatible agent at `http://127.0.0.1:8080/mcp` with `x-chaski-age
 from examples.adapters.openai_agents_mcp_adapter import ChaskiMcpAgentAdapter
 
 mcp = ChaskiMcpAgentAdapter("http://127.0.0.1:8080", agent_id="agent:billing-v1")
-tools = mcp.list_tools()  # 19 native tools + upstream proxies
+tools = mcp.list_tools()  # 24 native tools + upstream proxies
 status, res = mcp.call_tool("chaski.publish_event", {"stream": "payouts", "amount_usd": 1200.0})
 # status == 202 -> {"result": {"status": "hitl_approval_required", "approval_id": "..."}}
 ```

@@ -1,10 +1,12 @@
 //! Single-binary Chaski broker server library.
 
 pub mod a2a_http;
+mod actions_http;
 pub mod agentic_publish_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
+mod boundary;
 pub mod budget_http;
 pub mod cluster_http;
 pub mod commerce_http;
@@ -17,6 +19,7 @@ pub mod db_http;
 pub mod discovery_http;
 pub mod eip_http;
 pub mod eval_http;
+mod forks_http;
 pub mod gather_http;
 pub mod grpc;
 pub mod gulli_http;
@@ -27,9 +30,11 @@ pub mod mcp_http;
 pub mod memory_http;
 pub mod obs_http;
 pub mod openapi_http;
+mod openapi_ops;
 pub mod pipes_http;
 mod pricing_http;
 pub mod prompts_http;
+mod publish_timing;
 pub mod reflection_http;
 pub mod saga_http;
 pub mod scheduler_http;
@@ -55,13 +60,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KvStore,
-    ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
+    AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KV_KIND,
+    KvStore, ObjectStore, PromptRegistry, ReplicatedKv, SagaOrchestrator, TaskManager,
+    VectorMemoryStore,
 };
-use chaski_auth::SecurityManager;
+use chaski_auth::{SealedStore, SecurityManager};
+use chaski_core::actions::{ACTIONS_KIND, ActionLedger, ApprovalRules};
 use chaski_core::{
-    Broker, CoalescingWindowEngine, DurableInbox, EventPipeEngine, EventScheduler,
-    MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
+    Broker, CoalescingWindowEngine, Durable, DurableInbox, EventPipeEngine, EventScheduler,
+    MessageSplitterEngine, PriorityQueueEngine, REGISTRY_KIND, ReflectionGuard, RegistryControl,
+    WireTapEngine, now_ns,
 };
 use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
@@ -138,8 +146,11 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let cluster = ClusterConfig::from_env()?;
-    let quorum = std::env::var("CHASKI_CLUSTER_QUORUM")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let quorum = match std::env::var("CHASKI_CLUSTER_QUORUM").as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("CHASKI_CLUSTER_QUORUM must be true or false"),
+    };
     let running = if quorum {
         spawn_quorum_server(config, cluster, shutdown).await?
     } else {
@@ -204,7 +215,7 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let credential = security_profile::credential(&config)?;
-    let cluster_shared_secret = cluster.shared_secret.clone();
+    let raft_secret = cluster.secret();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
     // In a cluster the registry exists before the broker: its handler must be registered before
     // the node recovers, so that entries replayed at startup reach it. Elsewhere it opens after
@@ -217,15 +228,49 @@ where
     } else {
         None
     };
+    // The same holds for permissions.
+    let cluster_security = if replicate {
+        Some(SecurityManager::replicated_store(
+            &config.data_dir.join("security.redb"),
+        )?)
+    } else {
+        None
+    };
+    let cluster_grants = if replicate && credential.is_some() {
+        Some(stream_access::replicated(&config.data_dir)?)
+    } else {
+        None
+    };
+    let open_actions = || {
+        let rules = std::env::var("CHASKI_ACTION_APPROVALS").unwrap_or_default();
+        let ledger = ActionLedger::open(&config.data_dir.join("actions.redb"))?;
+        anyhow::Ok(Arc::new(ledger.with_rules(ApprovalRules::parse(&rules)?)))
+    };
+    let cluster_actions = replicate.then(open_actions).transpose()?;
+    let cluster_kv = if replicate {
+        let store = KvStore::open_replicated(&config.data_dir.join("state.redb"))?;
+        Some(Arc::new(ReplicatedKv::clustered(store)))
+    } else {
+        None
+    };
+    let open_control = || {
+        SealedStore::open(&config.data_dir.join("control-plane.redb"))
+            .map(Arc::new)
+            .map_err(|e| anyhow::anyhow!("cannot open control-plane store: {e}"))
+    };
+    let cluster_registries = if replicate {
+        Some(RegistryControl::new(open_control()?))
+    } else {
+        None
+    };
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
             "quorum requires dedicated storage and remote peers only"
         );
-        let transport = Arc::new(HttpRaftTransport::new_with_auth(
+        let transport = Arc::new(HttpRaftTransport::with_secret(
             cluster.peers.clone(),
-            cluster_shared_secret.clone(),
-            credential.clone(),
+            raft_secret.clone(),
         ));
         let (broker, node) = Broker::open_quorum_with(
             &config.data_dir,
@@ -235,6 +280,31 @@ where
             early_schemas
                 .iter()
                 .map(|(_, control)| (schema_replication::PREFIX.to_owned(), control.clone() as _))
+                .chain(
+                    cluster_security
+                        .iter()
+                        .map(|s| (chaski_auth::SECURITY_KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_grants
+                        .iter()
+                        .map(|s| (stream_access::KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_actions
+                        .iter()
+                        .map(|a| (ACTIONS_KIND.to_owned(), a.clone() as _)),
+                )
+                .chain(
+                    cluster_registries
+                        .iter()
+                        .map(|r| (REGISTRY_KIND.to_owned(), r.clone() as _)),
+                )
+                .chain(
+                    cluster_kv
+                        .iter()
+                        .map(|kv| (KV_KIND.to_owned(), kv.clone() as _)),
+                )
                 .collect(),
         )
         .await?;
@@ -263,10 +333,34 @@ where
         &config.data_dir,
         &broker,
         &schema_registry,
-        credential.clone(),
-    )?;
+        credential,
+        cluster_grants.as_ref(),
+    )
+    .await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
+
+    let security = if let Some(cluster) = &cluster_security {
+        SecurityManager::open_replicated(Arc::clone(&broker), access.is_some(), cluster).await?
+    } else {
+        Arc::new(SecurityManager::open(
+            Arc::clone(&broker),
+            access.is_some(),
+            &config.data_dir.join("security.redb"),
+        )?)
+    };
+    security_profile::check_exposure(&config, security.is_enforcing())?;
+    security.require_audit(security_profile::audit_required()?);
+    cluster_http::check_exposure(&cluster, security.is_enforcing(), config.http_addr)?;
+    // A standalone broker opens it only now: split storage must find its directories empty.
+    let durable: Box<dyn Fn(&'static str) -> Durable + Send + Sync> =
+        if let Some(registries) = cluster_registries {
+            registries.attach(&broker);
+            Box::new(move |key| Durable::replicated(Arc::clone(&registries), key))
+        } else {
+            let control = open_control()?;
+            Box::new(move |key| Durable::new(control.clone(), key))
+        };
 
     let delivery_store = match std::env::var("CHASKI_NATIVE_ROUTING").as_deref() {
         Ok("true") if access.is_some() => Some(Arc::new(KvStore::open(
@@ -280,22 +374,38 @@ where
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
         .await;
     let task_manager = Arc::new(TaskManager::new());
-    let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
+    let kv_store = if let Some(kv) = cluster_kv {
+        kv.attach(&broker);
+        kv
+    } else {
+        let store = KvStore::open(&config.data_dir.join("state.redb"))?;
+        Arc::new(ReplicatedKv::standalone(store))
+    };
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
-    let ai_gateway = build_default_ai_gateway(Arc::clone(&broker), &config.data_dir).await?;
-    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
+    let ai_gateway = build_default_ai_gateway(
+        Arc::clone(&broker),
+        durable("ai.virtual_keys"),
+        replicate.then(|| durable("ai.prices")),
+        !security.is_enforcement_locked(),
+    )
+    .await?;
+    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir, replicate)?;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
-    let scheduler = Arc::new(EventScheduler::open(
-        Arc::clone(&broker),
-        config.data_dir.join("schedules.json"),
-    )?);
-    let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)));
+    let scheduler =
+        Arc::new(EventScheduler::new(Arc::clone(&broker)).with_durable(durable("schedules"))?);
+    let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     let _ = sagas.rebuild_from_log("default").await;
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
+    let actions = if let Some(actions) = cluster_actions {
+        actions.attach(&broker);
+        actions
+    } else {
+        open_actions()?
+    };
     let mcp_gateway = Arc::new(
         McpGateway::new(
             Arc::clone(&broker),
@@ -305,22 +415,20 @@ where
         )
         .with_memory_store(Arc::clone(&memory_store))
         .with_budget_guard(Arc::clone(&budgets))
+        .with_actions(Arc::clone(&actions))
         .with_workflow_engines(
             Arc::clone(&sagas),
             Arc::clone(&scheduler),
             Arc::clone(&pipes),
-        ),
+        )
+        .with_security(Arc::clone(&security))
+        .with_durable_triggers(durable("mcp.triggers"))?,
     );
     let a2a_gateway = Arc::new(A2aGateway::new(
         Arc::clone(&broker),
         Arc::clone(&agent_registry),
         Arc::clone(&task_manager),
     ));
-    let security = Arc::new(SecurityManager::open(
-        Arc::clone(&broker),
-        false,
-        &config.data_dir.join("security.redb"),
-    )?);
     // In quorum mode no operator calls an election: the node elects and heartbeats on its own.
     let quorum_driver = replicated
         .as_ref()
@@ -347,10 +455,9 @@ where
             (node, None)
         } else {
             let peer_ids: Vec<u64> = cluster.peers.keys().copied().collect();
-            let transport = Arc::new(HttpRaftTransport::new_with_auth(
+            let transport = Arc::new(HttpRaftTransport::with_secret(
                 cluster.peers,
-                cluster_shared_secret.clone(),
-                credential,
+                raft_secret.clone(),
             ));
             let node = Arc::new(
                 RaftNode::new(cluster.node_id, peer_ids, raft_store, transport.clone())
@@ -375,10 +482,17 @@ where
         .await;
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
-    let webhooks = Arc::new(webhooks_http::OutboundWebhookEngine::with_egress_and_store(
-        security.egress(),
-        security.store(),
-    ));
+    let webhooks = Arc::new(
+        webhooks_http::OutboundWebhookEngine::with_egress(security.egress())
+            .with_durable(durable("webhooks"))?,
+    );
+    let ingest = ingest_http::build_ingest_router(
+        Arc::clone(&broker),
+        Arc::clone(&security),
+        durable("ingest.sources"),
+    )?;
+    let boundary =
+        boundary::Boundary::new(access, Arc::clone(&security), Some(Arc::clone(&ai_gateway)))?;
     let connectors = Arc::new(connect_http::ConnectorEngine::new(
         Arc::clone(&broker),
         Arc::clone(&chaskidb),
@@ -418,6 +532,7 @@ where
     let mcp_for_task = Arc::clone(&mcp_gateway);
     let a2a_for_task = Arc::clone(&a2a_gateway);
     let sec_for_task = Arc::clone(&security);
+    let sec_for_shutdown = Arc::clone(&security);
     let raft_for_task = Arc::clone(&raft_node);
     let raft_transport_for_task = raft_transport.clone();
     let local_http_url = format!("http://{http_addr}");
@@ -430,15 +545,12 @@ where
     let reflection_for_task = Arc::clone(&reflection);
     let budgets_for_task = Arc::clone(&budgets);
     let egress_for_obs = security.egress();
-    let security_for_grpc = Arc::clone(&security);
-    let schema_for_grpc = Arc::clone(&schema_registry);
     let handle = tokio::spawn(async move {
         let grpc_future = serve_grpc(
             grpc_listener,
             broker_for_task.clone(),
-            access.clone(),
-            Some(security_for_grpc),
-            Some(schema_for_grpc),
+            Arc::clone(&sec_for_task),
+            Arc::clone(&boundary),
             grpc_shutdown_rx,
         );
 
@@ -464,6 +576,7 @@ where
         .merge(gulli_http::build_gulli_router(
             Arc::clone(&broker_for_task),
             Arc::clone(&chaskidb),
+            Arc::clone(&sec_for_task),
         ))
         .merge(pipes_http::build_pipes_router(pipes_for_task))
         .merge(windows_http::build_windows_router(windows_for_task))
@@ -479,7 +592,10 @@ where
         .merge(inbox_http::build_inbox_router(
             Arc::clone(&broker_for_task),
             inbox,
+            Arc::clone(&sec_for_task),
         ))
+        .merge(forks_http::router(Arc::clone(&broker_for_task)))
+        .merge(actions_http::router(actions))
         .merge(snapshot_http::build_snapshot_router(Arc::clone(
             &broker_for_task,
         )))
@@ -500,10 +616,7 @@ where
             object_store,
         ))
         .merge(prices)
-        .merge(ai_http::build_ai_router(
-            Arc::clone(&ai_for_task),
-            Arc::clone(&sec_for_task),
-        ))
+        .merge(ai_http::build_ai_router(Arc::clone(&ai_for_task)))
         .merge(mcp_http::build_mcp_router(
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
@@ -525,50 +638,47 @@ where
         let drift_detector = Arc::new(chaski_schema::SemanticDriftDetector::default());
         let idempotency_engine = Arc::new(chaski_agents::SemanticIdempotencyEngine::default());
         let storm_guard = Arc::new(chaski_agents::EventStormGuard::default());
+        let semantic_cache = Arc::new(chaski_gateway_ai::EventDrivenSemanticCache::default());
         let router = router
-            .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
             .merge(commerce_http::build_commerce_router(Arc::clone(
                 &sec_for_task,
             )))
+            .merge(semantic_cache_http::build_semantic_cache_router(
+                Arc::clone(&semantic_cache),
+            ))
             .merge(semantic_drift_http::build_semantic_drift_router(
                 Arc::clone(&drift_detector),
-                Arc::clone(&sec_for_task),
             ))
             .merge(
-                semantic_idempotency_http::build_semantic_idempotency_router(
-                    Arc::clone(&idempotency_engine),
-                    Arc::clone(&sec_for_task),
-                ),
+                semantic_idempotency_http::build_semantic_idempotency_router(Arc::clone(
+                    &idempotency_engine,
+                )),
             )
-            .merge(context_selector_http::build_context_selector_router(
-                Arc::clone(&sec_for_task),
-            ))
-            .merge(storm_guard_http::build_storm_guard_router(
-                Arc::clone(&storm_guard),
-                Arc::clone(&sec_for_task),
-            ))
+            .merge(context_selector_http::build_context_selector_router())
+            .merge(storm_guard_http::build_storm_guard_router(Arc::clone(
+                &storm_guard,
+            )))
             .merge(agentic_publish_http::build_agentic_publish_router(
                 Arc::clone(&broker_for_task),
                 Arc::clone(&sec_for_task),
                 storm_guard,
                 idempotency_engine,
                 drift_detector,
+                semantic_cache,
             ))
+            .merge(auth_http::build_auth_router(sec_for_task))
             .merge(cluster_http::build_cluster_router(
                 raft_for_task,
                 raft_transport_for_task,
                 local_http_url,
-                sec_for_task,
-                cluster_shared_secret,
+                raft_secret,
             ))
             .merge(scheduler_http::build_scheduler_router(sched_for_task))
             .merge(memory_http::build_memory_router(
                 Arc::clone(&broker_for_task),
                 mem_for_task,
             ))
-            .merge(ingest_http::build_ingest_router(Arc::clone(
-                &broker_for_task,
-            )))
+            .merge(ingest)
             .merge(obs_http::build_obs_router(
                 Arc::clone(&broker_for_task),
                 schema_for_task,
@@ -587,23 +697,15 @@ where
         } else {
             router
         };
-        let router = if let Some(access) = access {
-            let protected = stream_access::protect(router, access.clone());
-            if let Some(store) = delivery_store {
-                let delivery = semantic_delivery::router(
-                    protected.clone(),
-                    broker_for_task.clone(),
-                    agents_for_task,
-                    store,
-                )
-                .layer(axum::middleware::from_fn_with_state(
-                    access,
-                    stream_access::authorize,
-                ));
-                protected.merge(delivery)
-            } else {
-                protected
-            }
+        let router = protect(router, &boundary);
+        let router = if let Some(store) = delivery_store {
+            let delivery = semantic_delivery::router(
+                router.clone(),
+                broker_for_task.clone(),
+                agents_for_task,
+                store,
+            );
+            router.merge(with_boundary(delivery, &boundary))
         } else {
             router
         };
@@ -621,6 +723,7 @@ where
             driver.abort();
         }
         let _ = chaskidb.checkpoint_hnsw().await;
+        sec_for_shutdown.drain_audit().await;
         broker_for_task.flush().await?;
         grpc_res?;
         http_res?;
@@ -701,23 +804,42 @@ fn spawn_timeout_watcher(task_manager: &Arc<TaskManager>, gathers: &Arc<GatherCo
     });
 }
 
+/// Puts every route of `router`, plus grant administration, behind the authentication boundary.
+fn protect(router: axum::Router, boundary: &Arc<boundary::Boundary>) -> axum::Router {
+    let router = match boundary.access() {
+        Some(access) => router.merge(stream_access::router(access)),
+        None => router,
+    };
+    with_boundary(router, boundary)
+}
+
+fn with_boundary(router: axum::Router, boundary: &Arc<boundary::Boundary>) -> axum::Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        Arc::clone(boundary),
+        boundary::enforce,
+    ))
+}
+
 async fn build_default_ai_gateway(
     broker: Arc<Broker>,
-    data_dir: &std::path::Path,
+    keys: Durable,
+    prices: Option<Durable>,
+    simulate: bool,
 ) -> anyhow::Result<Arc<AiGateway>> {
-    let ai_gateway = Arc::new(AiGateway::new(Some(broker)));
-    ai_gateway
-        .attach_keys_store(data_dir.join("ai_keys.json"))
-        .await?;
-    let mut mock_models = vec!["chaski-echo".to_owned()];
-    let allow_mock_openai = std::env::var("CHASKI_AI_MOCK_OPENAI")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-    if allow_mock_openai {
-        mock_models.push("gpt-4o-mini".to_owned());
+    let mut ai_gateway = AiGateway::new(Some(broker)).with_durable_keys(keys)?;
+    if let Some(prices) = prices {
+        ai_gateway = ai_gateway.with_durable_prices(prices)?;
     }
-    ai_gateway
-        .register_provider(Arc::new(MockEchoProvider::new("local-echo", mock_models)))
-        .await;
+    let ai_gateway = Arc::new(ai_gateway);
+    // Canned answers have no place in a protected deployment.
+    if simulate {
+        ai_gateway
+            .register_provider(Arc::new(MockEchoProvider::new(
+                "local-echo",
+                vec!["chaski-echo".to_owned(), "chaski-echo-alt".to_owned()],
+            )))
+            .await;
+    }
     ai_gateway
         .add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
         .await;
@@ -738,9 +860,8 @@ async fn build_default_ai_gateway(
 async fn serve_grpc(
     grpc_listener: TcpListener,
     broker_for_task: Arc<Broker>,
-    access: Option<Arc<stream_access::Access>>,
-    security: Option<Arc<SecurityManager>>,
-    schema_registry: Option<Arc<SchemaRegistry>>,
+    security: Arc<SecurityManager>,
+    boundary: Arc<boundary::Boundary>,
     mut grpc_shutdown_rx: tokio::sync::broadcast::Receiver<()>,
 ) -> Result<(), tonic::transport::Error> {
     use tokio_stream::StreamExt as _;
@@ -750,22 +871,17 @@ async fn serve_grpc(
             socket.set_nodelay(true)?;
             Ok::<_, std::io::Error>(socket)
         });
-    let admin = access.clone();
-    let mut grpc = GrpcBrokerService::new(Arc::clone(&broker_for_task));
-    grpc.access = access.clone();
-    grpc.security = security;
-    grpc.schema_registry = schema_registry;
+    let grpc = GrpcBrokerService::new(
+        Arc::clone(&broker_for_task),
+        security,
+        Arc::clone(&boundary),
+    );
     TonicServer::builder()
         .add_service(BrokerServiceServer::new(grpc))
-        .add_service(AdminServiceServer::with_interceptor(
-            GrpcAdminService::new(Arc::clone(&broker_for_task)),
-            move |req: tonic::Request<()>| {
-                if let Some(a) = &admin {
-                    a.check_admin(&req)?;
-                }
-                Ok(req)
-            },
-        ))
+        .add_service(AdminServiceServer::new(GrpcAdminService::new(
+            broker_for_task,
+            boundary,
+        )))
         .serve_with_incoming_shutdown(grpc_incoming, async move {
             let _ = grpc_shutdown_rx.recv().await;
         })
@@ -795,26 +911,29 @@ where
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker, false)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
+    let access =
+        stream_access::Access::load(&config.data_dir, &broker, &schemas, credential, None).await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
     broker.set_schema_validator(validator).await;
     let security = Arc::new(SecurityManager::open(
         broker.clone(),
-        false,
+        access.is_some(),
         &config.data_dir.join("security.redb"),
     )?);
-    let mut router = http::lightweight(broker.clone(), schemas.clone(), security.clone()).merge(
-        schema_http::build_schema_router(schema_replication::SchemaWriter::new(
-            schemas.clone(),
-            schema_replication::SchemaControl::new(schemas.clone()),
-        )),
-    );
+    security_profile::check_exposure(&config, security.is_enforcing())?;
+    security.require_audit(security_profile::audit_required()?);
+    let boundary = boundary::Boundary::new(access, Arc::clone(&security), None)?;
+    let mut router = http::lightweight(broker.clone(), schemas.clone(), Arc::clone(&security))
+        .merge(schema_http::build_schema_router(
+            schema_replication::SchemaWriter::new(
+                schemas.clone(),
+                schema_replication::SchemaControl::new(schemas),
+            ),
+        ));
     if let Some(policy) = schema_governance::Governance::load(&broker)? {
         router = router.layer(axum::Extension(policy));
     }
-    if let Some(policy) = &access {
-        router = stream_access::protect(router, policy.clone());
-    }
+    router = protect(router, &boundary);
     let grpc = TcpListener::bind(config.grpc_addr).await?;
     let listener = TcpListener::bind(config.http_addr).await?;
     info!(grpc=%grpc.local_addr()?,http=%listener.local_addr()?,"starting lightweight Chaski");
@@ -824,20 +943,14 @@ where
         let _ = http_rx.recv().await;
     });
     let (a, b, ()) = tokio::join!(
-        serve_grpc(
-            grpc,
-            broker.clone(),
-            access,
-            Some(Arc::clone(&security)),
-            Some(Arc::clone(&schemas)),
-            rx,
-        ),
+        serve_grpc(grpc, broker.clone(), Arc::clone(&security), boundary, rx),
         http,
         async move {
             shutdown.await;
             let _ = tx.send(());
         }
     );
+    security.drain_audit().await;
     broker.flush().await?;
     a?;
     b?;
@@ -858,14 +971,17 @@ pub async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn configure_ingress(broker: &Broker, is_quorum: bool) -> anyhow::Result<()> {
+fn configure_ingress(broker: &Broker, replicated: bool) -> anyhow::Result<()> {
     if let Some(value) = std::env::var_os("CHASKI_SEGMENT_WRITERS") {
-        let count: usize = value.to_string_lossy().parse()?;
-        if count > 0 {
-            broker.segment_writers(count)?;
+        let lanes: usize = value
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid CHASKI_SEGMENT_WRITERS"))?;
+        if lanes > 0 {
+            broker.segment_writers(lanes)?;
         }
-    } else if !is_quorum {
-        // Default to 2 coalescing group-commit writer lanes for standalone FsyncAlways durability.
+    } else if !replicated {
+        // Concurrent durable writes to a partition share one sync. `0` turns the lanes off.
         broker.segment_writers(2)?;
     }
     match std::env::var("CHASKI_AUDIT_ACKS").as_deref() {

@@ -37,6 +37,7 @@ async fn append_read_replay_and_reopen() {
             SegmentOptions {
                 max_segment_bytes: 512,
                 index_interval_bytes: 128,
+                ..SegmentOptions::default()
             },
             Arc::new(LocalSequencer::new()),
         )
@@ -101,6 +102,7 @@ async fn retention_and_key_compaction() {
         SegmentOptions {
             max_segment_bytes: 256,
             index_interval_bytes: 64,
+            ..SegmentOptions::default()
         },
         Arc::new(LocalSequencer::new()),
     )
@@ -215,6 +217,7 @@ proptest! {
                 SegmentOptions {
                     max_segment_bytes: 384,
                     index_interval_bytes: 64,
+                    ..SegmentOptions::default()
                 },
                 Arc::new(LocalSequencer::new()),
             ).unwrap();
@@ -320,4 +323,26 @@ fn interrupted_swap_recovers_original_partition() {
     std::fs::rename(&path, path.with_extension("chaski-previous")).unwrap();
     let log = chaski_log::PartitionLog::open(path, SegmentOptions::default()).unwrap();
     assert_eq!(log.read(1, 1, 1024).unwrap()[0].payload, "original");
+}
+
+#[test]
+fn crc_damage_is_not_a_torn_tail() {
+    use chaski_log::PartitionLog;
+    let tmp = tempdir().unwrap();
+    let open = || PartitionLog::open(tmp.path().to_path_buf(), SegmentOptions::default());
+    let mut log = open().unwrap();
+    log.append_batch(
+        0,
+        1,
+        FsyncPolicy::Always,
+        &[make_record("k", "a", 1), make_record("k", "b", 2)],
+    )
+    .unwrap();
+    drop(log);
+    let path = tmp.path().join("00000000000000000001.seg");
+    let mut data = std::fs::read(&path).unwrap();
+    data[36] ^= 1;
+    std::fs::write(&path, &data).unwrap();
+    assert!(matches!(open(), Err(chaski_log::LogError::Corruption(_))));
+    assert_eq!(std::fs::read(path).unwrap(), data);
 }

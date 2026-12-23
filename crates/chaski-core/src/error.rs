@@ -30,6 +30,10 @@ pub enum BrokerError {
         name: String,
     },
 
+    /// Control-plane state could not be saved or restored. The change was not applied.
+    #[error("control-plane storage error: {0}")]
+    ControlPlane(String),
+
     /// In-flight delivery ID was not found (already acked or expired).
     #[error("delivery not found: {0}")]
     DeliveryNotFound(String),
@@ -61,5 +65,16 @@ pub enum BrokerError {
         expected_sha256: String,
         /// SHA-256 of the conflicting payload.
         actual_sha256: String,
+    },
+
+    /// A fork cannot be promoted, because its source changed.
+    #[error("fork {fork} cannot be promoted to {source_stream}: {reason}")]
+    ForkConflict {
+        /// The fork.
+        fork: String,
+        /// The stream it came from.
+        source_stream: String,
+        /// What changed.
+        reason: String,
     },
 }

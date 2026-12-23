@@ -1,15 +1,19 @@
 //! Core domain models, `CloudEvents` agent envelope, consumer groups, and broker engine.
 
+pub mod actions;
 mod append_queue;
 pub mod broker;
+mod durable;
 mod durable_inbox;
 pub mod eip;
 mod sealed;
+pub use durable::{Durable, REGISTRY_KIND, Registry, RegistryControl, RegistryStore};
 pub use durable_inbox::DurableInbox;
 pub use sealed::validate as validate_sealed;
 pub mod envelope;
 pub mod error;
 pub mod eval;
+mod fork;
 pub mod inbox;
 pub mod journal;
 pub mod key_shared;
@@ -18,6 +22,7 @@ pub mod otlp;
 pub mod pipes;
 pub mod pressure;
 pub mod query;
+mod receipts;
 pub mod reflection;
 pub mod scheduler;
 pub mod volumes;
@@ -25,7 +30,7 @@ pub mod windows;
 
 pub use broker::{
     Broker, ConsumerGroupSummary, ControlHandler, NackOutcome, PublishOutcome, SchemaValidator,
-    StreamSummary, SubscriptionOptions, ValidatedSchema,
+    StreamSummary, SubscriptionOptions, ValidatedSchema, sha256_hex,
 };
 pub use eip::{
     CreateSplitterRequest, CreateWireTapRequest, MessageSplitterEngine, PriorityChannelStats,
@@ -36,8 +41,9 @@ pub use envelope::{DEFAULT_NAMESPACE, normalize_envelope, normalize_namespace, n
 pub use error::{BrokerError, BrokerResult};
 pub use eval::{
     CaseDrift, EVAL_COMPLETED_EVENT_TYPE, EVALS_AUDIT_STREAM, EvalCompareRequest, EvalReport,
-    FieldDiff, list_eval_history, run_eval_compare,
+    FieldDiff, compare_streams, list_eval_history, run_eval_compare,
 };
+pub use fork::{ForkChanges, ForkRequest, Promotion};
 pub use inbox::{InboxClaimRequest, InboxClaimResponse, InboxStats, InboxStore};
 pub use journal::{ExecutionJournal, JournalStep};
 pub use key_shared::KeySharedDispatcher;

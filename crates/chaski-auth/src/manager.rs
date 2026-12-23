@@ -2,14 +2,17 @@
 //! `_sys.metadata.changes`, and live Policy-as-Events (`_sys.policies`).
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use chaski_core::{Broker, now_ns};
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::audit::{AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport};
+use crate::audit::{
+    AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport, DEFAULT_AUDIT_MAX_BATCH,
+    DEFAULT_AUDIT_QUEUE_CAPACITY, audit_timing,
+};
 use crate::egress::{EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget};
 use crate::error::{AuthError, AuthResult};
 use crate::governance::{
@@ -20,11 +23,12 @@ use crate::guardrails::{
     GuardrailViolation,
 };
 use crate::identity::{
-    ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, principal_from_mtls_subject,
+    ApiKeyRecord, ApiKeyStore, JwtVerifier, Principal, is_live, principal_from_mtls_subject,
 };
-use crate::privacy::{PrivacyEngine, SubjectKeyStatus};
+use crate::privacy::{PrivacyEngine, PrivacyError, SubjectKeyStatus};
 use crate::provenance::{ProvenanceEngine, ProvenanceError, ProvenanceVerification};
 use crate::rbac::{AclRule, Action, AuthzRequest, RbacEngine};
+use crate::replicated::{Edit, Refresh, ReplicatedStore};
 use crate::sandbox::{ToolDecision, ToolEvaluationRequest, ToolSandboxEngine};
 use crate::store::SecurityStore;
 
@@ -33,27 +37,120 @@ const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
 const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
 const STORE_KEY_AUDIT_POLICY: &str = "auth.audit_policy";
 
-fn trust_mtls_header_from_env() -> bool {
-    std::env::var("CHASKI_TRUST_MTLS_PROXY_HEADER")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+/// Kind of the Raft entries that carry security state.
+pub const SECURITY_KIND: &str = "security.state";
+/// Sections that every member of a cluster holds.
+const REPLICATED: &[&str] = &[
+    crate::identity::STORE_KEY_API_KEYS,
+    crate::rbac::STORE_KEY_RULES,
+    crate::sandbox::STORE_KEY_POLICIES,
+    crate::provenance::STORE_KEY_RECORDS,
+    crate::provenance::STORE_KEY_REQUIRE_SIGNED,
+    STORE_KEY_EGRESS,
+    STORE_KEY_GUARDRAILS,
+    STORE_KEY_ENFORCE,
+    STORE_KEY_AUDIT_POLICY,
+];
+
+/// Looks up the PII field paths a stream's registered schema declares, by `(namespace, stream)`.
+pub type SchemaPiiLookup = Arc<dyn Fn(&str, &str) -> Vec<String> + Send + Sync>;
+
+/// An authenticated caller plus what is needed to notice that the credential stopped being valid
+/// while a long-lived subscription is still open.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// Verified identity.
+    pub principal: Principal,
+    key_id: Option<String>,
+    expires_at_ns: i64,
+}
+
+impl Session {
+    /// Wraps an identity established outside [`SecurityManager`].
+    #[must_use]
+    pub const fn permanent(principal: Principal) -> Self {
+        Self {
+            principal,
+            key_id: None,
+            expires_at_ns: 0,
+        }
+    }
 }
 
 /// Central security & governance controller for a Chaski broker node.
-#[derive(Debug)]
 pub struct SecurityManager {
     broker: Arc<Broker>,
     api_keys: ApiKeyStore,
     jwt_verifier: RwLock<Option<JwtVerifier>>,
     rbac: RbacEngine,
     audit: AuditChain,
+    /// An allowed operation waits until its audit entry is on disk.
+    audit_required: AtomicBool,
+    audit_locked: AtomicBool,
     egress: Arc<EgressFirewall>,
     guardrails: Arc<DataPlaneGuardrails>,
     provenance: Arc<ProvenanceEngine>,
     privacy: Arc<PrivacyEngine>,
     sandbox: Arc<ToolSandboxEngine>,
     store: Option<Arc<SecurityStore>>,
+    /// Held while a policy of this struct changes.
+    changing: Mutex<()>,
     enforce_mode: AtomicBool,
-    trust_mtls_header: AtomicBool,
+    /// Set when the operator configured an administrator credential: enforcement cannot be
+    /// switched off through the API.
+    enforce_locked: bool,
+    schema_pii: OnceLock<SchemaPiiLookup>,
+}
+
+impl std::fmt::Debug for SecurityManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityManager")
+            .field("enforce_mode", &self.enforce_mode)
+            .field("enforce_locked", &self.enforce_locked)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl Refresh for SecurityManager {
+    async fn refresh(&self, key: &str) -> Result<(), String> {
+        match key {
+            crate::identity::STORE_KEY_API_KEYS => self.api_keys.reload().await?,
+            crate::rbac::STORE_KEY_RULES => self.rbac.reload().await?,
+            crate::sandbox::STORE_KEY_POLICIES => self.sandbox.reload().await?,
+            crate::provenance::STORE_KEY_RECORDS | crate::provenance::STORE_KEY_REQUIRE_SIGNED => {
+                self.provenance.reload().await.map_err(|e| e.to_string())?;
+            }
+            STORE_KEY_EGRESS => {
+                if let Some(policy) = self.saved(key)? {
+                    self.egress.set_policy(policy).await;
+                }
+            }
+            STORE_KEY_GUARDRAILS => {
+                if let Some(policy) = self.saved(key)? {
+                    self.guardrails.set_policy(policy).await;
+                }
+            }
+            // The configuration of this member can demand more than the cluster, never less.
+            STORE_KEY_ENFORCE => {
+                if let Some(enforce) = self.saved::<bool>(key)? {
+                    self.enforce_mode
+                        .store(enforce || self.enforce_locked, Ordering::SeqCst);
+                }
+            }
+            STORE_KEY_AUDIT_POLICY => {
+                if let Some(policy) = self.saved::<AuditPolicy>(key)? {
+                    self.audit_required.store(
+                        policy == AuditPolicy::Mandatory
+                            || self.audit_locked.load(Ordering::SeqCst),
+                        Ordering::SeqCst,
+                    );
+                }
+            }
+            _ => return Err(format!("unknown security section '{key}'")),
+        }
+        Ok(())
+    }
 }
 
 impl SecurityManager {
@@ -70,6 +167,8 @@ impl SecurityManager {
             jwt_verifier: RwLock::new(None),
             rbac: RbacEngine::with_default_rules(),
             audit,
+            audit_required: AtomicBool::new(false),
+            audit_locked: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(EgressPolicy::from_env())),
             guardrails: Arc::new(DataPlaneGuardrails::new(
                 DataPlaneGuardrailPolicy::from_env(),
@@ -78,52 +177,165 @@ impl SecurityManager {
             privacy: Arc::new(PrivacyEngine::from_env_or_random()),
             sandbox: Arc::new(ToolSandboxEngine::new()),
             store: None,
+            changing: Mutex::new(()),
             enforce_mode: AtomicBool::new(enforce_mode),
-            trust_mtls_header: AtomicBool::new(trust_mtls_header_from_env()),
+            enforce_locked: false,
+            schema_pii: OnceLock::new(),
         }
     }
 
     /// Opens a durable [`SecurityManager`] backed by `redb` at `db_path`, ensuring full
-    /// restart safety for `enforce_mode`, API keys, RBAC rules, Ed25519 keys, PII Master
+    /// restart safety for API keys, ACL rules, the enforcement flag, Ed25519 keys, PII Master
     /// KEK & wrapped DEKs / crypto-shredded tombstones, Tool Sandbox policies, SSRF Egress
     /// policy, and Data-Plane Guardrails.
     ///
+    /// `enforce_locked` keeps enforcement on for the life of the process. Otherwise the last
+    /// value set with [`Self::set_enforce_mode`] applies.
+    ///
     /// # Errors
-    /// Returns [`AuthError::InvalidPolicy`] if the `redb` file cannot be opened or if
-    /// `CHASKI_MASTER_KEK_B64` is explicitly set to an invalid value.
-    pub fn open(broker: Arc<Broker>, enforce_mode: bool, db_path: &Path) -> AuthResult<Self> {
-        let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::InvalidPolicy)?);
+    /// Returns [`AuthError`] if any security state exists but cannot be read. The broker must not
+    /// start with more permissive defaults than the operator saved.
+    pub fn open(broker: Arc<Broker>, enforce_locked: bool, db_path: &Path) -> AuthResult<Self> {
+        let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::Storage)?);
+        Self::open_store(broker, enforce_locked, store)
+    }
+
+    /// Opens the store at `path` as a member of a cluster. Pass the result to the broker as the
+    /// handler of [`SECURITY_KIND`] and then to [`Self::open_replicated`].
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the store cannot be opened.
+    pub fn replicated_store(path: &Path) -> AuthResult<Arc<ReplicatedStore>> {
+        let store = Arc::new(SecurityStore::open(path).map_err(AuthError::Storage)?);
+        Ok(ReplicatedStore::new(store, SECURITY_KIND, REPLICATED))
+    }
+
+    /// Like [`Self::open`] on a member of a cluster: keys, rules and policies change on every
+    /// member. PII data keys stay on the member that created them.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`].
+    pub async fn open_replicated(
+        broker: Arc<Broker>,
+        enforce_locked: bool,
+        cluster: &Arc<ReplicatedStore>,
+    ) -> AuthResult<Arc<Self>> {
+        let manager = Arc::new(Self::open_store(
+            Arc::clone(&broker),
+            enforce_locked,
+            Arc::clone(cluster.store()),
+        )?);
+        let memory: Arc<dyn Refresh> = manager.clone();
+        cluster
+            .attach(&broker, &memory)
+            .await
+            .map_err(AuthError::Storage)?;
+        Ok(manager)
+    }
+
+    fn open_store(
+        broker: Arc<Broker>,
+        enforce_locked: bool,
+        store: Arc<SecurityStore>,
+    ) -> AuthResult<Self> {
         let audit = AuditChain::new(Arc::clone(&broker));
-        if let Some(saved_policy) = store.get_json::<AuditPolicy>(STORE_KEY_AUDIT_POLICY) {
-            audit.set_policy(saved_policy);
-        }
+        let audit_required = store
+            .load::<AuditPolicy>(STORE_KEY_AUDIT_POLICY)
+            .map_err(AuthError::Storage)?
+            == Some(AuditPolicy::Mandatory);
         let egress_policy = store
-            .get_json::<EgressPolicy>(STORE_KEY_EGRESS)
+            .load::<EgressPolicy>(STORE_KEY_EGRESS)
+            .map_err(AuthError::Storage)?
             .unwrap_or_else(EgressPolicy::from_env);
         let guardrail_policy = store
-            .get_json::<DataPlaneGuardrailPolicy>(STORE_KEY_GUARDRAILS)
+            .load::<DataPlaneGuardrailPolicy>(STORE_KEY_GUARDRAILS)
+            .map_err(AuthError::Storage)?
             .unwrap_or_else(DataPlaneGuardrailPolicy::from_env);
-        let restored_enforce = store
-            .get_json::<bool>(STORE_KEY_ENFORCE)
-            .unwrap_or(enforce_mode);
-        let privacy = PrivacyEngine::try_with_store(Arc::clone(&store))
-            .map_err(|e| AuthError::InvalidPolicy(e.to_string()))?;
+        let enforce = enforce_locked
+            || store
+                .load::<bool>(STORE_KEY_ENFORCE)
+                .map_err(AuthError::Storage)?
+                .unwrap_or(false);
 
         Ok(Self {
             broker,
-            api_keys: ApiKeyStore::with_store(Arc::clone(&store)),
+            api_keys: ApiKeyStore::with_store(Arc::clone(&store))?,
             jwt_verifier: RwLock::new(None),
-            rbac: RbacEngine::with_store(Arc::clone(&store)),
+            rbac: RbacEngine::with_store(Arc::clone(&store))?,
             audit,
+            audit_required: AtomicBool::new(audit_required),
+            audit_locked: AtomicBool::new(false),
             egress: Arc::new(EgressFirewall::new(egress_policy)),
             guardrails: Arc::new(DataPlaneGuardrails::new(guardrail_policy)),
-            provenance: Arc::new(ProvenanceEngine::with_store(Arc::clone(&store))),
-            privacy: Arc::new(privacy),
-            sandbox: Arc::new(ToolSandboxEngine::with_store(Arc::clone(&store))),
+            provenance: Arc::new(
+                ProvenanceEngine::with_store(Arc::clone(&store))
+                    .map_err(|e| AuthError::Storage(e.to_string()))?,
+            ),
+            privacy: Arc::new(
+                PrivacyEngine::with_store(Arc::clone(&store), enforce)
+                    .map_err(|e| AuthError::Storage(e.to_string()))?,
+            ),
+            sandbox: Arc::new(
+                ToolSandboxEngine::with_store(Arc::clone(&store)).map_err(AuthError::Storage)?,
+            ),
             store: Some(store),
-            enforce_mode: AtomicBool::new(restored_enforce),
-            trust_mtls_header: AtomicBool::new(trust_mtls_header_from_env()),
+            changing: Mutex::new(()),
+            enforce_mode: AtomicBool::new(enforce),
+            enforce_locked,
+            schema_pii: OnceLock::new(),
         })
+    }
+
+    /// Connects the schema registry so every ingress path encrypts schema-declared PII. The first
+    /// call wins.
+    pub fn set_schema_pii_lookup(&self, lookup: SchemaPiiLookup) {
+        let _ = self.schema_pii.set(lookup);
+    }
+
+    pub(crate) fn schema_pii_fields(&self, namespace: &str, stream: &str) -> Vec<String> {
+        self.schema_pii
+            .get()
+            .map_or_else(Vec::new, |lookup| lookup(namespace, stream))
+    }
+
+    /// Saves a policy. Returns `true` if a cluster applied it here already.
+    async fn persist<T: serde::Serialize + Sync>(
+        &self,
+        key: &'static str,
+        value: &T,
+    ) -> AuthResult<bool> {
+        let edit = Edit::begin(self.store.as_ref(), key)
+            .await
+            .map_err(AuthError::Storage)?;
+        edit.save(value).await.map_err(AuthError::Storage)
+    }
+
+    fn saved<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
+        self.store
+            .as_ref()
+            .map_or(Ok(None), |store| store.load(key))
+    }
+
+    /// Chooses whether an allowed operation must wait until its audit entry is on disk, and is
+    /// refused if that fails. Otherwise the saved policy applies, which by default writes entries
+    /// in the background.
+    pub fn require_audit(&self, required: bool) {
+        self.audit_locked.store(required, Ordering::Relaxed);
+        if required {
+            self.audit_required.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until the audit entries queued so far have been handled.
+    pub async fn drain_audit(&self) {
+        self.audit.drain().await;
+    }
+
+    /// Durable store behind this manager, so tests can make its writes fail.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn store(&self) -> Option<Arc<SecurityStore>> {
+        self.store.clone()
     }
 
     /// Returns the shared Policy-as-Code Least-Privilege Tool Sandbox engine.
@@ -168,46 +380,22 @@ impl SecurityManager {
         decision
     }
 
-    /// Returns a handle to the durable [`SecurityStore`], if opened with persistence.
-    #[must_use]
-    pub fn store(&self) -> Option<Arc<SecurityStore>> {
-        self.store.clone()
-    }
-
     /// Returns the shared PII field-level envelope encryption & crypto-shredding engine.
     #[must_use]
     pub fn privacy(&self) -> Arc<PrivacyEngine> {
         Arc::clone(&self.privacy)
     }
 
-    /// Permanently crypto-shreds `subject_id`'s DEK, returning an error if persisting the
-    /// erasure tombstone fails, and records a tamper-evident audit entry on success.
+    /// Permanently crypto-shreds `subject_id`'s DEK and records a tamper-evident audit entry.
     ///
     /// # Errors
-    /// Returns [`crate::privacy::PrivacyError`] if durable persistence fails.
-    pub async fn try_shred_subject_key(
+    /// Returns [`PrivacyError::Storage`] if the erasure could not be made durable.
+    pub async fn shred_subject_key(
         &self,
         subject_id: &str,
         actor: &str,
-    ) -> Result<SubjectKeyStatus, crate::privacy::PrivacyError> {
-        let status = self.privacy.try_shred_subject_key(subject_id).await?;
-        self.audit
-            .append(
-                actor,
-                "privacy.crypto_shred",
-                "default",
-                subject_id,
-                "",
-                "shredded",
-                "DEK permanently destroyed (LGPD/GDPR right to erasure)",
-            )
-            .await;
-        Ok(status)
-    }
-
-    /// Permanently crypto-shreds `subject_id`'s DEK and records a tamper-evident audit entry.
-    pub async fn shred_subject_key(&self, subject_id: &str, actor: &str) -> SubjectKeyStatus {
-        let status = self.privacy.shred_subject_key(subject_id).await;
+    ) -> Result<SubjectKeyStatus, PrivacyError> {
+        let status = self.privacy.shred_subject_key(subject_id).await?;
         self.audit
             .append(
                 actor,
@@ -219,7 +407,7 @@ impl SecurityManager {
                 &format!("permanently destroyed DEK for subject '{subject_id}'"),
             )
             .await;
-        status
+        Ok(status)
     }
 
     /// Returns the shared Ed25519 provenance & delegation engine.
@@ -282,17 +470,24 @@ impl SecurityManager {
     }
 
     /// Updates the active [`DataPlaneGuardrailPolicy`] and records a tamper-evident audit entry.
-    pub async fn set_guardrail_policy(&self, policy: DataPlaneGuardrailPolicy, actor: &str) {
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the policy cannot be persisted.
+    pub async fn set_guardrail_policy(
+        &self,
+        policy: DataPlaneGuardrailPolicy,
+        actor: &str,
+    ) -> AuthResult<()> {
         let reason = format!(
             "secret_mode={:?}, prompt_injection_mode={:?}, exempt_streams={}",
             policy.secret_mode,
             policy.prompt_injection_mode,
             policy.exempt_streams.len(),
         );
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_GUARDRAILS, &policy);
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_GUARDRAILS, &policy).await? {
+            self.guardrails.set_policy(policy).await;
         }
-        self.guardrails.set_policy(policy).await;
         self.audit
             .append(
                 actor,
@@ -304,6 +499,7 @@ impl SecurityManager {
                 &reason,
             )
             .await;
+        Ok(())
     }
 
     /// Inspects an event payload before persistence according to active data-plane guardrails.
@@ -330,11 +526,14 @@ impl SecurityManager {
     }
 
     /// Updates the active [`EgressPolicy`] and records a tamper-evident audit entry.
-    pub async fn set_egress_policy(&self, policy: EgressPolicy, actor: &str) {
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_EGRESS, &policy);
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the policy cannot be persisted.
+    pub async fn set_egress_policy(&self, policy: EgressPolicy, actor: &str) -> AuthResult<()> {
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_EGRESS, &policy).await? {
+            self.egress.set_policy(policy.clone()).await;
         }
-        self.egress.set_policy(policy.clone()).await;
         let reason = format!(
             "enabled={}, allow_private_ips={}, require_https={}, allowed={}, blocked={}",
             policy.enabled,
@@ -354,6 +553,7 @@ impl SecurityManager {
                 &reason,
             )
             .await;
+        Ok(())
     }
 
     /// Validates an outbound URL against the active SSRF & egress firewall.
@@ -373,38 +573,102 @@ impl SecurityManager {
         self.enforce_mode.load(Ordering::Relaxed)
     }
 
-    /// Enables or disables strict enforcement mode and persists the setting to `security.redb`.
-    pub fn set_enforce_mode(&self, enforce: bool) {
-        self.enforce_mode.store(enforce, Ordering::Relaxed);
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_ENFORCE, &enforce);
-        }
+    /// Whether an operator-configured administrator credential keeps enforcement on.
+    #[must_use]
+    pub const fn is_enforcement_locked(&self) -> bool {
+        self.enforce_locked
     }
 
-    /// Returns live telemetry for the dedicated batched audit writer.
+    /// Enables or disables strict enforcement mode. The choice survives restarts.
+    ///
+    /// Callers must authenticate the administrator first: the HTTP API only accepts this from a
+    /// caller that has just proven a global administrator credential.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::LockedOut`] when switching off enforcement that the operator locked,
+    /// and [`AuthError::Storage`] if the flag cannot be persisted.
+    pub async fn set_enforce_mode(&self, enforce: bool, actor: &str) -> AuthResult<()> {
+        if !enforce && self.enforce_locked {
+            return Err(AuthError::LockedOut(
+                "enforcement is required while an administrator credential is configured"
+                    .to_owned(),
+            ));
+        }
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_ENFORCE, &enforce).await? {
+            self.enforce_mode.store(enforce, Ordering::SeqCst);
+        }
+        self.audit
+            .append(
+                actor,
+                "enforce.update",
+                "default",
+                "security",
+                "",
+                "applied",
+                if enforce { "enabled" } else { "disabled" },
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Returns counters of the audit writer.
     #[must_use]
     pub fn audit_stats(&self) -> AuditStats {
-        self.audit.stats()
-    }
-
-    /// Returns the active [`AuditPolicy`] (`BestEffort` vs `Mandatory`).
-    #[must_use]
-    pub fn audit_policy(&self) -> AuditPolicy {
-        self.audit.policy()
-    }
-
-    /// Updates and persists the [`AuditPolicy`] for regulated environments.
-    pub fn set_audit_policy(&self, policy: AuditPolicy) {
-        self.audit.set_policy(policy);
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_AUDIT_POLICY, &policy);
+        let timing = audit_timing();
+        AuditStats {
+            policy: self.audit_policy(),
+            queue_capacity: DEFAULT_AUDIT_QUEUE_CAPACITY,
+            max_batch_size: DEFAULT_AUDIT_MAX_BATCH,
+            batches_committed: timing.batches,
+            entries_committed: timing.locks,
+            queue_rejected: timing.refused,
+            write_failures: timing.failures,
         }
     }
 
-    /// Configures whether the reverse-proxy `X-Client-Cert-Subject` header is trusted for mTLS
-    /// authentication (defaults to `false` to prevent header spoofing).
-    pub fn set_trust_mtls_header(&self, trust: bool) {
-        self.trust_mtls_header.store(trust, Ordering::Relaxed);
+    /// Whether an operation waits for its audit entry.
+    #[must_use]
+    pub fn audit_policy(&self) -> AuditPolicy {
+        if self.audit_required.load(Ordering::Relaxed) {
+            AuditPolicy::Mandatory
+        } else {
+            AuditPolicy::BestEffort
+        }
+    }
+
+    /// Changes the audit policy. The choice survives restarts.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::LockedOut`] when relaxing a policy that the configuration demands, and
+    /// [`AuthError::Storage`] if the choice cannot be saved.
+    pub async fn set_audit_policy(&self, policy: AuditPolicy, actor: &str) -> AuthResult<()> {
+        let mandatory = policy == AuditPolicy::Mandatory;
+        if !mandatory && self.audit_locked.load(Ordering::Relaxed) {
+            return Err(AuthError::LockedOut(
+                "the configuration of this broker requires a durable audit".to_owned(),
+            ));
+        }
+        let _changing = self.changing.lock().await;
+        if !self.persist(STORE_KEY_AUDIT_POLICY, &policy).await? {
+            self.audit_required.store(mandatory, Ordering::SeqCst);
+        }
+        self.audit
+            .append(
+                actor,
+                "audit_policy.update",
+                "default",
+                "security",
+                "",
+                "applied",
+                if mandatory {
+                    "mandatory"
+                } else {
+                    "best_effort"
+                },
+            )
+            .await;
+        Ok(())
     }
 
     /// Configures the HS256 JWT verifier.
@@ -413,13 +677,22 @@ impl SecurityManager {
     }
 
     /// Issues a new API key, audits creation, and emits a `_sys.metadata.changes` event.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidPolicy`] for an empty subject and [`AuthError::Storage`] if
+    /// the key cannot be persisted.
     pub async fn create_api_key(
         &self,
         principal: Principal,
         expires_at_ns: i64,
         actor: &str,
-    ) -> (String, ApiKeyRecord) {
-        let (token, record) = self.api_keys.create_key(principal, expires_at_ns).await;
+    ) -> AuthResult<(String, ApiKeyRecord)> {
+        if principal.subject.trim().is_empty() {
+            return Err(AuthError::InvalidPolicy(
+                "API key subject cannot be empty".to_owned(),
+            ));
+        }
+        let (token, record) = self.api_keys.create_key(principal, expires_at_ns).await?;
         self.audit
             .append(
                 actor,
@@ -443,12 +716,31 @@ impl SecurityManager {
             ),
         )
         .await;
-        (token, record)
+        Ok((token, record))
     }
 
     /// Revokes an API key by `key_id`.
-    pub async fn revoke_api_key(&self, key_id: &str, actor: &str) -> bool {
-        let revoked = self.api_keys.revoke_key(key_id).await;
+    ///
+    /// # Errors
+    /// Returns [`AuthError::LockedOut`] for the last global administrator key of an enforcing
+    /// broker without a configured administrator credential, and [`AuthError::Storage`] if the
+    /// revocation cannot be persisted.
+    pub async fn revoke_api_key(&self, key_id: &str, actor: &str) -> AuthResult<bool> {
+        if self.is_enforcing() && !self.enforce_locked {
+            let (target, others): (Vec<_>, Vec<_>) = self
+                .api_keys
+                .list_keys()
+                .await
+                .into_iter()
+                .filter(|r| is_live(r) && r.principal.is_global_admin())
+                .partition(|r| r.key_id == key_id);
+            if !target.is_empty() && others.is_empty() {
+                return Err(AuthError::LockedOut(
+                    "this is the last administrator key; issue another one first".to_owned(),
+                ));
+            }
+        }
+        let revoked = self.api_keys.revoke_key(key_id).await?;
         if revoked {
             self.audit
                 .append(actor, "key.revoke", "default", key_id, "", "applied", "")
@@ -459,7 +751,7 @@ impl SecurityManager {
             )
             .await;
         }
-        revoked
+        Ok(revoked)
     }
 
     /// Lists all API key metadata records (secrets are never stored).
@@ -479,6 +771,23 @@ impl SecurityManager {
         authorization_header: Option<&str>,
         mtls_subject: Option<&str>,
     ) -> AuthResult<Principal> {
+        self.open_session(authorization_header, mtls_subject)
+            .await
+            .map(|session| session.principal)
+    }
+
+    /// Like [`Self::authenticate`], keeping what [`Self::is_session_active`] needs.
+    ///
+    /// `mtls_subject` must come from a proxy the caller has already verified: this method has no
+    /// way to tell a certificate subject from a header that any client can type.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthenticated`], [`AuthError::InvalidCredential`], or [`AuthError::Expired`].
+    pub async fn open_session(
+        &self,
+        authorization_header: Option<&str>,
+        mtls_subject: Option<&str>,
+    ) -> AuthResult<Session> {
         if let Some(auth) = authorization_header {
             let token = auth
                 .strip_prefix("Bearer ")
@@ -487,34 +796,142 @@ impl SecurityManager {
                 .trim();
 
             if token.starts_with("chk_ak_") {
-                return self.api_keys.verify_key(token).await;
+                let record = self.api_keys.verify_record(token).await?;
+                return Ok(Session {
+                    principal: record.principal,
+                    key_id: Some(record.key_id),
+                    expires_at_ns: record.expires_at_ns,
+                });
             }
             if token.contains('.') {
                 let guard = self.jwt_verifier.read().await;
                 let verifier = guard.as_ref().ok_or_else(|| {
                     AuthError::InvalidCredential("JWT verifier not configured".to_owned())
                 })?;
-                return verifier.verify(token);
+                let (principal, exp) = verifier.verify_until(token)?;
+                return Ok(Session {
+                    principal,
+                    key_id: None,
+                    expires_at_ns: i64::try_from(exp)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1_000_000_000),
+                });
             }
             return Err(AuthError::InvalidCredential(
                 "unrecognized Authorization credential format".to_owned(),
             ));
         }
 
-        if self.trust_mtls_header.load(Ordering::Relaxed)
-            && let Some(subj) = mtls_subject
+        if let Some(subj) = mtls_subject
             && let Some(p) = principal_from_mtls_subject(subj)
         {
-            return Ok(p);
+            return Ok(Session::permanent(p));
         }
 
         if !self.is_enforcing() {
-            return Ok(Principal::anonymous());
+            return Ok(Session::permanent(Principal::anonymous()));
         }
 
         Err(AuthError::Unauthenticated(
             "missing Authorization bearer token or mTLS client identity".to_owned(),
         ))
+    }
+
+    /// Whether the credential behind `session` is still accepted.
+    pub async fn is_session_active(&self, session: &Session) -> bool {
+        if session.expires_at_ns > 0 && now_ns() >= session.expires_at_ns {
+            return false;
+        }
+        if session.principal.auth_method == "anonymous" && self.is_enforcing() {
+            return false;
+        }
+        match &session.key_id {
+            Some(id) => self.api_keys.is_active(id).await,
+            None => true,
+        }
+    }
+
+    /// Authorizes reading a whole stream, auditing denials only.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::NamespaceViolation`] or [`AuthError::Forbidden`].
+    pub async fn authorize_stream_read(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        stream: &str,
+    ) -> AuthResult<()> {
+        if !self.is_enforcing() && principal.auth_method == "anonymous" {
+            return Ok(());
+        }
+        let res = self
+            .rbac
+            .authorize_stream_read(principal, namespace, stream)
+            .await;
+        if let Err(err) = &res {
+            self.audit
+                .append(
+                    &principal.subject,
+                    "subscribe",
+                    namespace,
+                    stream,
+                    "",
+                    "deny",
+                    &err.to_string(),
+                )
+                .await;
+        }
+        res
+    }
+
+    /// Authorizes `principal` for `req`, auditing denials only.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::NamespaceViolation`] or [`AuthError::Forbidden`].
+    pub async fn authorize_quietly(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+    ) -> AuthResult<()> {
+        if !self.is_enforcing() && principal.auth_method == "anonymous" {
+            return Ok(());
+        }
+        let res = self.rbac.authorize(principal, req).await;
+        if res.is_err() {
+            let _ = self.audit_decision(principal, req, &res).await;
+        }
+        res
+    }
+
+    /// Whether `principal` holds a permission, without recording the answer. For filtering lists;
+    /// use [`Self::authorize_quietly`] to guard an operation.
+    pub async fn is_permitted(&self, principal: &Principal, req: &AuthzRequest<'_>) -> bool {
+        self.rbac.authorize(principal, req).await.is_ok()
+    }
+
+    async fn audit_decision(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        res: &AuthResult<()>,
+    ) -> AuthResult<()> {
+        let (outcome, reason) = match res {
+            Ok(()) => ("allow", String::new()),
+            Err(e) => ("deny", e.to_string()),
+        };
+        self.audit
+            .append_checked(
+                &principal.subject,
+                &format!("{:?}", req.action).to_ascii_lowercase(),
+                req.namespace,
+                req.stream,
+                req.event_type,
+                outcome,
+                &reason,
+                self.audit_required.load(Ordering::Relaxed),
+            )
+            .await
+            .1
     }
 
     /// Authorizes `principal` for `req` and appends a tamper-evident entry to `_sys.audit.security`.
@@ -526,35 +943,9 @@ impl SecurityManager {
             return Ok(());
         }
         let res = self.rbac.authorize(principal, req).await;
-        let (outcome, reason) = match &res {
-            Ok(()) => ("allow", String::new()),
-            Err(e) => ("deny", e.to_string()),
-        };
-        let action_str = format!("{:?}", req.action).to_ascii_lowercase();
-        if self.audit.policy() == AuditPolicy::Mandatory {
-            self.audit
-                .try_append(
-                    &principal.subject,
-                    &action_str,
-                    req.namespace,
-                    req.stream,
-                    req.event_type,
-                    outcome,
-                    &reason,
-                )
-                .await?;
-        } else {
-            self.audit
-                .append(
-                    &principal.subject,
-                    &action_str,
-                    req.namespace,
-                    req.stream,
-                    req.event_type,
-                    outcome,
-                    &reason,
-                )
-                .await;
+        let audit = self.audit_decision(principal, req, &res).await;
+        if self.audit_required.load(Ordering::Relaxed) {
+            return res.and(audit);
         }
         res
     }
@@ -563,7 +954,8 @@ impl SecurityManager {
     /// `_sys.policies`, emits `_sys.metadata.changes`, and appends to `_sys.audit.security`.
     ///
     /// # Errors
-    /// Returns [`AuthError::InvalidPolicy`] if `rule.id` is empty.
+    /// Returns [`AuthError::InvalidPolicy`] if `rule.id` is empty, and [`AuthError::Storage`] if
+    /// the rule cannot be persisted.
     pub async fn upsert_policy(
         &self,
         rule: AclRule,
@@ -576,7 +968,7 @@ impl SecurityManager {
             ));
         }
         let policy_id = rule.id.clone();
-        self.rbac.upsert_rule(rule.clone()).await;
+        self.rbac.upsert_rule(rule.clone()).await?;
 
         let ev = PolicyEvent {
             policy_id: policy_id.clone(),
@@ -614,8 +1006,16 @@ impl SecurityManager {
     }
 
     /// Live Policy-as-Events: deletes an [`AclRule`] live and emits `_sys.policies` + audit events.
-    pub async fn delete_policy(&self, policy_id: &str, actor: &str, reason: &str) -> bool {
-        let removed = self.rbac.delete_rule(policy_id).await;
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the deletion cannot be persisted.
+    pub async fn delete_policy(
+        &self,
+        policy_id: &str,
+        actor: &str,
+        reason: &str,
+    ) -> AuthResult<bool> {
+        let removed = self.rbac.delete_rule(policy_id).await?;
         if removed {
             let ev = PolicyEvent {
                 policy_id: policy_id.to_owned(),
@@ -650,7 +1050,7 @@ impl SecurityManager {
                 )
                 .await;
         }
-        removed
+        Ok(removed)
     }
 
     /// Lists all active RBAC/ACL rules.

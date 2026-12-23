@@ -398,34 +398,39 @@ async fn a2a_delegation_identity_and_mcp_ai_auth_enforced() {
         StatusCode::OK
     );
 
-    // 5. Authenticated agent calling AI Gateway `/ai/v1/chat/completions` -> 200; unauthenticated -> 401
-    assert_eq!(
-        client
+    // 5. The AI Gateway takes virtual keys, which carry a budget. A plain agent key is refused.
+    let created: Value = client
+        .post(format!("{base}/admin/v1/ai/keys"))
+        .header("Authorization", format!("Bearer {admin_token}"))
+        .json(&json!({
+            "agent_id": "agent:orchestrator",
+            "namespace": "default",
+            "max_cost_usd_micros": 1_000_000,
+            "allowed_models": ["chaski-echo"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let virtual_key = created["key"].as_str().unwrap();
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(agent_token.as_str()), StatusCode::FORBIDDEN),
+        (Some(virtual_key), StatusCode::OK),
+    ] {
+        let mut request = client
             .post(format!("{base}/ai/v1/chat/completions"))
             .json(&json!({
                 "model": "chaski-echo",
-                "messages": [{ "role": "user", "content": "unauth" }]
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        client
-            .post(format!("{base}/ai/v1/chat/completions"))
-            .header("Authorization", format!("Bearer {agent_token}"))
-            .json(&json!({
-                "model": "chaski-echo",
-                "messages": [{ "role": "user", "content": "hello from agent" }]
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+                "messages": [{ "role": "user", "content": "hello" }]
+            }));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await.unwrap().status(), expected);
+    }
 
     let _ = tx.send(());
     running.handle.await.unwrap().unwrap();
@@ -488,7 +493,7 @@ async fn lgpd_crypto_shredding_surfaces_storage_write_failure() {
         StatusCode::ACCEPTED
     );
 
-    // Inject physical storage write failure -> LGPD erasure MUST return 500, NOT false 200!
+    // Inject physical storage write failure -> LGPD erasure must report the failure, not a false 200.
     let store = running.security.store().unwrap();
     store.set_fail_writes(true);
     let failed_shred = client
@@ -496,7 +501,7 @@ async fn lgpd_crypto_shredding_surfaces_storage_write_failure() {
         .send()
         .await
         .unwrap();
-    assert_eq!(failed_shred.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failed_shred.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // Once storage recovers, LGPD erasure succeeds and persists the tombstone
     store.set_fail_writes(false);

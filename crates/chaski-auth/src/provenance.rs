@@ -17,13 +17,14 @@ use chaski_proto::v1::CloudEventEnvelope;
 use ed25519_compact::{PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::rbac::matches_glob;
+use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
-const STORE_KEY_RECORDS: &str = "provenance.keys";
-const STORE_KEY_REQUIRE_SIGNED: &str = "provenance.require_signed";
+pub(crate) const STORE_KEY_RECORDS: &str = "provenance.keys";
+pub(crate) const STORE_KEY_REQUIRE_SIGNED: &str = "provenance.require_signed";
 
 /// Envelope header carrying the signing agent or principal ID.
 pub const SIGNER_HEADER: &str = "chaski_signer";
@@ -85,6 +86,10 @@ pub struct ProvenanceVerification {
 /// Provenance or delegation verification failure.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvenanceError {
+    /// Key or policy state could not be read or persisted.
+    #[error("provenance storage error: {0}")]
+    Storage(String),
+
     /// Missing required signature headers when `require_signed` is enabled.
     #[error("unsigned event rejected: missing `{SIGNER_HEADER}` or `{SIGNATURE_HEADER}` header")]
     MissingSignature,
@@ -218,7 +223,25 @@ pub fn sign_delegation_link(
 pub struct ProvenanceEngine {
     keys: Arc<RwLock<HashMap<String, (AgentPublicKeyRecord, PublicKey)>>>,
     require_signed: Arc<AtomicBool>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: Arc<Mutex<()>>,
     store: Option<Arc<SecurityStore>>,
+}
+
+type VerifyingKeys = HashMap<String, (AgentPublicKeyRecord, PublicKey)>;
+
+fn saved_keys(store: &SecurityStore) -> Result<VerifyingKeys, ProvenanceError> {
+    let records: Vec<AgentPublicKeyRecord> = store
+        .load(STORE_KEY_RECORDS)
+        .map_err(ProvenanceError::Storage)?
+        .unwrap_or_default();
+    records
+        .into_iter()
+        .map(|record| {
+            let key = decode_verifying_key(&record.public_key_b64)?;
+            Ok((record.agent_id.clone(), (record, key)))
+        })
+        .collect()
 }
 
 impl ProvenanceEngine {
@@ -229,32 +252,60 @@ impl ProvenanceEngine {
     }
 
     /// Creates a [`ProvenanceEngine`] backed by `store`, restoring all keys and policy on boot.
-    #[must_use]
-    pub fn with_store(store: Arc<SecurityStore>) -> Self {
-        let mut map = HashMap::new();
-        if let Some(records) = store.get_json::<Vec<AgentPublicKeyRecord>>(STORE_KEY_RECORDS) {
-            for rec in records {
-                if let Ok(vk) = decode_verifying_key(&rec.public_key_b64) {
-                    map.insert(rec.agent_id.clone(), (rec, vk));
-                }
-            }
-        }
+    ///
+    /// # Errors
+    /// Returns [`ProvenanceError::Storage`] if saved keys or policy cannot be read, and
+    /// [`ProvenanceError::InvalidEncoding`] if a saved key is corrupt.
+    pub fn with_store(store: Arc<SecurityStore>) -> Result<Self, ProvenanceError> {
+        let map = saved_keys(&store)?;
         let require = store
-            .get_json::<bool>(STORE_KEY_REQUIRE_SIGNED)
+            .load(STORE_KEY_REQUIRE_SIGNED)
+            .map_err(ProvenanceError::Storage)?
             .unwrap_or(false);
-        Self {
+        Ok(Self {
             keys: Arc::new(RwLock::new(map)),
             require_signed: Arc::new(AtomicBool::new(require)),
+            changing: Arc::default(),
             store: Some(store),
-        }
+        })
+    }
+
+    /// Loads the saved keys and policy again.
+    pub(crate) async fn reload(&self) -> Result<(), ProvenanceError> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        let keys = saved_keys(store)?;
+        let require = store
+            .load(STORE_KEY_REQUIRE_SIGNED)
+            .map_err(ProvenanceError::Storage)?
+            .unwrap_or(false);
+        *self.keys.write().await = keys;
+        self.require_signed.store(require, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn begin(&self, key: &'static str) -> Result<Edit<'_>, ProvenanceError> {
+        Edit::begin(self.store.as_ref(), key)
+            .await
+            .map_err(ProvenanceError::Storage)
     }
 
     /// Toggles whether unsigned events must be rejected (`true`) or allowed (`false`).
-    pub fn set_require_signed(&self, require: bool) {
-        self.require_signed.store(require, Ordering::SeqCst);
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_REQUIRE_SIGNED, &require);
+    ///
+    /// # Errors
+    /// Returns [`ProvenanceError::Storage`] if the policy cannot be persisted.
+    pub async fn set_require_signed(&self, require: bool) -> Result<(), ProvenanceError> {
+        let _changing = self.changing.lock().await;
+        let edit = self.begin(STORE_KEY_REQUIRE_SIGNED).await?;
+        if !edit
+            .save(&require)
+            .await
+            .map_err(ProvenanceError::Storage)?
+        {
+            self.require_signed.store(require, Ordering::SeqCst);
         }
+        Ok(())
     }
 
     /// Returns whether unsigned events are rejected.
@@ -266,7 +317,8 @@ impl ProvenanceEngine {
     /// Registers or rotates an Ed25519 public key (base64-encoded 32 bytes) for `agent_id`.
     ///
     /// # Errors
-    /// Returns [`ProvenanceError::InvalidEncoding`] if `agent_id` is empty or the key is invalid.
+    /// Returns [`ProvenanceError::InvalidEncoding`] if `agent_id` is empty or the key is invalid,
+    /// and [`ProvenanceError::Storage`] if it cannot be persisted.
     pub async fn register_key(
         &self,
         agent_id: impl Into<String>,
@@ -287,36 +339,51 @@ impl ProvenanceEngine {
             registered_at_ns: now_ns(),
             revoked: false,
         };
-        let snapshot: Vec<AgentPublicKeyRecord> = {
-            let mut guard = self.keys.write().await;
-            guard.insert(agent_id, (record.clone(), verifying_key));
-            guard.values().map(|(r, _)| r.clone()).collect()
-        };
-        if let Some(store) = &self.store {
-            let _ = store.put_json(STORE_KEY_RECORDS, &snapshot);
+        let _changing = self.changing.lock().await;
+        let edit = self.begin(STORE_KEY_RECORDS).await?;
+        let mut records = self.list_keys().await;
+        records.retain(|r| r.agent_id != agent_id);
+        records.push(record.clone());
+        if !edit
+            .save(&records)
+            .await
+            .map_err(ProvenanceError::Storage)?
+        {
+            self.keys
+                .write()
+                .await
+                .insert(agent_id, (record.clone(), verifying_key));
         }
         Ok(record)
     }
 
     /// Marks an agent's registered public key as revoked.
-    pub async fn revoke_key(&self, agent_id: &str) -> bool {
-        let snapshot = {
-            let mut guard = self.keys.write().await;
-            if let Some((rec, _)) = guard.get_mut(agent_id) {
-                rec.revoked = true;
-                Some(guard.values().map(|(r, _)| r.clone()).collect::<Vec<_>>())
-            } else {
-                None
-            }
+    ///
+    /// # Errors
+    /// Returns [`ProvenanceError::Storage`] if the revocation cannot be persisted. The key stops
+    /// being accepted by this process either way.
+    pub async fn revoke_key(&self, agent_id: &str) -> Result<bool, ProvenanceError> {
+        let _changing = self.changing.lock().await;
+        let edit = self.begin(STORE_KEY_RECORDS).await?;
+        let Some((record, _)) = self
+            .keys
+            .write()
+            .await
+            .get_mut(agent_id)
+            .map(|(record, key)| {
+                record.revoked = true;
+                (record.clone(), *key)
+            })
+        else {
+            return Ok(false);
         };
-        if let Some(records) = snapshot {
-            if let Some(store) = &self.store {
-                let _ = store.put_json(STORE_KEY_RECORDS, &records);
-            }
-            true
-        } else {
-            false
-        }
+        let mut records = self.list_keys().await;
+        records.retain(|r| r.agent_id != record.agent_id);
+        records.push(record);
+        edit.save(&records)
+            .await
+            .map_err(ProvenanceError::Storage)?;
+        Ok(true)
     }
 
     /// Lists all registered public key records.

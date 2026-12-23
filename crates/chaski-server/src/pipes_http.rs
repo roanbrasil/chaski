@@ -36,7 +36,7 @@ async fn list_pipes(
     Query(q): Query<ListPipesQuery>,
 ) -> impl IntoResponse {
     let ns = q.namespace.as_deref().filter(|s| !s.is_empty());
-    let pipes = state.pipes.list(ns).await;
+    let pipes = state.pipes.list(ns);
     (StatusCode::OK, Json(json!({ "pipes": pipes })))
 }
 
@@ -45,21 +45,19 @@ async fn create_pipe(
     Json(req): Json<CreatePipeRequest>,
 ) -> impl IntoResponse {
     match state.pipes.create(req).await {
-        Ok(rule) => (StatusCode::CREATED, Json(json!(rule))),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        ),
+        Ok(rule) => (StatusCode::CREATED, Json(json!(rule))).into_response(),
+        Err(e) => crate::http::HttpError(e).into_response(),
     }
 }
 
 async fn delete_pipe(State(state): State<PipesState>, Path(id): Path<String>) -> impl IntoResponse {
-    if state.pipes.delete(&id).await {
-        (StatusCode::OK, Json(json!({ "deleted": true, "id": id })))
-    } else {
-        (
+    match state.pipes.delete(&id).await {
+        Ok(true) => (StatusCode::OK, Json(json!({ "deleted": true, "id": id }))).into_response(),
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("pipe '{id}' not found") })),
         )
+            .into_response(),
+        Err(e) => crate::http::HttpError(e).into_response(),
     }
 }

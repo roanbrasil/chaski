@@ -9,7 +9,6 @@ use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chaski_auth::SecurityManager;
 use chaski_gateway_ai::{
     AiGateway, CallContext, ChatCompletionRequest, EmbeddingRequest, GatewayError, PriorityLane,
     TokenStormConfig,
@@ -20,135 +19,29 @@ use serde::Deserialize;
 #[derive(Clone)]
 struct AiState {
     gateway: Arc<AiGateway>,
-    security: Arc<SecurityManager>,
 }
 
 /// Builds the OpenAI-compatible `/ai/v1/*` and `/admin/v1/ai/*` router.
-pub fn build_ai_router(gateway: Arc<AiGateway>, security: Arc<SecurityManager>) -> Router {
-    let semantic_cache_routes =
-        crate::semantic_cache_http::build_semantic_cache_router(Arc::clone(&security));
-    let state = AiState { gateway, security };
-
-    let admin_routes = Router::new()
-        .route("/admin/v1/ai/stats", get(gateway_stats))
-        .route("/admin/v1/ai/keys", get(list_keys).post(create_key))
-        .route("/admin/v1/ai/burst", get(get_burst).post(configure_burst))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            require_ai_admin_when_enforcing,
-        ));
+pub fn build_ai_router(gateway: Arc<AiGateway>) -> Router {
+    let state = AiState { gateway };
 
     Router::new()
         .route("/ai/v1/chat/completions", post(chat_completions))
         .route("/ai/v1/embeddings", post(embeddings))
         .route("/ai/v1/models", get(list_models))
-        .merge(admin_routes)
+        .route("/admin/v1/ai/stats", get(gateway_stats))
+        .route("/admin/v1/ai/keys", get(list_keys).post(create_key))
+        .route("/admin/v1/ai/burst", get(get_burst).post(configure_burst))
         .with_state(state)
-        .merge(semantic_cache_routes)
-}
-
-async fn require_ai_admin_when_enforcing(
-    State(state): State<AiState>,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    if !state.security.is_enforcing() {
-        return next.run(req).await;
-    }
-    let auth_hdr = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
-    let mtls_hdr = req
-        .headers()
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-    match state.security.authenticate(auth_hdr, mtls_hdr).await {
-        Ok(principal) if principal.is_admin() => next.run(req).await,
-        Ok(principal) => (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": format!("admin role required for AI admin endpoints (caller: {})", principal.subject),
-                "code": "forbidden"
-            })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": err.to_string(),
-                "code": "unauthorized"
-            })),
-        )
-            .into_response(),
-    }
-}
-
-async fn resolve_call_context(
-    state: &AiState,
-    headers: &HeaderMap,
-) -> Result<CallContext, Response> {
-    let mut ctx = extract_context(headers);
-    let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
-    let mtls_hdr = headers
-        .get("x-client-cert-subject")
-        .and_then(|v| v.to_str().ok());
-
-    // First try authenticating as a Chaski SecurityManager principal (API key / JWT / mTLS).
-    // If valid, derive `agent_id` from the verified principal and clear `virtual_key` so
-    // `AiGateway` does not confuse a broker API key (`chk_...`) with a virtual key.
-    if auth_hdr.is_some() || mtls_hdr.is_some() {
-        match state.security.authenticate(auth_hdr, mtls_hdr).await {
-            Ok(principal) if principal.auth_method != "anonymous" => {
-                ctx.virtual_key = None;
-                ctx.agent_id = principal.subject;
-                return Ok(ctx);
-            }
-            Ok(_) => {}
-            Err(err) => {
-                // If it looks like an AI Gateway virtual key (`chk_...`), let `AiGateway`
-                // validate it against its persisted virtual key store.
-                if ctx.virtual_key.is_some() {
-                    return Ok(ctx);
-                }
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({
-                        "error": {
-                            "message": err.to_string(),
-                            "type": "authentication_error",
-                        }
-                    })),
-                )
-                    .into_response());
-            }
-        }
-    }
-
-    if state.security.is_enforcing() && ctx.virtual_key.is_none() {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": {
-                    "message": "authentication required (provide a Chaski API key or AI virtual key)",
-                    "type": "authentication_error",
-                }
-            })),
-        )
-            .into_response());
-    }
-    Ok(ctx)
 }
 
 fn extract_context(headers: &HeaderMap) -> CallContext {
-    let virtual_key = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .filter(|k| k.starts_with("chk_"))
+    // Read exactly as the boundary reads it: a key it accepted must never pass here as "no key",
+    // because that skips the budget, the model list and the namespace of the key.
+    let virtual_key = crate::boundary::single_bearer(headers)
+        .ok()
+        .flatten()
+        .filter(|k| k.starts_with("chk_") && !k.starts_with("chk_ak_"))
         .map(ToOwned::to_owned);
 
     let agent_id = headers
@@ -191,19 +84,18 @@ async fn chat_completions(
     State(state): State<AiState>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
-) -> Response {
-    let ctx = match resolve_call_context(&state, &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+) -> Result<Response, AiHttpError> {
     let want_stream = req.stream;
-    let resp = match state.gateway.chat_completion(ctx, req).await {
-        Ok(r) => r,
-        Err(err) => return AiHttpError(err).into_response(),
-    };
+    let ctx = extract_context(&headers);
+    // Runs to the end even if the client disconnects: the provider bills the call either way, and
+    // the spend must reach the budget of the key.
+    let gateway = Arc::clone(&state.gateway);
+    let resp = tokio::spawn(async move { gateway.chat_completion(ctx, req).await })
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))??;
 
     if !want_stream {
-        return Json(resp).into_response();
+        return Ok(Json(resp).into_response());
     }
 
     // OpenAI SSE streaming chunk format (`data: {...}\n\n` followed by `data: [DONE]\n\n`).
@@ -228,22 +120,20 @@ async fn chat_completions(
         Ok(SseEvent::default().data(chunk.to_string())),
         Ok(SseEvent::default().data("[DONE]")),
     ];
-    Sse::new(stream::iter(events)).into_response()
+    Ok(Sse::new(stream::iter(events)).into_response())
 }
 
 async fn embeddings(
     State(state): State<AiState>,
     headers: HeaderMap,
     Json(req): Json<EmbeddingRequest>,
-) -> Response {
-    let ctx = match resolve_call_context(&state, &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    match state.gateway.embeddings(ctx, req).await {
-        Ok(resp) => Json(serde_json::to_value(resp).unwrap_or_default()).into_response(),
-        Err(err) => AiHttpError(err).into_response(),
-    }
+) -> Result<Json<serde_json::Value>, AiHttpError> {
+    let ctx = extract_context(&headers);
+    let gateway = Arc::clone(&state.gateway);
+    let resp = tokio::spawn(async move { gateway.embeddings(ctx, req).await })
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))??;
+    Ok(Json(serde_json::to_value(resp).unwrap_or_default()))
 }
 
 async fn list_models(State(state): State<AiState>) -> Json<serde_json::Value> {
@@ -283,7 +173,7 @@ async fn configure_burst(
 }
 
 async fn list_keys(State(state): State<AiState>) -> Json<serde_json::Value> {
-    let keys = state.gateway.list_virtual_keys().await;
+    let keys = state.gateway.list_virtual_keys();
     Json(serde_json::json!({ "keys": keys }))
 }
 
@@ -303,7 +193,7 @@ struct CreateKeyBody {
 async fn create_key(
     State(state): State<AiState>,
     Json(body): Json<CreateKeyBody>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Result<(StatusCode, Json<serde_json::Value>), Response> {
     let (raw_key, record) = state
         .gateway
         .create_virtual_key(
@@ -313,14 +203,15 @@ async fn create_key(
             body.rpm_limit,
             body.allowed_models,
         )
-        .await;
-    (
+        .await
+        .map_err(|e| crate::http::HttpError(e).into_response())?;
+    Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
             "key": raw_key,
             "record": record,
         })),
-    )
+    ))
 }
 
 struct AiHttpError(GatewayError);
@@ -341,7 +232,9 @@ impl IntoResponse for AiHttpError {
                 StatusCode::BAD_REQUEST
             }
             GatewayError::ProviderNotFound(_) => StatusCode::NOT_FOUND,
-            GatewayError::CircuitOpen(_) => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::CircuitOpen(_) | GatewayError::NotLeader => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             GatewayError::AllProvidersFailed { .. } | GatewayError::Upstream(_) => {
                 StatusCode::BAD_GATEWAY
             }

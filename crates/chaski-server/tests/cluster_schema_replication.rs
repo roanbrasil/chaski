@@ -80,7 +80,7 @@ async fn schemas_replicate_and_keep_their_ids_across_a_change_of_leader() {
                     peers,
                     auto_elect_standalone: false,
                     auto_elect: true,
-                    shared_secret: Some("schema-replication-secret".to_owned()),
+                    shared_secret: Some("schema-replication-secret-2026-12-test".to_owned()),
                 },
                 async move {
                     let _ = rx.await;

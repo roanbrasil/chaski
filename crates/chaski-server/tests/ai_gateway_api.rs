@@ -35,7 +35,7 @@ async fn openai_compatible_ai_gateway_http_and_sse_e2e() {
         .json()
         .await
         .unwrap();
-    assert_ne!(models["data"].as_array().unwrap().len(), 0);
+    assert!(models["data"].as_array().unwrap().len() >= 2);
 
     // 2. Issue virtual key via /admin/v1/ai/keys
     let key_resp: serde_json::Value = http
@@ -136,18 +136,9 @@ async fn pricing_overrides_fallback_and_cache() {
             .error_for_status()
             .unwrap();
     }
-    server
-        .ai_gateway
-        .register_provider(std::sync::Arc::new(
-            chaski_gateway_ai::MockEchoProvider::new(
-                "test-secondary",
-                vec!["test-secondary-model".to_owned()],
-            ),
-        ))
-        .await;
     let mut total = 0;
     for (model, input, output) in [
-        ("test-secondary-model", 2u64, 4u64),
+        ("chaski-echo-alt", 2u64, 4u64),
         ("chaski-echo", 5, 7),
         ("chaski-echo", 0, 0),
     ] {
@@ -168,6 +159,11 @@ async fn pricing_overrides_fallback_and_cache() {
     );
     let invalid = client.put(&path).json(&serde_json::json!({"model":"bad","pricing":{"input_per_1m_usd_micros":-1,"output_per_1m_usd_micros":0}})).send().await.unwrap();
     assert_eq!(invalid.status(), 400);
+    // Only an explicit `null` removes a price.
+    let missing = serde_json::json!({"model":"chaski-echo"});
+    let missing = client.put(&path).json(&missing).send().await.unwrap();
+    assert_eq!(missing.status(), 400);
+    assert!(server.ai_gateway.prices().contains_key("chaski-echo"));
     client
         .put(&path)
         .json(&serde_json::json!({"model":"chaski-echo","pricing":null}))
@@ -176,7 +172,7 @@ async fn pricing_overrides_fallback_and_cache() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(!server.ai_gateway.prices().await.contains_key("chaski-echo"));
+    assert!(!server.ai_gateway.prices().contains_key("chaski-echo"));
     let _ = tx.send(());
     server.handle.await.unwrap().unwrap();
 }

@@ -1,14 +1,13 @@
 //! Opt-in, deny-by-default server boundary. Raw bearer tokens never enter the catalog.
 use axum::{
     Json, Router,
-    extract::{MatchedPath, Path, Request, State},
-    http::{Method, StatusCode},
-    middleware::Next,
+    extract::{Path, State},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chaski_auth::{Principal, PrincipalKind, SecurityStore};
+use chaski_auth::{Edit, Principal, PrincipalKind, Refresh, ReplicatedStore, SecurityStore};
 use chaski_core::{Broker, normalize_namespace, now_ns};
 use chaski_schema::{SchemaError, SchemaRegistry};
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 use subtle::ConstantTimeEq;
-use tonic::Status;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,11 +52,27 @@ struct Grant {
 }
 type Catalog = BTreeMap<String, Grant>;
 
+/// Kind of the Raft entries that carry stream grants.
+pub(crate) const KIND: &str = "access.grants";
+const GRANTS: &str = "grants";
+
+fn path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("stream-access.redb")
+}
+
+/// Opens the grants of a cluster member, to be registered with the broker as handler of [`KIND`].
+pub(crate) fn replicated(dir: &std::path::Path) -> anyhow::Result<Arc<ReplicatedStore>> {
+    let store = SecurityStore::open(&path(dir)).map_err(anyhow::Error::msg)?;
+    Ok(ReplicatedStore::new(Arc::new(store), KIND, &[GRANTS]))
+}
+
 pub(crate) struct Access {
     admin: [u8; 32],
     broker: Arc<Broker>,
     schemas: Arc<SchemaRegistry>,
-    store: SecurityStore,
+    store: Arc<SecurityStore>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: tokio::sync::Mutex<()>,
     grants: RwLock<Catalog>,
 }
 
@@ -117,13 +131,14 @@ impl Permit {
 }
 
 impl Access {
-    pub(crate) fn load(
+    pub(crate) async fn load(
         dir: &std::path::Path,
         broker: &Arc<Broker>,
         schemas: &Arc<SchemaRegistry>,
         credential: Option<String>,
+        cluster: Option<&Arc<ReplicatedStore>>,
     ) -> anyhow::Result<Option<Arc<Self>>> {
-        let path = dir.join("stream-access.redb");
+        let path = path(dir);
         let Some(token) = credential else {
             anyhow::ensure!(
                 !path.try_exists()?,
@@ -131,32 +146,46 @@ impl Access {
             );
             return Ok(None);
         };
-        let existed = path.try_exists()?;
-        let store = SecurityStore::open(&path).map_err(anyhow::Error::msg)?;
-        let grants = if existed {
-            store
-                .get_json::<Catalog>("grants")
-                .ok_or_else(|| anyhow::anyhow!("cannot load access grants"))?
+        let (store, grants) = if let Some(cluster) = cluster {
+            let store = Arc::clone(cluster.store());
+            let grants = store.load(GRANTS).map_err(anyhow::Error::msg)?;
+            (store, grants.unwrap_or_default())
         } else {
-            let empty = Catalog::new();
-            store
-                .put_json("grants", &empty)
-                .map_err(anyhow::Error::msg)?;
-            empty
+            let existed = path.try_exists()?;
+            let store = Arc::new(SecurityStore::open(&path).map_err(anyhow::Error::msg)?);
+            let grants = if existed {
+                store
+                    .get_json::<Catalog>(GRANTS)
+                    .ok_or_else(|| anyhow::anyhow!("cannot load access grants"))?
+            } else {
+                let empty = Catalog::new();
+                store.put_json(GRANTS, &empty).map_err(anyhow::Error::msg)?;
+                empty
+            };
+            (store, grants)
         };
-        Ok(Some(Arc::new(Self {
+        let access = Arc::new(Self {
             admin: Sha256::digest(token).into(),
             broker: broker.clone(),
             schemas: schemas.clone(),
             store,
+            changing: tokio::sync::Mutex::new(()),
             grants: RwLock::new(grants),
-        })))
+        });
+        if let Some(cluster) = cluster {
+            let memory: Arc<dyn Refresh> = access.clone();
+            cluster
+                .attach(broker, &memory)
+                .await
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(Some(access))
     }
-    fn admin(&self, token: &str) -> bool {
+    pub(crate) fn admin(&self, token: &str) -> bool {
         bool::from(self.admin.ct_eq(Sha256::digest(token).as_slice()))
     }
-    fn permit(self: &Arc<Self>, token: &str) -> Option<Permit> {
-        let hash = format!("{:x}", Sha256::digest(token));
+    pub(crate) fn permit(self: &Arc<Self>, token: &str) -> Option<Permit> {
+        let hash = chaski_core::sha256_hex(token.as_bytes());
         let grant = self.grants.read().ok()?.get(&hash)?.clone();
         let permit = Permit {
             grant,
@@ -165,104 +194,53 @@ impl Access {
         };
         permit.valid().then_some(permit)
     }
-    pub(crate) fn grpc<T>(self: &Arc<Self>, request: &tonic::Request<T>) -> Result<Permit, Status> {
-        let token = grpc_token(request)?;
-        self.permit(token)
-            .ok_or_else(|| Status::unauthenticated("invalid stream credential"))
-    }
-    pub(crate) fn check_admin<T>(&self, request: &tonic::Request<T>) -> Result<(), Status> {
-        if self.admin(grpc_token(request)?) {
-            Ok(())
-        } else {
-            Err(Status::permission_denied("admin required"))
-        }
-    }
-    fn update(
+    async fn update(
         &self,
         change: impl FnOnce(&mut Catalog) -> Result<(), StatusCode>,
     ) -> Result<(), StatusCode> {
-        let mut current = self
+        let unavailable = |_| StatusCode::SERVICE_UNAVAILABLE;
+        let _changing = self.changing.lock().await;
+        let edit = Edit::begin(Some(&self.store), GRANTS)
+            .await
+            .map_err(unavailable)?;
+        let mut next = self
             .grants
-            .write()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut next = current.clone();
+            .read()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .clone();
         change(&mut next)?;
-        self.store
-            .put_json("grants", &next)
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        *current = next;
+        if !edit.save(&next).await.map_err(unavailable)? {
+            *self
+                .grants
+                .write()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)? = next;
+        }
         Ok(())
     }
 }
-fn grpc_token<T>(req: &tonic::Request<T>) -> Result<&str, Status> {
-    let mut values = req.metadata().get_all("authorization").iter();
-    let first = values.next();
-    if values.next().is_some() {
-        return Err(Status::unauthenticated("single bearer credential required"));
+
+#[async_trait::async_trait]
+impl Refresh for Access {
+    async fn refresh(&self, key: &str) -> Result<(), String> {
+        if let Some(grants) = self.store.load(key)? {
+            *self
+                .grants
+                .write()
+                .map_err(|_| "stream grants are locked by a failed task")? = grants;
+        }
+        Ok(())
     }
-    first
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or_else(|| Status::unauthenticated("bearer token required"))
 }
 
-pub(crate) fn protect(router: Router, access: Arc<Access>) -> Router {
-    let grants = Router::new()
+/// Administration of stream grants. The boundary keeps these routes administrator-only.
+pub(crate) fn router(access: Arc<Access>) -> Router {
+    Router::new()
         .route(
             "/admin/v1/streams/{ns}/{name}/access",
             get(catalog).post(issue),
         )
         .route("/admin/v1/streams/{ns}/{name}/access/{id}", delete(revoke))
-        .with_state(access.clone());
-    router
-        .merge(grants)
-        .layer(axum::middleware::from_fn_with_state(access, authorize))
-}
-
-pub(crate) async fn authorize(
-    State(access): State<Arc<Access>>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let path = request
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or("", MatchedPath::as_str);
-    if matches!(path, "/healthz" | "/readyz") {
-        return next.run(request).await;
-    }
-    let mut values = request.headers().get_all("authorization").iter();
-    let Some(token) = values
-        .next()
-        .filter(|_| values.next().is_none())
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if matches!(
-        path,
-        "/v1/namespaces/{ns}/streams/{stream}/events"
-            | "/v1/namespaces/{ns}/streams/{stream}/subscribe"
-            | "/ws/v1/namespaces/{ns}/streams/{stream}/subscribe"
-    ) {
-        let Some(permit) = access.permit(token) else {
-            return StatusCode::UNAUTHORIZED.into_response();
-        };
-        let publish = request.method() == Method::POST;
-        if !publish && permit.grant.role != Role::Consumer {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        request.extensions_mut().insert(permit);
-    } else if !access.admin(token) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    response
+        .with_state(access)
 }
 
 async fn issue(
@@ -312,10 +290,12 @@ async fn issue(
         expires_at_ns: now_ns() + i64::from(body.ttl_seconds) * 1_000_000_000,
         revoked: false,
     };
-    state.update(|m| {
-        m.insert(format!("{:x}", Sha256::digest(&token)), grant.clone());
-        Ok(())
-    })?;
+    state
+        .update(|m| {
+            m.insert(chaski_core::sha256_hex(token.as_bytes()), grant.clone());
+            Ok(())
+        })
+        .await?;
     Ok((
         StatusCode::CREATED,
         [("cache-control", "no-store")],
@@ -327,14 +307,16 @@ async fn revoke(
     State(state): State<Arc<Access>>,
     Path((ns, name, id)): Path<(String, String, String)>,
 ) -> Result<StatusCode, StatusCode> {
-    state.update(|m| {
-        let grant = m
-            .values_mut()
-            .find(|g| g.id == id && g.namespace == ns && g.stream == name)
-            .ok_or(StatusCode::NOT_FOUND)?;
-        grant.revoked = true;
-        Ok(())
-    })?;
+    state
+        .update(|m| {
+            let grant = m
+                .values_mut()
+                .find(|g| g.id == id && g.namespace == ns && g.stream == name)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            grant.revoked = true;
+            Ok(())
+        })
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_core::{Broker, BrokerResult, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::Serialize;
@@ -56,6 +56,9 @@ pub trait SemanticCache: Send + Sync {
     ) {
     }
 }
+
+/// Completion tokens assumed for the reservation when a request sets no `max_tokens`.
+const ASSUMED_COMPLETION_TOKENS: u64 = 256;
 
 #[derive(Debug, Clone)]
 struct CircuitState {
@@ -124,9 +127,11 @@ pub struct AiGateway {
     /// Maps model name or alias -> ordered fallback chain of provider names.
     routes: RwLock<HashMap<String, Vec<String>>>,
     circuits: RwLock<HashMap<String, CircuitState>>,
-    pricing: RwLock<HashMap<String, ModelPricing>>,
-    keys: RwLock<HashMap<String, VirtualKeyRecord>>,
-    keys_store_path: RwLock<Option<std::path::PathBuf>>,
+    pricing: Registry<ModelPricing>,
+    keys: Registry<VirtualKeyRecord>,
+    charges: std::sync::Mutex<Charges>,
+    /// Serializes saved spend, so no charge is counted twice.
+    settling: tokio::sync::Mutex<()>,
     rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
     exact_cache: RwLock<HashMap<String, (Instant, ChatCompletionResponse)>>,
     cache_generation: AtomicU64,
@@ -154,6 +159,44 @@ impl std::fmt::Debug for AiGateway {
     }
 }
 
+/// Spend that is not in the saved keys yet.
+#[derive(Debug, Default)]
+struct Charges {
+    /// Budget held for running calls.
+    reserved: HashMap<String, u64>,
+    /// Cost of finished calls whose save is pending or failed.
+    unsaved: HashMap<String, u64>,
+}
+
+impl Charges {
+    fn applied_to(&self, key: &VirtualKeyRecord) -> VirtualKeyRecord {
+        let of = |charges: &HashMap<String, u64>| charges.get(&key.key_hash).copied().unwrap_or(0);
+        let mut key = key.clone();
+        key.reserved_cost_usd_micros = of(&self.reserved);
+        key.spent_cost_usd_micros = key.spent_cost_usd_micros.saturating_add(of(&self.unsaved));
+        key
+    }
+
+    fn release(&mut self, hash: &str, micros: u64) {
+        subtract(&mut self.reserved, hash, micros);
+    }
+
+    fn saved(&mut self, batch: &HashMap<String, u64>) {
+        for (hash, micros) in batch {
+            subtract(&mut self.unsaved, hash, *micros);
+        }
+    }
+}
+
+fn subtract(charges: &mut HashMap<String, u64>, hash: &str, micros: u64) {
+    if let Some(left) = charges.get_mut(hash) {
+        *left = left.saturating_sub(micros);
+        if *left == 0 {
+            charges.remove(hash);
+        }
+    }
+}
+
 impl AiGateway {
     /// Creates a new [`AiGateway`] optionally attached to a [`Broker`] for `_sys.audit.llm` emission.
     ///
@@ -164,9 +207,10 @@ impl AiGateway {
             providers: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             circuits: RwLock::new(HashMap::new()),
-            pricing: RwLock::new(HashMap::new()),
-            keys: RwLock::new(HashMap::new()),
-            keys_store_path: RwLock::new(None),
+            pricing: Registry::default(),
+            keys: Registry::default(),
+            charges: std::sync::Mutex::default(),
+            settling: tokio::sync::Mutex::default(),
             rate_windows: RwLock::new(HashMap::new()),
             exact_cache: RwLock::new(HashMap::new()),
             cache_generation: AtomicU64::new(0),
@@ -185,6 +229,45 @@ impl AiGateway {
             recent_audits: RwLock::new(Vec::new()),
             storm_limiter: TokenStormLimiter::default(),
         }
+    }
+
+    /// Restores virtual keys and their settled spend from `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved keys cannot be read.
+    pub fn with_durable_keys(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.keys = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    /// Restores the price catalog from `durable`. [`Self::change_price`] then saves its changes.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved prices cannot be read.
+    pub fn with_durable_prices(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.pricing = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    /// Changes the price of `model`, or removes it with `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the change cannot be saved, for example on a cluster member that is
+    /// not the leader.
+    pub async fn change_price(
+        &self,
+        model: String,
+        pricing: Option<ModelPricing>,
+    ) -> BrokerResult<()> {
+        self.pricing
+            .change(|prices| {
+                match pricing {
+                    Some(pricing) => prices.insert(model, pricing),
+                    None => prices.remove(&model),
+                };
+                Ok(())
+            })
+            .await
     }
 
     /// Configures the Token-Storm Burst Circuit Breaker thresholds at runtime.
@@ -229,31 +312,31 @@ impl AiGateway {
     }
 
     /// Snapshot of configured rates. The wildcard is the fallback tariff.
-    pub async fn prices(&self) -> HashMap<String, ModelPricing> {
-        let mut prices = self.pricing.read().await.clone();
+    pub fn prices(&self) -> HashMap<String, ModelPricing> {
+        let mut prices = self.pricing.read(Clone::clone);
         prices.entry("*".to_owned()).or_default();
         prices
     }
 
     /// Atomically install a price catalog.
-    pub async fn replace_prices(&self, prices: HashMap<String, ModelPricing>) {
-        *self.pricing.write().await = prices;
+    pub fn replace_prices(&self, prices: HashMap<String, ModelPricing>) {
+        self.pricing.replace(prices);
     }
 
-    async fn rate(&self, served: &str, requested: &str) -> ModelPricing {
-        let prices = self.pricing.read().await;
-        prices
-            .get(served)
-            .or_else(|| prices.get(requested))
-            .or_else(|| prices.get("*"))
-            .copied()
-            .unwrap_or_default()
+    fn rate(&self, served: &str, requested: &str) -> ModelPricing {
+        self.pricing.read(|prices| {
+            prices
+                .get(served)
+                .or_else(|| prices.get(requested))
+                .or_else(|| prices.get("*"))
+                .copied()
+                .unwrap_or_default()
+        })
     }
 
     /// Configures per-model pricing in USD microdollars.
-    pub async fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
-        let mut map = self.pricing.write().await;
-        map.insert(model.into(), pricing);
+    pub fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
+        self.pricing.put(model.into(), pricing);
     }
 
     /// Registers a pre-call guardrail.
@@ -285,7 +368,10 @@ impl AiGateway {
         self.invalidate_responses();
     }
 
-    /// Issues a new virtual key (`chk_<uuid>`) for an agent/team and returns `(raw_key, record)`.
+    /// Issues a new virtual key (`chk_<random>`) for an agent/team and returns `(raw_key, record)`.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if the key cannot be saved.
     pub async fn create_virtual_key(
         &self,
         agent_id: impl Into<String>,
@@ -293,8 +379,10 @@ impl AiGateway {
         max_cost_usd_micros: u64,
         rpm_limit: u32,
         allowed_models: Vec<String>,
-    ) -> (String, VirtualKeyRecord) {
-        let raw_key = format!("chk_{}", Uuid::now_v7().simple());
+    ) -> BrokerResult<(String, VirtualKeyRecord)> {
+        // Version 4 UUIDs come from the operating system's random source. Version 7 would encode
+        // the creation time in the secret.
+        let raw_key = format!("chk_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let key_hash = sha256_hex(raw_key.as_bytes());
         let key_prefix = raw_key[..12.min(raw_key.len())].to_owned();
 
@@ -310,60 +398,27 @@ impl AiGateway {
             allowed_models,
             active: true,
         };
-        {
-            let mut map = self.keys.write().await;
-            map.insert(key_hash, rec.clone());
-            self.persist_keys(&map).await;
-        }
-        (raw_key, rec)
+        self.keys
+            .change(|keys| Ok(keys.insert(key_hash, rec.clone())))
+            .await?;
+        Ok((raw_key, rec))
     }
 
-    /// Attaches a durable file path for AI Gateway virtual keys, loading any previously
-    /// persisted keys so issued keys and spend counters survive restarts.
-    ///
-    /// # Errors
-    /// Returns an [`std::io::Error`] if an existing key file cannot be read or parsed.
-    pub async fn attach_keys_store(&self, path: std::path::PathBuf) -> std::io::Result<()> {
-        if path.exists() {
-            let raw = std::fs::read(&path)?;
-            let saved: Vec<VirtualKeyRecord> = serde_json::from_slice(&raw)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            let mut map = self.keys.write().await;
-            for mut rec in saved {
-                // In-flight reservations do not survive process crash.
-                rec.reserved_cost_usd_micros = 0;
-                map.insert(rec.key_hash.clone(), rec);
-            }
-        }
-        *self.keys_store_path.write().await = Some(path);
-        Ok(())
-    }
-
-    async fn persist_keys(&self, map: &HashMap<String, VirtualKeyRecord>) {
-        let Some(path) = self.keys_store_path.read().await.clone() else {
-            return;
-        };
-        let snapshot: Vec<&VirtualKeyRecord> = map.values().collect();
-        let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    /// Whether `raw_key` is a known, active virtual key.
+    pub fn is_virtual_key_active(&self, raw_key: &str) -> bool {
+        self.keys
+            .get(&sha256_hex(raw_key.as_bytes()))
+            .is_some_and(|record| record.active)
     }
 
     /// Lists all registered virtual keys (without exposing raw secrets).
-    pub async fn list_virtual_keys(&self) -> Vec<VirtualKeyRecord> {
-        self.keys.read().await.values().cloned().collect()
+    pub fn list_virtual_keys(&self) -> Vec<VirtualKeyRecord> {
+        let charges = self.charges();
+        self.keys.read(|keys| {
+            keys.values()
+                .map(|record| charges.applied_to(record))
+                .collect()
+        })
     }
 
     /// Atomically reserves estimated budget (`Reserve -> Settle` saga) for a virtual key.
@@ -372,35 +427,17 @@ impl AiGateway {
     /// # Errors
     /// Returns [`GatewayError::UnauthorizedKey`] if the key is invalid/inactive, or
     /// [`GatewayError::BudgetExceeded`] if `spent + reserved + reserve_micros > max_cost_usd_micros`.
-    pub async fn reserve_budget(
+    pub fn reserve_budget(
         &self,
         raw_virtual_key: &str,
         reserve_micros: u64,
     ) -> GatewayResult<String> {
         let hash = sha256_hex(raw_virtual_key.as_bytes());
-        let mut keys = self.keys.write().await;
-        let rec = keys.get_mut(&hash).ok_or(GatewayError::UnauthorizedKey)?;
+        let rec = self.keys.get(&hash).ok_or(GatewayError::UnauthorizedKey)?;
         if !rec.active {
             return Err(GatewayError::UnauthorizedKey);
         }
-        if rec.max_cost_usd_micros > 0 {
-            let projected = rec
-                .spent_cost_usd_micros
-                .saturating_add(rec.reserved_cost_usd_micros)
-                .saturating_add(reserve_micros);
-            if projected > rec.max_cost_usd_micros {
-                return Err(GatewayError::BudgetExceeded(format!(
-                    "agent '{}' budget {} micros exceeded (spent={}, reserved={}, requested={})",
-                    rec.agent_id,
-                    rec.max_cost_usd_micros,
-                    rec.spent_cost_usd_micros,
-                    rec.reserved_cost_usd_micros,
-                    reserve_micros
-                )));
-            }
-            rec.reserved_cost_usd_micros =
-                rec.reserved_cost_usd_micros.saturating_add(reserve_micros);
-        }
+        self.reserve(&rec, reserve_micros)?;
         Ok(hash)
     }
 
@@ -411,9 +448,8 @@ impl AiGateway {
     }
 
     /// Releases (compensates) a previous budget reservation when a call fails or is aborted.
-    pub async fn release_budget(&self, key_hash: &str, reserved_micros: u64) {
-        self.release_reservation(Some(key_hash), reserved_micros)
-            .await;
+    pub fn release_budget(&self, key_hash: &str, reserved_micros: u64) {
+        self.release_reservation(Some(key_hash), reserved_micros);
     }
 
     /// Lists all advertised model names/aliases.
@@ -463,7 +499,13 @@ impl AiGateway {
         mut req: ChatCompletionRequest,
     ) -> GatewayResult<ChatCompletionResponse> {
         let started = Instant::now();
-        let estimated_reservation_micros = 500u64; // $0.0005 upfront reservation
+        let prompt_bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
+        let estimated_reservation_micros = self.estimate(
+            &req.model,
+            prompt_bytes,
+            req.max_tokens.map_or(ASSUMED_COMPLETION_TOKENS, u64::from),
+            500,
+        );
 
         // 0. Token-Storm Burst Circuit Breaker (priority-lane load shedding)
         if let Err(reason) = self.storm_limiter.check_admission(ctx.priority).await {
@@ -502,8 +544,7 @@ impl AiGateway {
                         self.release_reservation(
                             reserved_key_hash.as_deref(),
                             estimated_reservation_micros,
-                        )
-                        .await;
+                        );
                         return Err(err);
                     }
                 }
@@ -617,7 +658,16 @@ impl AiGateway {
         }
 
         // 4. Resolve provider fallback chain & execute with circuit breakers
-        let chain = self.resolve_chain(&req.model).await?;
+        let chain = match self.resolve_chain(&req.model).await {
+            Ok(chain) => chain,
+            Err(err) => {
+                self.release_reservation(
+                    reserved_key_hash.as_deref(),
+                    estimated_reservation_micros,
+                );
+                return Err(err);
+            }
+        };
         let mut last_error = String::new();
         let mut chosen_provider = String::new();
         let mut response: Option<ChatCompletionResponse> = None;
@@ -662,35 +712,16 @@ impl AiGateway {
         }
 
         let Some(mut resp) = response else {
-            self.release_reservation(reserved_key_hash.as_deref(), estimated_reservation_micros)
-                .await;
+            self.release_reservation(reserved_key_hash.as_deref(), estimated_reservation_micros);
             return Err(GatewayError::AllProvidersFailed {
                 model: req.model,
                 last_error,
             });
         };
 
-        // 5. Post-call guardrails
-        {
-            let guards = self.post_guardrails.read().await;
-            for g in guards.iter() {
-                match g.check(&req, &mut resp) {
-                    Ok(Some(note)) => guardrail_notes.push(format!("{}:{note}", g.name())),
-                    Ok(None) => {}
-                    Err(err) => {
-                        self.release_reservation(
-                            reserved_key_hash.as_deref(),
-                            estimated_reservation_micros,
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        // 6. Settle actual token/USD cost against reservation
-        let pricing = self.rate(&resp.model, &req.model).await;
+        // 5. Settle actual token/USD cost against reservation. The provider bills the call even if
+        // a guardrail then withholds the answer.
+        let pricing = self.rate(&resp.model, &req.model);
         let cost_micros = pricing.cost_usd_micros(resp.usage);
         self.settle_reservation(
             reserved_key_hash.as_deref(),
@@ -701,6 +732,13 @@ impl AiGateway {
         self.storm_limiter
             .record_tokens(resp.usage.total_tokens)
             .await;
+
+        // 6. Post-call guardrails
+        for g in self.post_guardrails.read().await.iter() {
+            if let Some(note) = g.check(&req, &mut resp)? {
+                guardrail_notes.push(format!("{}:{note}", g.name()));
+            }
+        }
 
         // Never fill a newer revision with an older inference.
         if current() {
@@ -746,10 +784,18 @@ impl AiGateway {
         mut ctx: CallContext,
         req: EmbeddingRequest,
     ) -> GatewayResult<EmbeddingResponse> {
+        let input_bytes = req.input.iter().map(String::len).sum();
+        let estimate = self.estimate(&req.model, input_bytes, 0, 100);
         let reserved = self
-            .authorize_and_reserve(&mut ctx, &req.model, 100)
+            .authorize_and_reserve(&mut ctx, &req.model, estimate)
             .await?;
-        let chain = self.resolve_chain(&req.model).await?;
+        let chain = match self.resolve_chain(&req.model).await {
+            Ok(chain) => chain,
+            Err(err) => {
+                self.release_reservation(reserved.as_deref(), estimate);
+                return Err(err);
+            }
+        };
         let mut last_error = String::new();
 
         for provider_name in &chain {
@@ -761,9 +807,8 @@ impl AiGateway {
                 Ok(resp) => {
                     let cost = self
                         .rate(&resp.model, &req.model)
-                        .await
                         .cost_usd_micros(resp.usage);
-                    self.settle_reservation(reserved.as_deref(), 100, cost)
+                    self.settle_reservation(reserved.as_deref(), estimate, cost)
                         .await;
                     self.record_usage(resp.usage.total_tokens, cost, false)
                         .await;
@@ -775,11 +820,22 @@ impl AiGateway {
             }
         }
 
-        self.release_reservation(reserved.as_deref(), 100).await;
+        self.release_reservation(reserved.as_deref(), estimate);
         Err(GatewayError::AllProvidersFailed {
             model: req.model,
             last_error,
         })
+    }
+
+    /// Cost to hold back before a call, so that concurrent calls cannot pass a budget that their
+    /// combined cost exceeds. Counts three bytes per prompt token.
+    fn estimate(&self, model: &str, bytes: usize, completion: u64, at_least: u64) -> u64 {
+        let usage = crate::types::Usage {
+            prompt_tokens: bytes as u64 / 3,
+            completion_tokens: completion,
+            total_tokens: 0,
+        };
+        self.rate(model, model).cost_usd_micros(usage).max(at_least)
     }
 
     async fn resolve_chain(&self, model: &str) -> GatewayResult<Vec<String>> {
@@ -807,8 +863,7 @@ impl AiGateway {
             return Ok(None);
         };
         let hash = sha256_hex(raw_key.as_bytes());
-        let mut keys = self.keys.write().await;
-        let rec = keys.get_mut(&hash).ok_or(GatewayError::UnauthorizedKey)?;
+        let rec = self.keys.get(&hash).ok_or(GatewayError::UnauthorizedKey)?;
         if !rec.active {
             return Err(GatewayError::UnauthorizedKey);
         }
@@ -829,42 +884,90 @@ impl AiGateway {
             }
         }
 
-        // Reserve -> Settle budget check
-        if rec.max_cost_usd_micros > 0 {
-            let projected = rec
-                .spent_cost_usd_micros
-                .saturating_add(rec.reserved_cost_usd_micros)
-                .saturating_add(reserve_micros);
-            if projected > rec.max_cost_usd_micros {
-                return Err(GatewayError::BudgetExceeded(format!(
-                    "agent '{}' budget {} micros exceeded (spent={}, reserved={})",
-                    rec.agent_id,
-                    rec.max_cost_usd_micros,
-                    rec.spent_cost_usd_micros,
-                    rec.reserved_cost_usd_micros
-                )));
-            }
-            rec.reserved_cost_usd_micros =
-                rec.reserved_cost_usd_micros.saturating_add(reserve_micros);
-        }
+        self.reserve(&rec, reserve_micros)?;
 
         ctx.agent_id.clone_from(&rec.agent_id);
         ctx.namespace.clone_from(&rec.namespace);
         Ok(Some(hash))
     }
 
+    fn charges(&self) -> std::sync::MutexGuard<'_, Charges> {
+        self.charges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reserves part of the budget of `key`, if it has one.
+    fn reserve(&self, key: &VirtualKeyRecord, micros: u64) -> GatewayResult<()> {
+        if key.max_cost_usd_micros == 0 {
+            return Ok(());
+        }
+        // Members that count on their own would multiply the budget by their number.
+        if self.broker.as_ref().is_some_and(|b| !b.accepts_writes()) {
+            return Err(GatewayError::NotLeader);
+        }
+        let mut charges = self.charges();
+        // Between a save and its removal from `unsaved` a charge counts twice, never zero times.
+        let saved = self.keys.get(&key.key_hash);
+        let now = charges.applied_to(saved.as_ref().unwrap_or(key));
+        let projected = now
+            .spent_cost_usd_micros
+            .saturating_add(now.reserved_cost_usd_micros)
+            .saturating_add(micros);
+        if projected > now.max_cost_usd_micros {
+            return Err(GatewayError::BudgetExceeded(format!(
+                "agent '{}' budget {} micros exceeded (spent={}, reserved={}, requested={micros})",
+                now.agent_id,
+                now.max_cost_usd_micros,
+                now.spent_cost_usd_micros,
+                now.reserved_cost_usd_micros,
+            )));
+        }
+        let reserved = charges.reserved.entry(now.key_hash).or_default();
+        *reserved = reserved.saturating_add(micros);
+        drop(charges);
+        Ok(())
+    }
+
     async fn settle_reservation(&self, key_hash: Option<&str>, reserved: u64, actual: u64) {
         let Some(hash) = key_hash else { return };
-        if let Some(rec) = self.keys.write().await.get_mut(hash) {
-            rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
-            rec.spent_cost_usd_micros = rec.spent_cost_usd_micros.saturating_add(actual);
+        if self.keys.get(hash).is_none() {
+            return;
+        }
+        {
+            let mut charges = self.charges();
+            charges.release(hash, reserved);
+            if actual == 0 {
+                return;
+            }
+            let unsaved = charges.unsaved.entry(hash.to_owned()).or_default();
+            *unsaved = unsaved.saturating_add(actual);
+        }
+        // One save covers every call that ended while the previous save was running.
+        let _settling = self.settling.lock().await;
+        let batch = self.charges().unsaved.clone();
+        if batch.is_empty() {
+            return;
+        }
+        let saved = self.keys.change(|keys| {
+            for (hash, micros) in &batch {
+                if let Some(rec) = keys.get_mut(hash) {
+                    rec.spent_cost_usd_micros = rec.spent_cost_usd_micros.saturating_add(*micros);
+                }
+            }
+            Ok(())
+        });
+        match saved.await {
+            Ok(()) => self.charges().saved(&batch),
+            // The call already happened, so the spend stays counted in memory and is saved with
+            // the next one.
+            Err(err) => warn!(error = %err, "virtual key spend not saved"),
         }
     }
 
-    async fn release_reservation(&self, key_hash: Option<&str>, reserved: u64) {
-        let Some(hash) = key_hash else { return };
-        if let Some(rec) = self.keys.write().await.get_mut(hash) {
-            rec.reserved_cost_usd_micros = rec.reserved_cost_usd_micros.saturating_sub(reserved);
+    fn release_reservation(&self, key_hash: Option<&str>, reserved: u64) {
+        if let Some(hash) = key_hash {
+            self.charges().release(hash, reserved);
         }
     }
 

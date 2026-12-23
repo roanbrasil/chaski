@@ -50,6 +50,10 @@ pub enum GatewayError {
     #[error("upstream provider error: {0}")]
     Upstream(String),
 
+    /// Another cluster member must serve this call.
+    #[error("a key with a budget is served by the cluster leader only")]
+    NotLeader,
+
     /// Invalid client request.
     #[error("invalid request: {0}")]
     InvalidRequest(String),

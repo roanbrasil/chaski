@@ -11,8 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aes_gcm::aead::rand_core::RngCore as _;
-use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
+use aes_gcm::aead::{Aead, Generate as _, Key, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -24,7 +23,12 @@ use tokio::sync::RwLock;
 use crate::store::SecurityStore;
 
 const STORE_KEY_KEK: &str = "privacy.kek_b64";
-const STORE_KEY_SUBJECTS: &str = "privacy.subjects";
+/// One map with every subject, as written up to 1.3.0.
+const STORE_KEY_ALL_SUBJECTS: &str = "privacy.subjects";
+/// Prefix of the keys that hold one subject each.
+const STORE_PREFIX_SUBJECT: &str = "privacy.subject/";
+/// Longest subject ID that can get an encryption key, in bytes.
+pub const MAX_SUBJECT_ID_BYTES: usize = 256;
 
 /// Ciphertext envelope marker key embedded in encrypted non-string JSON fields.
 pub const ENVELOPE_MARKER: &str = "$chaski_enc";
@@ -78,6 +82,9 @@ pub enum PrivacyError {
     /// Subject ID was empty.
     #[error("privacy subject_id must not be empty")]
     EmptySubject,
+    /// Subject ID was longer than [`MAX_SUBJECT_ID_BYTES`].
+    #[error("privacy subject_id must be at most {MAX_SUBJECT_ID_BYTES} bytes")]
+    SubjectTooLong,
     /// Subject was already crypto-shredded and cannot accept new encrypted PII.
     #[error("subject '{0}' has been crypto-shredded; new PII encryption is blocked")]
     SubjectShredded(String),
@@ -87,12 +94,19 @@ pub enum PrivacyError {
     /// JSON serialization error.
     #[error("JSON serialization error: {0}")]
     Json(String),
+    /// Key state could not be read or persisted.
+    #[error("privacy key storage error: {0}")]
+    Storage(String),
+    /// No usable Master KEK is configured.
+    #[error("{0}")]
+    MasterKey(String),
 }
 
 /// Per-subject `AES-256-GCM` Envelope Encryption & Crypto-Shredding engine.
 #[derive(Debug)]
 pub struct PrivacyEngine {
-    kek: [u8; 32],
+    /// `None` when a protected broker has no operator-supplied Master KEK.
+    kek: Option<[u8; 32]>,
     subjects: Arc<RwLock<HashMap<String, StoredSubjectDek>>>,
     store: Option<Arc<SecurityStore>>,
 }
@@ -104,61 +118,113 @@ impl Default for PrivacyEngine {
 }
 
 impl PrivacyEngine {
-    /// Loads a 32-byte base64 Master KEK from `CHASKI_MASTER_KEK_B64` if present,
-    /// otherwise generates a fresh cryptographically random KEK via OS entropy.
+    /// Loads a 32-byte base64 Master KEK from `CHASKI_MASTER_KEK_B64` or
+    /// `CHASKI_MASTER_KEK_FILE`, otherwise generates an ephemeral one. An invalid configured KEK
+    /// disables encryption rather than being replaced by a random key.
     #[must_use]
     pub fn from_env_or_random() -> Self {
-        if let Ok(raw_b64) = std::env::var("CHASKI_MASTER_KEK_B64")
-            && let Ok(bytes) = B64.decode(raw_b64.trim())
-            && let Ok(kek) = <[u8; 32]>::try_from(bytes)
-        {
-            return Self::with_kek(kek);
-        }
-        let mut kek = [0u8; 32];
-        OsRng.fill_bytes(&mut kek);
-        Self::with_kek(kek)
-    }
-
-    /// Creates a durable [`PrivacyEngine`] backed by `store`, returning an error if
-    /// `CHASKI_MASTER_KEK_B64` is explicitly set to an invalid value (never silently ignored).
-    ///
-    /// # Errors
-    /// Returns [`PrivacyError::Crypto`] if `CHASKI_MASTER_KEK_B64` is set but invalid,
-    /// or if persisting a freshly generated KEK fails.
-    pub fn try_with_store(store: Arc<SecurityStore>) -> Result<Self, PrivacyError> {
-        let kek = match std::env::var("CHASKI_MASTER_KEK_B64") {
-            Ok(raw_b64) if !raw_b64.trim().is_empty() => {
-                let bytes = B64.decode(raw_b64.trim()).map_err(|e| {
-                    PrivacyError::Crypto(format!("invalid CHASKI_MASTER_KEK_B64 base64: {e}"))
-                })?;
-                <[u8; 32]>::try_from(bytes).map_err(|_| {
-                    PrivacyError::Crypto(
-                        "invalid CHASKI_MASTER_KEK_B64: decoded key must be exactly 32 bytes"
-                            .to_owned(),
-                    )
-                })?
-            }
-            _ => {
-                if let Some(saved_b64) = store.get_json::<String>(STORE_KEY_KEK)
-                    && let Ok(bytes) = B64.decode(saved_b64.trim())
-                    && let Ok(saved_kek) = <[u8; 32]>::try_from(bytes)
-                {
-                    saved_kek
-                } else {
-                    let mut fresh = [0u8; 32];
-                    OsRng.fill_bytes(&mut fresh);
-                    store
-                        .put_json(STORE_KEY_KEK, &B64.encode(fresh))
-                        .map_err(|e| {
-                            PrivacyError::Crypto(format!("failed to persist master KEK: {e}"))
-                        })?;
-                    fresh
-                }
+        let kek = match configured_kek() {
+            Ok(Some(kek)) => Some(kek),
+            Ok(None) => Some(random_key()),
+            Err(err) => {
+                tracing::error!(error = %err, "PII encryption is disabled");
+                None
             }
         };
-        let subjects = store
-            .get_json::<HashMap<String, StoredSubjectDek>>(STORE_KEY_SUBJECTS)
-            .unwrap_or_default();
+        Self {
+            kek,
+            subjects: Arc::new(RwLock::new(HashMap::new())),
+            store: None,
+        }
+    }
+
+    /// Creates a durable [`PrivacyEngine`] backed by `store`.
+    ///
+    /// With an operator-supplied KEK, a KEK that an earlier version saved next to the data is
+    /// used once to rewrap every subject key and is then deleted. Without one, `protected`
+    /// brokers refuse to encrypt instead of saving a new KEK beside the keys it protects, and
+    /// development brokers keep a generated KEK in the owner-only database.
+    ///
+    /// # Errors
+    /// Returns [`PrivacyError`] if the configured KEK is malformed, does not open the stored
+    /// subject keys, or the state cannot be read.
+    pub fn with_store(store: Arc<SecurityStore>, protected: bool) -> Result<Self, PrivacyError> {
+        let saved = store
+            .load::<String>(STORE_KEY_KEK)
+            .map_err(PrivacyError::Storage)?
+            .map(|raw| parse_kek(&raw))
+            .transpose()?;
+        let earlier: Option<HashMap<String, StoredSubjectDek>> = store
+            .load(STORE_KEY_ALL_SUBJECTS)
+            .map_err(PrivacyError::Storage)?;
+        let migrates = earlier.is_some();
+        let mut subjects = earlier.unwrap_or_default();
+        subjects.extend(
+            store
+                .load_prefix::<StoredSubjectDek>(STORE_PREFIX_SUBJECT)
+                .map_err(PrivacyError::Storage)?,
+        );
+
+        let kek = match (configured_kek()?, saved) {
+            (Some(kek), Some(old)) => {
+                for (subject, entry) in &mut subjects {
+                    if !entry.status.shredded {
+                        let dek = unwrap_dek(&kek, subject, entry)
+                            .or_else(|_| unwrap_dek(&old, subject, entry))?;
+                        (entry.wrapped_dek, entry.wrap_nonce) = wrap_dek(&kek, subject, &dek)?;
+                    }
+                }
+                store
+                    .put_prefix_and_remove(
+                        STORE_PREFIX_SUBJECT,
+                        &subjects,
+                        &[STORE_KEY_ALL_SUBJECTS, STORE_KEY_KEK],
+                    )
+                    .map_err(PrivacyError::Storage)?;
+                Some(kek)
+            }
+            (Some(kek), None) => {
+                if let Some((subject, entry)) = subjects.iter().find(|(_, e)| !e.status.shredded) {
+                    unwrap_dek(&kek, subject, entry).map_err(|_| {
+                        PrivacyError::MasterKey(
+                            "the configured Master KEK does not open the stored subject keys"
+                                .to_owned(),
+                        )
+                    })?;
+                }
+                Some(kek)
+            }
+            (None, Some(old)) => {
+                if protected {
+                    tracing::warn!(
+                        "PII Master KEK is stored next to the data; set CHASKI_MASTER_KEK_FILE to move it out"
+                    );
+                }
+                Some(old)
+            }
+            (None, None) if subjects.values().any(|e| !e.status.shredded) => {
+                return Err(PrivacyError::MasterKey(
+                    "stored subject keys need CHASKI_MASTER_KEK_B64 or CHASKI_MASTER_KEK_FILE"
+                        .to_owned(),
+                ));
+            }
+            (None, None) if protected => None,
+            (None, None) => {
+                let fresh = random_key();
+                store
+                    .put_json(STORE_KEY_KEK, &B64.encode(fresh))
+                    .map_err(PrivacyError::Storage)?;
+                Some(fresh)
+            }
+        };
+
+        // Runs after the KEK check. Does nothing if the rewrap above already moved the map.
+        if migrates {
+            store
+                .put_prefix_and_remove(STORE_PREFIX_SUBJECT, &subjects, &[STORE_KEY_ALL_SUBJECTS])
+                .map_err(PrivacyError::Storage)?;
+        }
+
         Ok(Self {
             kek,
             subjects: Arc::new(RwLock::new(subjects)),
@@ -166,48 +232,30 @@ impl PrivacyEngine {
         })
     }
 
-    /// Creates a durable [`PrivacyEngine`] backed by `store`.
-    ///
-    /// Restores the Master KEK (or persists a newly generated one when `CHASKI_MASTER_KEK_B64`
-    /// is not set) and all per-subject wrapped DEKs / crypto-shredded tombstones across restarts.
-    #[must_use]
-    pub fn with_store(store: Arc<SecurityStore>) -> Self {
-        let kek = if let Ok(raw_b64) = std::env::var("CHASKI_MASTER_KEK_B64")
-            && let Ok(bytes) = B64.decode(raw_b64.trim())
-            && let Ok(env_kek) = <[u8; 32]>::try_from(bytes)
-        {
-            env_kek
-        } else if let Some(saved_b64) = store.get_json::<String>(STORE_KEY_KEK)
-            && let Ok(bytes) = B64.decode(saved_b64.trim())
-            && let Ok(saved_kek) = <[u8; 32]>::try_from(bytes)
-        {
-            saved_kek
-        } else {
-            let mut fresh = [0u8; 32];
-            OsRng.fill_bytes(&mut fresh);
-            let _ = store.put_json(STORE_KEY_KEK, &B64.encode(fresh));
-            fresh
-        };
-
-        let subjects = store
-            .get_json::<HashMap<String, StoredSubjectDek>>(STORE_KEY_SUBJECTS)
-            .unwrap_or_default();
-
-        Self {
-            kek,
-            subjects: Arc::new(RwLock::new(subjects)),
-            store: Some(store),
-        }
-    }
-
     /// Creates a [`PrivacyEngine`] with an explicit 256-bit Master KEK (useful for tests/KMS).
     #[must_use]
     pub fn with_kek(kek: [u8; 32]) -> Self {
         Self {
-            kek,
+            kek: Some(kek),
             subjects: Arc::new(RwLock::new(HashMap::new())),
             store: None,
         }
+    }
+
+    fn save(&self, subject_id: &str, entry: &StoredSubjectDek) -> Result<(), PrivacyError> {
+        self.store.as_ref().map_or(Ok(()), |store| {
+            store
+                .put_json(&format!("{STORE_PREFIX_SUBJECT}{subject_id}"), entry)
+                .map_err(PrivacyError::Storage)
+        })
+    }
+
+    fn master_key(&self) -> Result<&[u8; 32], PrivacyError> {
+        self.kek.as_ref().ok_or_else(|| {
+            PrivacyError::MasterKey(
+                "PII encryption needs CHASKI_MASTER_KEK_B64 or CHASKI_MASTER_KEK_FILE".to_owned(),
+            )
+        })
     }
 
     /// Lists all tracked subject key statuses.
@@ -226,88 +274,38 @@ impl PrivacyEngine {
     /// Permanently destroys the wrapped DEK for `subject_id` (LGPD/GDPR Crypto-Shredding).
     ///
     /// Returns the updated [`SubjectKeyStatus`] (idempotent if already shredded or unknown).
-    pub async fn shred_subject_key(&self, subject_id: &str) -> SubjectKeyStatus {
-        let now = now_ns();
-        let (status, snapshot) = {
-            let mut guard = self.subjects.write().await;
-            let status = if let Some(entry) = guard.get_mut(subject_id) {
-                entry.wrapped_dek.fill(0);
-                entry.wrapped_dek.clear();
-                entry.wrap_nonce = [0u8; 12];
-                entry.status.shredded = true;
-                entry.status.shredded_at_ns = Some(now);
-                entry.status.clone()
-            } else {
-                let status = SubjectKeyStatus {
-                    subject_id: subject_id.to_owned(),
-                    algorithm: "AES-256-GCM".to_owned(),
-                    created_at_ns: now,
-                    shredded: true,
-                    shredded_at_ns: Some(now),
-                };
-                guard.insert(
-                    subject_id.to_owned(),
-                    StoredSubjectDek {
-                        status: status.clone(),
-                        wrapped_dek: Vec::new(),
-                        wrap_nonce: [0u8; 12],
-                    },
-                );
-                status
-            };
-            (status, self.store.is_some().then(|| guard.clone()))
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot)
-            && let Err(e) = store.put_json(STORE_KEY_SUBJECTS, &snap)
-        {
-            tracing::error!(subject_id, error = %e, "failed to persist LGPD crypto-shredding tombstone");
-        }
-        status
-    }
-
-    /// Durable variant of [`Self::shred_subject_key`] that returns an error if the
-    /// crypto-shredding tombstone fails to persist to [`SecurityStore`].
     ///
     /// # Errors
-    /// Returns [`PrivacyError::Crypto`] if persisting the erasure tombstone fails.
-    pub async fn try_shred_subject_key(
+    /// Returns [`PrivacyError::Storage`] if the erasure did not reach disk. The key is then kept
+    /// so the caller can retry instead of reporting an erasure that a restart would undo.
+    pub async fn shred_subject_key(
         &self,
         subject_id: &str,
     ) -> Result<SubjectKeyStatus, PrivacyError> {
         let now = now_ns();
-        let (status, snapshot) = {
-            let mut guard = self.subjects.write().await;
-            let status = if let Some(entry) = guard.get_mut(subject_id) {
-                entry.wrapped_dek.clear();
-                entry.wrap_nonce = [0u8; 12];
-                entry.status.shredded = true;
-                entry.status.shredded_at_ns = Some(now);
-                entry.status.clone()
-            } else {
-                let status = SubjectKeyStatus {
-                    subject_id: subject_id.to_owned(),
-                    algorithm: "AES-256-GCM".to_owned(),
-                    created_at_ns: now,
-                    shredded: true,
-                    shredded_at_ns: Some(now),
-                };
-                guard.insert(
-                    subject_id.to_owned(),
-                    StoredSubjectDek {
-                        status: status.clone(),
-                        wrapped_dek: Vec::new(),
-                        wrap_nonce: [0u8; 12],
-                    },
-                );
-                status
-            };
-            (status, self.store.is_some().then(|| guard.clone()))
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            store
-                .put_json(STORE_KEY_SUBJECTS, &snap)
-                .map_err(|e| PrivacyError::Crypto(format!("failed to persist erasure: {e}")))?;
+        let mut guard = self.subjects.write().await;
+        // Subjects from earlier versions may be longer and must stay erasable.
+        if subject_id.len() > MAX_SUBJECT_ID_BYTES && !guard.contains_key(subject_id) {
+            return Err(PrivacyError::SubjectTooLong);
         }
+        let created_at_ns = guard
+            .get(subject_id)
+            .map_or(now, |entry| entry.status.created_at_ns);
+        let status = SubjectKeyStatus {
+            subject_id: subject_id.to_owned(),
+            algorithm: "AES-256-GCM".to_owned(),
+            created_at_ns,
+            shredded: true,
+            shredded_at_ns: Some(now),
+        };
+        let entry = StoredSubjectDek {
+            status: status.clone(),
+            wrapped_dek: Vec::new(),
+            wrap_nonce: [0u8; 12],
+        };
+        self.save(subject_id, &entry)?;
+        guard.insert(subject_id.to_owned(), entry);
+        drop(guard);
         Ok(status)
     }
 
@@ -347,12 +345,11 @@ impl PrivacyEngine {
                 let was_string = slot.is_string();
                 let plain_bytes =
                     serde_json::to_vec(slot).map_err(|e| PrivacyError::Json(e.to_string()))?;
-                let mut nonce_bytes = [0u8; 12];
-                OsRng.fill_bytes(&mut nonce_bytes);
+                let nonce = Nonce::generate();
                 let aad = format!("{subject_id}|{field_path}");
                 let ct = cipher
                     .encrypt(
-                        Nonce::from_slice(&nonce_bytes),
+                        &nonce,
                         Payload {
                             msg: &plain_bytes,
                             aad: aad.as_bytes(),
@@ -360,7 +357,7 @@ impl PrivacyEngine {
                     )
                     .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
 
-                let nonce_b64 = B64.encode(nonce_bytes);
+                let nonce_b64 = B64.encode(nonce);
                 let ct_b64 = B64.encode(ct);
                 if was_string {
                     *slot = Value::String(format!(
@@ -470,15 +467,13 @@ impl PrivacyEngine {
     ) -> Option<Value> {
         let dek = self.unwrap_active_dek(subject).await?;
         let nonce_raw = B64.decode(nonce_b64).ok()?;
-        if nonce_raw.len() != 12 {
-            return None;
-        }
+        let nonce: &Nonce<_> = nonce_raw.as_slice().try_into().ok()?;
         let ct_raw = B64.decode(ct_b64).ok()?;
         let cipher = Aes256Gcm::new_from_slice(&dek).ok()?;
         let aad = format!("{subject}|{field}");
         let plain = cipher
             .decrypt(
-                Nonce::from_slice(&nonce_raw),
+                nonce,
                 Payload {
                     msg: &ct_raw,
                     aad: aad.as_bytes(),
@@ -499,29 +494,17 @@ impl PrivacyEngine {
             }
         }
 
-        let mut dek = [0u8; 32];
-        OsRng.fill_bytes(&mut dek);
-        let mut wrap_nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut wrap_nonce);
-
-        let kek_cipher = Aes256Gcm::new_from_slice(&self.kek)
-            .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
-        let wrapped_dek = kek_cipher
-            .encrypt(
-                Nonce::from_slice(&wrap_nonce),
-                Payload {
-                    msg: &dek,
-                    aad: subject_id.as_bytes(),
-                },
-            )
-            .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
-
-        let now = now_ns();
+        // Any publisher can name a subject, and each one costs memory and disk.
+        if subject_id.len() > MAX_SUBJECT_ID_BYTES {
+            return Err(PrivacyError::SubjectTooLong);
+        }
+        let dek = random_key();
+        let (wrapped_dek, wrap_nonce) = wrap_dek(self.master_key()?, subject_id, &dek)?;
         let entry = StoredSubjectDek {
             status: SubjectKeyStatus {
                 subject_id: subject_id.to_owned(),
                 algorithm: "AES-256-GCM".to_owned(),
-                created_at_ns: now,
+                created_at_ns: now_ns(),
                 shredded: false,
                 shredded_at_ns: None,
             },
@@ -529,20 +512,17 @@ impl PrivacyEngine {
             wrap_nonce,
         };
 
-        let snapshot = {
-            let mut guard = self.subjects.write().await;
-            if let Some(existing) = guard.get(subject_id) {
-                if existing.status.shredded {
-                    return Err(PrivacyError::SubjectShredded(subject_id.to_owned()));
-                }
-                return self.unwrap_dek_bytes(subject_id, existing);
+        let mut guard = self.subjects.write().await;
+        if let Some(existing) = guard.get(subject_id) {
+            if existing.status.shredded {
+                return Err(PrivacyError::SubjectShredded(subject_id.to_owned()));
             }
-            guard.insert(subject_id.to_owned(), entry);
-            self.store.is_some().then(|| guard.clone())
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_SUBJECTS, &snap);
+            return self.unwrap_dek_bytes(subject_id, existing);
         }
+        // Persist before use: data encrypted under a key that never reached disk is lost.
+        self.save(subject_id, &entry)?;
+        guard.insert(subject_id.to_owned(), entry);
+        drop(guard);
         Ok(dek)
     }
 
@@ -560,20 +540,78 @@ impl PrivacyEngine {
         subject_id: &str,
         entry: &StoredSubjectDek,
     ) -> Result<[u8; 32], PrivacyError> {
-        let kek_cipher = Aes256Gcm::new_from_slice(&self.kek)
-            .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
-        let plain = kek_cipher
-            .decrypt(
-                Nonce::from_slice(&entry.wrap_nonce),
-                Payload {
-                    msg: &entry.wrapped_dek,
-                    aad: subject_id.as_bytes(),
-                },
-            )
-            .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
-        <[u8; 32]>::try_from(plain)
-            .map_err(|_| PrivacyError::Crypto("unwrapped DEK length mismatch".to_owned()))
+        unwrap_dek(self.master_key()?, subject_id, entry)
     }
+}
+
+pub(crate) fn random_key() -> [u8; 32] {
+    Key::<Aes256Gcm>::generate().into()
+}
+
+fn parse_kek(raw: &str) -> Result<[u8; 32], PrivacyError> {
+    B64.decode(raw.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| {
+            PrivacyError::MasterKey("Master KEK must be 32 bytes encoded as base64".to_owned())
+        })
+}
+
+/// Reads the operator-supplied KEK. Setting both sources, or a malformed one, is an error.
+pub(crate) fn configured_kek() -> Result<Option<[u8; 32]>, PrivacyError> {
+    let direct = std::env::var_os("CHASKI_MASTER_KEK_B64");
+    let file = std::env::var_os("CHASKI_MASTER_KEK_FILE");
+    let raw = match (direct, file) {
+        (None, None) => return Ok(None),
+        (Some(value), None) => value.to_string_lossy().into_owned(),
+        (None, Some(path)) => std::fs::read_to_string(&path).map_err(|err| {
+            PrivacyError::MasterKey(format!("cannot read CHASKI_MASTER_KEK_FILE: {err}"))
+        })?,
+        (Some(_), Some(_)) => {
+            return Err(PrivacyError::MasterKey(
+                "set only one of CHASKI_MASTER_KEK_B64 and CHASKI_MASTER_KEK_FILE".to_owned(),
+            ));
+        }
+    };
+    parse_kek(&raw).map(Some)
+}
+
+fn wrap_dek(
+    kek: &[u8; 32],
+    subject_id: &str,
+    dek: &[u8; 32],
+) -> Result<(Vec<u8>, [u8; 12]), PrivacyError> {
+    let nonce = Nonce::generate();
+    let wrapped = Aes256Gcm::new_from_slice(kek)
+        .map_err(|e| PrivacyError::Crypto(e.to_string()))?
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: dek,
+                aad: subject_id.as_bytes(),
+            },
+        )
+        .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
+    Ok((wrapped, nonce.into()))
+}
+
+fn unwrap_dek(
+    kek: &[u8; 32],
+    subject_id: &str,
+    entry: &StoredSubjectDek,
+) -> Result<[u8; 32], PrivacyError> {
+    let plain = Aes256Gcm::new_from_slice(kek)
+        .map_err(|e| PrivacyError::Crypto(e.to_string()))?
+        .decrypt(
+            &entry.wrap_nonce.into(),
+            Payload {
+                msg: &entry.wrapped_dek,
+                aad: subject_id.as_bytes(),
+            },
+        )
+        .map_err(|e| PrivacyError::Crypto(e.to_string()))?;
+    <[u8; 32]>::try_from(plain)
+        .map_err(|_| PrivacyError::Crypto("unwrapped DEK length mismatch".to_owned()))
 }
 
 /// Extracts all dot-separated field paths marked with `"pii": true` or `"x-pii": true`
@@ -627,8 +665,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn subject_keys_are_stored_one_by_one_and_the_old_map_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SecurityStore::open(&dir.path().join("security.redb")).unwrap());
+        let kek = random_key();
+        let dek = random_key();
+        let (wrapped_dek, wrap_nonce) = wrap_dek(&kek, "old", &dek).unwrap();
+        let entry = |shredded| StoredSubjectDek {
+            status: SubjectKeyStatus {
+                subject_id: "old".to_owned(),
+                algorithm: "AES-256-GCM".to_owned(),
+                created_at_ns: 1,
+                shredded,
+                shredded_at_ns: None,
+            },
+            wrapped_dek: wrapped_dek.clone(),
+            wrap_nonce,
+        };
+        let map = HashMap::from([
+            ("old".to_owned(), entry(false)),
+            ("erased".to_owned(), entry(true)),
+        ]);
+        store.put_json(STORE_KEY_ALL_SUBJECTS, &map).unwrap();
+        store.put_json(STORE_KEY_KEK, &B64.encode(kek)).unwrap();
+
+        let engine = PrivacyEngine::with_store(Arc::clone(&store), false).unwrap();
+        assert_eq!(engine.get_or_create_dek("old").await.unwrap(), dek);
+        let new = engine.get_or_create_dek("new").await.unwrap();
+        engine.shred_subject_key("old").await.unwrap();
+        assert!(matches!(
+            engine.get_or_create_dek(&"x".repeat(257)).await,
+            Err(PrivacyError::SubjectTooLong)
+        ));
+        drop(engine);
+
+        assert!(
+            !store
+                .keys()
+                .unwrap()
+                .contains(&"privacy.subjects".to_owned())
+        );
+        let engine = PrivacyEngine::with_store(store, false).unwrap();
+        assert_eq!(engine.get_or_create_dek("new").await.unwrap(), new);
+        for erased in ["old", "erased"] {
+            assert!(matches!(
+                engine.get_or_create_dek(erased).await,
+                Err(PrivacyError::SubjectShredded(_))
+            ));
+        }
+        assert_eq!(engine.list_subjects().await.len(), 3);
+    }
+
+    #[tokio::test]
     async fn envelope_encrypt_decrypt_and_crypto_shred() {
-        let engine = PrivacyEngine::with_kek([7u8; 32]);
+        let engine = PrivacyEngine::with_kek(random_key());
         let schema = r#"{
             "type": "object",
             "properties": {
@@ -679,7 +769,7 @@ mod tests {
         assert_eq!(decrypted["customer"]["cpf"], "123.456.789-00");
 
         // Crypto-shred subject -> decrypt now yields [CRYPTO-SHREDDED]
-        let status = engine.shred_subject_key("cust-42").await;
+        let status = engine.shred_subject_key("cust-42").await.unwrap();
         assert!(status.shredded);
 
         let mut after_shred = payload.clone();

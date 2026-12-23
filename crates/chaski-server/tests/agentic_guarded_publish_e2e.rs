@@ -44,7 +44,23 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
         .await
         .unwrap();
     let token = agent_key["token"].as_str().unwrap().to_owned();
-    running.security.set_enforce_mode(true);
+    let admin_key: Value = client
+        .post(format!("{base}/admin/v1/auth/keys"))
+        .json(&json!({ "subject": "human:operator", "kind": "human",
+                       "namespaces": ["*"], "roles": ["admin"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // Contracts, counters and logs cover all namespaces, so agents cannot reach them.
+    let admin = admin_key["token"].as_str().unwrap().to_owned();
+    running
+        .security
+        .set_enforce_mode(true, "test")
+        .await
+        .unwrap();
 
     // 1. Fail-closed: anonymous guarded publish must return 401.
     let unauth = client
@@ -62,7 +78,7 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
     // 2. Register a SemanticContract for `poi.events` via the shared drift detector.
     let reg = client
         .post(format!("{base}/v1/schemas/drift/contracts"))
-        .bearer_auth(&token)
+        .bearer_auth(&admin)
         .json(&json!({
             "subject": "poi.events",
             "version": 1,
@@ -195,6 +211,75 @@ async fn guarded_publish_enforces_auth_storm_drift_idempotency_and_persists_to_b
     let events = q["events"].as_array().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["id"], "A123");
+
+    // 8. Automatic CDC -> EventDrivenSemanticCache invalidation via guarded-publish + feedback.
+    let ins = client
+        .post(format!("{base}/v1/ai/cache/entries"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "query": "top 3 hotels near YUL",
+            "entry_id": "cache-yul-cdc",
+            "namespace": "default",
+            "query_sha256": "",
+            "query_embedding": [1.0, 0.0, 0.0],
+            "answer": { "hotels": ["h1", "h2", "h3"] },
+            "model_version": "v1",
+            "estimated_tokens": 1800,
+            "entity_deps": ["h1", "h2", "h3"],
+            "relevant_fields": ["category", "coordinates"],
+            "topic_tags": ["hotel"],
+            "spatial_radius": {
+                "center_lat": 45.4706,
+                "center_lon": -73.7408,
+                "radius_km": 1.0
+            },
+            "evidence_ids": ["ev-1"],
+            "inserted_epoch": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ins.status(), StatusCode::CREATED);
+
+    // Publish a new hotel within 0.3km of YUL through guarded-publish with cdc_kind=entity_created.
+    let cdc_pub: Value = client
+        .post(format!("{base}/v1/events/guarded-publish"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "stream": "poi.events",
+            "event_type": "HotelOpened",
+            "event_id": "E-CDC-1",
+            "agent_id": "agent-cdc",
+            "entity_id": "poi:hotel-yul-brand-new",
+            "cdc_kind": "entity_created",
+            "topic_tags": ["hotel"],
+            "geo_point": [45.473, -73.7408],
+            "payload": { "status": "OPEN", "confidence": 0.99 }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cdc_pub["published"], true);
+    assert_eq!(
+        cdc_pub["cache_invalidation"]["implicit_invalidated"],
+        json!(["cache-yul-cdc"])
+    );
+
+    // Online threshold adaptation endpoint works.
+    let fb: Value = client
+        .post(format!("{base}/v1/ai/cache/feedback"))
+        .bearer_auth(&admin)
+        .json(&json!({ "hit_was_correct": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fb["current_similarity_threshold"].as_f64().unwrap() > 0.89);
 
     let _ = tx.send(());
 }

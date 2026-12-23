@@ -7,15 +7,14 @@ use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
+use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
-const STORE_KEY_API_KEYS: &str = "auth.api_keys";
-
-const KDF_ROUNDS: usize = 10_000;
+pub(crate) const STORE_KEY_API_KEYS: &str = "auth.api_keys";
 
 /// Category of an authenticated Chaski principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,10 +66,10 @@ impl Principal {
             .any(|ns| ns == "*" || ns == namespace)
     }
 
-    /// Returns `true` if this principal holds administrative privileges.
+    /// Returns `true` if this principal administers every namespace.
     #[must_use]
-    pub fn is_admin(&self) -> bool {
-        self.kind == PrincipalKind::Admin || self.roles.iter().any(|r| r == "admin")
+    pub fn is_global_admin(&self) -> bool {
+        self.has_role("admin") && self.allows_namespace("*")
     }
 
     /// Returns `true` if this principal has `role` (or `"admin"`).
@@ -78,6 +77,24 @@ impl Principal {
     pub fn has_role(&self, role: &str) -> bool {
         self.kind == PrincipalKind::Admin || self.roles.iter().any(|r| r == role || r == "admin")
     }
+}
+
+/// Headers only the broker may set. A client that sends them is claiming an identity it has not
+/// proven, so every ingress path removes them before stamping its own.
+pub const BROKER_IDENTITY_HEADERS: [&str; 4] = [
+    "x-chaski-auth-method",
+    "x-chaski-verified-sender",
+    crate::provenance::VERIFIED_PROVENANCE_HEADER,
+    crate::provenance::EFFECTIVE_SCOPES_HEADER,
+];
+
+/// Removes broker-owned identity headers supplied by a client.
+pub fn strip_forged_identity(envelope: &mut CloudEventEnvelope) {
+    envelope.headers.retain(|name, _| {
+        !BROKER_IDENTITY_HEADERS
+            .iter()
+            .any(|owned| name.eq_ignore_ascii_case(owned))
+    });
 }
 
 /// Stamps the broker-verified `sender` onto a [`CloudEventEnvelope`] so agents cannot spoof it.
@@ -115,43 +132,78 @@ struct StoredKey {
     derived_hash: [u8; 32],
 }
 
-/// Thread-safe API key store using salted iterated SHA-256 derivation and constant-time compare.
+/// Thread-safe API key store. Only salted SHA-256 digests of 256-bit random secrets are kept,
+/// in memory and, when opened with a [`SecurityStore`], on disk.
 #[derive(Debug, Default)]
 pub struct ApiKeyStore {
     keys: RwLock<HashMap<String, StoredKey>>,
+    /// Held during a change. Readers are not blocked while a cluster agrees on it.
+    changing: Mutex<()>,
     store: Option<Arc<SecurityStore>>,
 }
 
 impl ApiKeyStore {
-    /// Creates an empty [`ApiKeyStore`].
+    /// Creates an empty in-memory [`ApiKeyStore`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a durable [`ApiKeyStore`] backed by `store`, restoring existing keys across restarts.
-    #[must_use]
-    pub fn with_store(store: Arc<SecurityStore>) -> Self {
-        let restored = store
-            .get_json::<HashMap<String, StoredKey>>(STORE_KEY_API_KEYS)
+    /// Restores every issued and revoked key from `store`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the catalog cannot be read.
+    pub fn with_store(store: Arc<SecurityStore>) -> AuthResult<Self> {
+        let keys = store
+            .load(STORE_KEY_API_KEYS)
+            .map_err(AuthError::Storage)?
             .unwrap_or_default();
-        Self {
-            keys: RwLock::new(restored),
+        Ok(Self {
+            keys: RwLock::new(keys),
+            changing: Mutex::new(()),
             store: Some(store),
+        })
+    }
+
+    /// Loads the saved keys again.
+    pub(crate) async fn reload(&self) -> Result<(), String> {
+        if let Some(keys) = self
+            .store
+            .as_ref()
+            .map_or(Ok(None), |store| store.load(STORE_KEY_API_KEYS))?
+        {
+            *self.keys.write().await = keys;
         }
+        Ok(())
+    }
+
+    async fn begin(&self) -> AuthResult<Edit<'_>> {
+        Edit::begin(self.store.as_ref(), STORE_KEY_API_KEYS)
+            .await
+            .map_err(AuthError::Storage)
+    }
+
+    async fn save(&self, edit: Edit<'_>, keys: HashMap<String, StoredKey>) -> AuthResult<()> {
+        if !edit.save(&keys).await.map_err(AuthError::Storage)? {
+            *self.keys.write().await = keys;
+        }
+        Ok(())
     }
 
     /// Issues a new API key (`chk_ak_<id>.<secret>`) for `principal`.
     /// Returns `(plaintext_token, ApiKeyRecord)`. The plaintext token is only returned once.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the key cannot be persisted. No key is issued then.
     pub async fn create_key(
         &self,
         mut principal: Principal,
         expires_at_ns: i64,
-    ) -> (String, ApiKeyRecord) {
+    ) -> AuthResult<(String, ApiKeyRecord)> {
         "api_key".clone_into(&mut principal.auth_method);
-        let key_id = Uuid::now_v7().simple().to_string()[..12].to_owned();
-        let secret = Uuid::now_v7().simple().to_string();
-        let salt = Uuid::now_v7().simple().to_string();
+        let key_id = Uuid::now_v7().simple().to_string();
+        let secret = random_token();
+        let salt = random_token();
         let derived_hash = derive_key_hash(&salt, &secret);
         let record = ApiKeyRecord {
             key_id: key_id.clone(),
@@ -161,22 +213,19 @@ impl ApiKeyStore {
             revoked: false,
         };
         let token = format!("chk_ak_{key_id}.{secret}");
-        let snapshot = {
-            let mut guard = self.keys.write().await;
-            guard.insert(
-                key_id,
-                StoredKey {
-                    record: record.clone(),
-                    salt,
-                    derived_hash,
-                },
-            );
-            self.store.is_some().then(|| guard.clone())
-        };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_API_KEYS, &snap);
-        }
-        (token, record)
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.keys.read().await.clone();
+        next.insert(
+            key_id,
+            StoredKey {
+                record: record.clone(),
+                salt,
+                derived_hash,
+            },
+        );
+        self.save(edit, next).await?;
+        Ok((token, record))
     }
 
     /// Verifies a `chk_ak_<id>.<secret>` token and returns the bound [`Principal`].
@@ -184,6 +233,14 @@ impl ApiKeyStore {
     /// # Errors
     /// Returns [`AuthError::InvalidCredential`] or [`AuthError::Expired`].
     pub async fn verify_key(&self, token: &str) -> AuthResult<Principal> {
+        self.verify_record(token).await.map(|r| r.principal)
+    }
+
+    /// Verifies a token and returns its full metadata record.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidCredential`] or [`AuthError::Expired`].
+    pub async fn verify_record(&self, token: &str) -> AuthResult<ApiKeyRecord> {
         let stripped = token
             .strip_prefix("chk_ak_")
             .ok_or_else(|| AuthError::InvalidCredential("invalid API key prefix".to_owned()))?;
@@ -191,12 +248,11 @@ impl ApiKeyStore {
             .split_once('.')
             .ok_or_else(|| AuthError::InvalidCredential("malformed API key".to_owned()))?;
 
-        let stored = {
-            let guard = self.keys.read().await;
-            guard.get(key_id).cloned()
-        }
-        .ok_or_else(|| AuthError::InvalidCredential(format!("unknown API key '{key_id}'")))?;
-
+        let stored = self.keys.read().await.get(key_id).cloned();
+        // One message for "unknown" and "wrong secret": key IDs are not an oracle.
+        let stored = stored
+            .filter(|s| constant_time_eq(&derive_key_hash(&s.salt, secret), &s.derived_hash))
+            .ok_or_else(|| AuthError::InvalidCredential("invalid API key".to_owned()))?;
         if stored.record.revoked {
             return Err(AuthError::InvalidCredential(format!(
                 "API key '{key_id}' has been revoked"
@@ -205,32 +261,32 @@ impl ApiKeyStore {
         if stored.record.expires_at_ns > 0 && now_ns() >= stored.record.expires_at_ns {
             return Err(AuthError::Expired(format!("API key '{key_id}' expired")));
         }
+        Ok(stored.record)
+    }
 
-        let candidate = derive_key_hash(&stored.salt, secret);
-        if !constant_time_eq(&candidate, &stored.derived_hash) {
-            return Err(AuthError::InvalidCredential(
-                "invalid API key secret".to_owned(),
-            ));
-        }
-
-        Ok(stored.record.principal)
+    /// Whether `key_id` still exists, is not revoked and has not expired.
+    pub async fn is_active(&self, key_id: &str) -> bool {
+        self.keys
+            .read()
+            .await
+            .get(key_id)
+            .is_some_and(|s| is_live(&s.record))
     }
 
     /// Revokes an API key by `key_id`. Returns `true` if found.
-    pub async fn revoke_key(&self, key_id: &str) -> bool {
-        let (revoked, snapshot) = {
-            let mut guard = self.keys.write().await;
-            if let Some(entry) = guard.get_mut(key_id) {
-                entry.record.revoked = true;
-                (true, self.store.is_some().then(|| guard.clone()))
-            } else {
-                (false, None)
-            }
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Storage`] if the revocation cannot be persisted.
+    pub async fn revoke_key(&self, key_id: &str) -> AuthResult<bool> {
+        let _changing = self.changing.lock().await;
+        let edit = self.begin().await?;
+        let mut next = self.keys.read().await.clone();
+        let Some(entry) = next.get_mut(key_id) else {
+            return Ok(false);
         };
-        if let (Some(store), Some(snap)) = (&self.store, snapshot) {
-            let _ = store.put_json(STORE_KEY_API_KEYS, &snap);
-        }
-        revoked
+        entry.record.revoked = true;
+        self.save(edit, next).await?;
+        Ok(true)
     }
 
     /// Lists all API key metadata records (secrets are never stored or returned).
@@ -240,6 +296,16 @@ impl ApiKeyStore {
         out.sort_by_key(|r| std::cmp::Reverse(r.created_at_ns));
         out
     }
+}
+
+/// Whether a key record can still authenticate.
+#[must_use]
+pub fn is_live(record: &ApiKeyRecord) -> bool {
+    !record.revoked && (record.expires_at_ns <= 0 || now_ns() < record.expires_at_ns)
+}
+
+fn random_token() -> String {
+    b64url_encode(&crate::privacy::random_key())
 }
 
 /// JWT claims payload supported by [`JwtVerifier`].
@@ -259,7 +325,7 @@ pub struct JwtClaims {
     /// RBAC roles.
     #[serde(default)]
     pub roles: Vec<String>,
-    /// Expiration time (Unix seconds).
+    /// Expiration time (Unix seconds). Tokens without a future expiration are rejected.
     pub exp: u64,
 }
 
@@ -307,6 +373,14 @@ impl JwtVerifier {
     /// # Errors
     /// Returns [`AuthError::InvalidCredential`] or [`AuthError::Expired`].
     pub fn verify(&self, token: &str) -> AuthResult<Principal> {
+        self.verify_until(token).map(|(principal, _)| principal)
+    }
+
+    /// Verifies a token and also returns its expiration (Unix seconds).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidCredential`] or [`AuthError::Expired`].
+    pub fn verify_until(&self, token: &str) -> AuthResult<(Principal, u64)> {
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
             return Err(AuthError::InvalidCredential(
@@ -325,6 +399,15 @@ impl JwtVerifier {
             ));
         }
 
+        let header: serde_json::Value = b64url_decode(parts[0])
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .ok_or_else(|| AuthError::InvalidCredential("invalid JWT header".to_owned()))?;
+        if header.get("alg").and_then(serde_json::Value::as_str) != Some("HS256") {
+            return Err(AuthError::InvalidCredential(
+                "JWT algorithm must be HS256".to_owned(),
+            ));
+        }
+
         let payload_bytes = b64url_decode(parts[1]).ok_or_else(|| {
             AuthError::InvalidCredential("invalid JWT payload encoding".to_owned())
         })?;
@@ -332,7 +415,7 @@ impl JwtVerifier {
             .map_err(|e| AuthError::InvalidCredential(format!("invalid JWT claims: {e}")))?;
 
         let now_secs = u64::try_from(now_ns() / 1_000_000_000).unwrap_or(0);
-        if claims.exp > 0 && now_secs >= claims.exp {
+        if now_secs >= claims.exp {
             return Err(AuthError::Expired(format!(
                 "JWT for '{}' expired",
                 claims.sub
@@ -346,13 +429,14 @@ impl JwtVerifier {
             )));
         }
 
-        Ok(Principal {
+        let principal = Principal {
             subject: claims.sub,
             kind: claims.kind,
             namespaces: claims.namespaces,
             roles: claims.roles,
             auth_method: "jwt".to_owned(),
-        })
+        };
+        Ok((principal, claims.exp))
     }
 }
 
@@ -421,19 +505,14 @@ pub fn principal_from_mtls_subject(raw_subject: &str) -> Option<Principal> {
     })
 }
 
+/// Secrets are 256-bit random values, so a single salted digest already resists brute force and
+/// keeps per-request verification cheap.
 fn derive_key_hash(salt: &str, secret: &str) -> [u8; 32] {
     let mut state = Sha256::new();
     state.update(salt.as_bytes());
     state.update(b":");
     state.update(secret.as_bytes());
-    let mut digest: [u8; 32] = state.finalize().into();
-    for _ in 1..KDF_ROUNDS {
-        let mut h = Sha256::new();
-        h.update(digest);
-        h.update(salt.as_bytes());
-        digest = h.finalize().into();
-    }
-    digest
+    state.finalize().into()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

@@ -96,6 +96,19 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let mut out = String::with_capacity(2048);
 
     chaski_log::timing::render(&mut out);
+    crate::publish_timing::render(&mut out);
+    let audit = chaski_auth::audit::audit_timing();
+    for (metric, value) in [
+        ("batches", audit.batches),
+        ("refused", audit.refused),
+        ("lock_acquisitions", audit.locks),
+        ("lock_wait_microseconds", audit.wait_us),
+        ("append_microseconds", audit.append_us),
+        ("append_failures", audit.failures),
+    ] {
+        let _ = writeln!(out, "# TYPE chaski_security_audit_{metric}_total counter");
+        let _ = writeln!(out, "chaski_security_audit_{metric}_total {value}");
+    }
     if let Some((limit, refused)) = state.broker.admission_metrics() {
         let _ = writeln!(
             out,
@@ -594,9 +607,9 @@ async fn push_otlp_traces(
     State(state): State<ObsState>,
     Json(body): Json<OtlpPushBody>,
 ) -> Result<Response, ObsHttpError> {
-    let validated = state
+    let client = state
         .egress
-        .validate_url(&body.endpoint)
+        .client_for(&body.endpoint, std::time::Duration::from_secs(10))
         .await
         .map_err(|v| ObsHttpError(BrokerError::InvalidArgument(v.to_string())))?;
     let task_filter = (!body.task_id.is_empty()).then_some(body.task_id.as_str());
@@ -615,18 +628,6 @@ async fn push_otlp_traces(
         body.service_name.as_str()
     };
     let payload = causation_graph_to_otlp_json(&graph, svc);
-    let pinned_addrs = validated.socket_addrs();
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none());
-    if !pinned_addrs.is_empty() && validated.host.parse::<std::net::IpAddr>().is_err() {
-        builder = builder.resolve_to_addrs(&validated.host, &pinned_addrs);
-    }
-    let client = builder.build().map_err(|e| {
-        ObsHttpError(BrokerError::InvalidArgument(format!(
-            "HTTP client error: {e}"
-        )))
-    })?;
     match client.post(&body.endpoint).json(&payload).send().await {
         Ok(resp) => {
             let status_code = resp.status().as_u16();

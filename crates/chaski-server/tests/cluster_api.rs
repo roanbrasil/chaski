@@ -37,42 +37,26 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
     assert_eq!(st["role"], "leader");
     assert_eq!(st["current_term"], 1);
 
-    // 2. POST /internal/raft/vote -> higher term candidate receives vote
-    let vote: Value = client
-        .post(format!("{base}/internal/raft/vote"))
-        .json(&json!({
-            "term": 5,
-            "candidate_id": 2,
-            "last_log_index": 0,
-            "last_log_term": 0
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(vote["vote_granted"], true);
-    assert_eq!(vote["term"], 5);
-
-    // 3. POST /internal/raft/append -> heartbeat from leader 2 in term 5 succeeds
-    let append: Value = client
-        .post(format!("{base}/internal/raft/append"))
-        .json(&json!({
-            "term": 5,
-            "leader_id": 2,
-            "prev_log_index": 0,
-            "prev_log_term": 0,
-            "entries": [],
-            "leader_commit": 0
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(append["success"], true);
+    // 2. A standalone node has no peers, so nobody can depose it with peer RPCs.
+    for (path, body) in [
+        (
+            "vote",
+            json!({ "term": 5, "candidate_id": 2, "last_log_index": 0, "last_log_term": 0 }),
+        ),
+        (
+            "append",
+            json!({ "term": 5, "leader_id": 2, "prev_log_index": 0, "prev_log_term": 0,
+                    "entries": [], "leader_commit": 0 }),
+        ),
+    ] {
+        let refused = client
+            .post(format!("{base}/internal/raft/{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert!(refused.status().is_client_error(), "{path}");
+    }
 
     let after: Value = client
         .get(format!("{base}/admin/v1/cluster/status"))
@@ -82,11 +66,10 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(after["role"], "follower");
-    assert_eq!(after["leader_id"], 2);
-    assert_eq!(after["current_term"], 5);
+    assert_eq!(after["role"], "leader");
+    assert_eq!(after["current_term"], 1);
 
-    // 4. POST /admin/v1/cluster/elect -> node 1 re-elects itself in term 6
+    // 3. POST /admin/v1/cluster/elect -> node 1 re-elects itself in term 2
     let elect: Value = client
         .post(format!("{base}/admin/v1/cluster/elect"))
         .send()
@@ -97,7 +80,7 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
         .unwrap();
     assert_eq!(elect["elected"], true);
     assert_eq!(elect["status"]["role"], "leader");
-    assert_eq!(elect["status"]["current_term"], 6);
+    assert_eq!(elect["status"]["current_term"], 2);
 
     let _ = tx.send(());
     running.handle.await.unwrap().unwrap();

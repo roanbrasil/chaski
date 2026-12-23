@@ -1,20 +1,24 @@
 //! Tamper-evident hash-chained security audit log (`_sys.audit.security`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
+use std::time::Instant;
 
-use chaski_core::{Broker, now_ns};
-use chaski_proto::v1::CloudEventEnvelope;
+use chaski_core::{Broker, BrokerError, now_ns};
+use chaski_log::{FsyncPolicy, StreamConfig};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OnceCell, mpsc, oneshot};
-use tracing::warn;
-use uuid::Uuid;
+use std::sync::OnceLock;
+use tokio::sync::{mpsc, oneshot};
+use tracing::error;
 
 use crate::error::{AuthError, AuthResult};
 
 /// Default bounded queue capacity for the dedicated batched audit writer.
-pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 512;
+pub const DEFAULT_AUDIT_QUEUE_CAPACITY: usize = 256;
 
 /// Default maximum audit entries coalesced into a single durable batch write.
 pub const DEFAULT_AUDIT_MAX_BATCH: usize = 64;
@@ -145,243 +149,210 @@ pub struct AuditVerifyReport {
     pub error: Option<String>,
 }
 
-/// Verifies an ordered slice of [`AuditEntry`] records for hash-chain integrity.
-#[must_use]
-pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditVerifyReport {
-    let mut expected_prev = GENESIS_HASH.to_owned();
+/// Running verification state, so a chain of any length is checked page by page.
+#[derive(Debug)]
+struct ChainCursor {
+    checked: u64,
+    head: String,
+}
 
-    for (expected_seq, entry) in (1u64..).zip(entries.iter()) {
-        if entry.seq != expected_seq {
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(format!(
-                    "sequence gap or reorder: expected {expected_seq}, found {}",
-                    entry.seq
-                )),
-            };
+impl ChainCursor {
+    fn genesis() -> Self {
+        Self {
+            checked: 0,
+            head: GENESIS_HASH.to_owned(),
         }
-        if entry.prev_hash != expected_prev {
-            let reason = format!(
-                "broken prev_hash link at seq {}: expected {expected_prev}, found {}",
-                entry.seq, entry.prev_hash
-            );
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(reason),
-            };
+    }
+
+    fn accept(&mut self, entry: &AuditEntry) -> Result<(), String> {
+        let expected_seq = self.checked + 1;
+        if entry.seq != expected_seq {
+            return Err(format!(
+                "sequence gap or reorder: expected {expected_seq}, found {}",
+                entry.seq
+            ));
+        }
+        if entry.prev_hash != self.head {
+            return Err(format!(
+                "broken prev_hash link at seq {}: expected {}, found {}",
+                entry.seq, self.head, entry.prev_hash
+            ));
         }
         let recomputed = entry.compute_hash();
         if entry.entry_hash != recomputed {
-            return AuditVerifyReport {
-                valid: false,
-                entries_checked: usize::try_from(expected_seq.saturating_sub(1)).unwrap_or(0),
-                head_hash: expected_prev,
-                tampered_at_seq: Some(entry.seq),
-                error: Some(format!(
-                    "hash mismatch at seq {}: expected {recomputed}, found {}",
-                    entry.seq, entry.entry_hash
-                )),
-            };
+            return Err(format!(
+                "hash mismatch at seq {}: expected {recomputed}, found {}",
+                entry.seq, entry.entry_hash
+            ));
         }
-        expected_prev.clone_from(&entry.entry_hash);
+        self.checked = expected_seq;
+        self.head.clone_from(&entry.entry_hash);
+        Ok(())
     }
 
-    AuditVerifyReport {
-        valid: true,
-        entries_checked: entries.len(),
-        head_hash: expected_prev,
-        tampered_at_seq: None,
-        error: None,
+    fn report(self, failure: Option<(u64, String)>) -> AuditVerifyReport {
+        let (tampered_at_seq, error) = failure.unzip();
+        AuditVerifyReport {
+            valid: error.is_none(),
+            entries_checked: usize::try_from(self.checked).unwrap_or(usize::MAX),
+            head_hash: self.head,
+            tampered_at_seq,
+            error,
+        }
     }
+}
+
+/// Verifies an ordered slice of [`AuditEntry`] records for hash-chain integrity.
+#[must_use]
+pub fn verify_audit_chain(entries: &[AuditEntry]) -> AuditVerifyReport {
+    let mut cursor = ChainCursor::genesis();
+    for entry in entries {
+        if let Err(reason) = cursor.accept(entry) {
+            return cursor.report(Some((entry.seq, reason)));
+        }
+    }
+    cursor.report(None)
 }
 
 #[derive(Debug)]
 struct ChainState {
-    initialized: bool,
     next_seq: u64,
     last_hash: String,
 }
 
-struct AuditCommand {
-    actor: String,
-    action: String,
-    namespace: String,
-    resource: String,
-    event_type: String,
-    outcome: String,
-    reason: String,
-    reply: oneshot::Sender<AuthResult<AuditEntry>>,
-}
-
-#[derive(Debug, Default)]
-struct AuditCounters {
-    batches_committed: AtomicU64,
-    entries_committed: AtomicU64,
-    queue_rejected: AtomicU64,
-    write_failures: AtomicU64,
-    mandatory: AtomicBool,
-}
-
-/// Dedicated batched, bounded-queue, hash-chained audit writer (`_sys.audit.security`).
-///
-/// Coalesces concurrent audit writes into ordered durable batches (1 `writev` + 1 `fdatasync`
-/// per batch), confirms each caller individually only after durable batch commit, applies
-/// explicit backpressure when the bounded queue saturates, and re-hydrates from disk after
-/// restarts or interrupted batches.
+/// Appends hash-chained [`AuditEntry`] records to `_sys.audit.security` on [`Broker`].
+#[derive(Debug)]
 pub struct AuditChain {
     broker: Arc<Broker>,
-    queue_capacity: usize,
-    max_batch_size: usize,
-    tx: OnceCell<mpsc::Sender<AuditCommand>>,
-    counters: Arc<AuditCounters>,
+    sender: OnceLock<mpsc::Sender<Request>>,
 }
 
-impl std::fmt::Debug for AuditChain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuditChain")
-            .field("queue_capacity", &self.queue_capacity)
-            .field("max_batch_size", &self.max_batch_size)
-            .field("policy", &self.policy())
-            .finish_non_exhaustive()
+#[derive(Debug)]
+enum Request {
+    Store(Box<Pending>),
+    /// Answered once every earlier entry has been handled.
+    Barrier(oneshot::Sender<()>),
+}
+
+#[derive(Debug)]
+struct Pending {
+    entry: AuditEntry,
+    queued: Instant,
+    /// `None` if nobody waits. Such entries are synced in the background.
+    done: Option<oneshot::Sender<AuthResult<AuditEntry>>>,
+}
+
+const QUEUE: usize = DEFAULT_AUDIT_QUEUE_CAPACITY;
+const BATCH: usize = DEFAULT_AUDIT_MAX_BATCH;
+static BATCHES: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+const PAGE: usize = 500;
+
+static LOCKS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static APPEND_US: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide security audit counters, independent of tenant and transport.
+#[derive(Clone, Copy, Debug)]
+pub struct AuditTiming {
+    /// Number of attempted batches.
+    pub batches: u64,
+    /// Requests refused before saturation.
+    pub refused: u64,
+    /// Entries dequeued by the writer (legacy lock counter).
+    pub locks: u64,
+    /// Elapsed microseconds waiting for the writer.
+    pub wait_us: u64,
+    /// Elapsed microseconds in completed attempts, including queue wait.
+    pub append_us: u64,
+    /// Failed attempts to link or persist an audit record.
+    pub failures: u64,
+}
+
+/// Read independent cumulative counters. In-flight attempts may span two scrapes.
+#[must_use]
+pub fn audit_timing() -> AuditTiming {
+    AuditTiming {
+        batches: BATCHES.load(Relaxed),
+        refused: REFUSED.load(Relaxed),
+        locks: LOCKS.load(Relaxed),
+        wait_us: WAIT_US.load(Relaxed),
+        append_us: APPEND_US.load(Relaxed),
+        failures: ERRORS.load(Relaxed),
     }
+}
+
+fn micros(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
 impl AuditChain {
-    /// Creates an [`AuditChain`] backed by `broker` with environment-configured policy and
-    /// default bounded queue (`512`) and batch (`64`) sizing.
+    /// Creates an [`AuditChain`] backed by `broker`. The first append continues from the last
+    /// entry already stored, so the chain survives restarts.
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
-        let queue_capacity = std::env::var("CHASKI_AUDIT_QUEUE_CAPACITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(DEFAULT_AUDIT_QUEUE_CAPACITY);
-        let max_batch_size = std::env::var("CHASKI_AUDIT_MAX_BATCH")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(DEFAULT_AUDIT_MAX_BATCH);
-        Self::with_config(
-            broker,
-            queue_capacity,
-            max_batch_size,
-            AuditPolicy::from_env(),
-        )
-    }
-
-    /// Creates an [`AuditChain`] with explicit queue capacity, max batch size, and [`AuditPolicy`].
-    #[must_use]
-    pub fn with_config(
-        broker: Arc<Broker>,
-        queue_capacity: usize,
-        max_batch_size: usize,
-        policy: AuditPolicy,
-    ) -> Self {
-        let counters = Arc::new(AuditCounters::default());
-        counters
-            .mandatory
-            .store(policy == AuditPolicy::Mandatory, Ordering::Release);
         Self {
             broker,
-            queue_capacity: queue_capacity.max(1),
-            max_batch_size: max_batch_size.max(1),
-            tx: OnceCell::new(),
-            counters,
+            sender: OnceLock::new(),
         }
     }
 
-    /// Returns the active [`AuditPolicy`].
-    #[must_use]
-    pub fn policy(&self) -> AuditPolicy {
-        if self.counters.mandatory.load(Ordering::Acquire) {
-            AuditPolicy::Mandatory
-        } else {
-            AuditPolicy::BestEffort
-        }
-    }
-
-    /// Updates the runtime [`AuditPolicy`] (`BestEffort` vs `Mandatory`).
-    pub fn set_policy(&self, policy: AuditPolicy) {
-        self.counters
-            .mandatory
-            .store(policy == AuditPolicy::Mandatory, Ordering::Release);
-    }
-
-    /// Returns a snapshot of batched audit writer metrics.
-    #[must_use]
-    pub fn stats(&self) -> AuditStats {
-        AuditStats {
-            policy: self.policy(),
-            queue_capacity: self.queue_capacity,
-            max_batch_size: self.max_batch_size,
-            batches_committed: self.counters.batches_committed.load(Ordering::Relaxed),
-            entries_committed: self.counters.entries_committed.load(Ordering::Relaxed),
-            queue_rejected: self.counters.queue_rejected.load(Ordering::Relaxed),
-            write_failures: self.counters.write_failures.load(Ordering::Relaxed),
-        }
-    }
-
-    async fn sender(&self) -> &mpsc::Sender<AuditCommand> {
-        self.tx
-            .get_or_init(|| async {
-                let (tx, rx) = mpsc::channel(self.queue_capacity);
-                let broker = Arc::downgrade(&self.broker);
-                let counters = Arc::clone(&self.counters);
-                let max_batch = self.max_batch_size;
-                tokio::spawn(run_audit_writer(broker, rx, max_batch, counters));
-                tx
-            })
+    async fn end_sequence(&self) -> AuthResult<u64> {
+        match self
+            .broker
+            .end_offsets("default", SECURITY_AUDIT_STREAM)
             .await
-    }
-
-    /// Appends a new hash-chained entry via the dedicated batched writer, returning an error
-    /// if the bounded queue is full (backpressure) or durable batch persistence fails.
-    ///
-    /// Callers receive confirmation individually only after the batch is durably flushed.
-    ///
-    /// # Errors
-    /// Returns [`AuthError::AuditUnavailable`] on queue saturation or durable write failure.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn try_append(
-        &self,
-        actor: &str,
-        action: &str,
-        namespace: &str,
-        resource: &str,
-        event_type: &str,
-        outcome: &str,
-        reason: &str,
-    ) -> AuthResult<AuditEntry> {
-        let tx = self.sender().await;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let cmd = AuditCommand {
-            actor: actor.to_owned(),
-            action: action.to_owned(),
-            namespace: namespace.to_owned(),
-            resource: resource.to_owned(),
-            event_type: event_type.to_owned(),
-            outcome: outcome.to_owned(),
-            reason: reason.to_owned(),
-            reply: reply_tx,
-        };
-        if tx.try_send(cmd).is_err() {
-            self.counters.queue_rejected.fetch_add(1, Ordering::Relaxed);
-            return Err(AuthError::AuditUnavailable(
-                "audit writer queue saturated (backpressure)".to_owned(),
-            ));
+        {
+            Ok(ends) => Ok(ends.values().copied().max().unwrap_or_default()),
+            Err(BrokerError::StreamNotFound { .. }) => Ok(0),
+            Err(err) => Err(err.into()),
         }
-        reply_rx.await.map_err(|_| {
-            AuthError::AuditUnavailable("dedicated audit writer stopped unexpectedly".to_owned())
-        })?
     }
 
-    /// Appends a new hash-chained entry to `_sys.audit.security` (best-effort wrapper).
+    async fn read_page(&self, from: u64, limit: usize) -> AuthResult<Vec<(u64, AuditEntry)>> {
+        let mut page = self
+            .broker
+            .read_events("default", SECURITY_AUDIT_STREAM, from, limit)
+            .await?;
+        // History is timestamp ordered. The single audit partition is ordered by offset,
+        // even when the host clock steps backwards.
+        page.sort_unstable_by_key(|d| d.sequence);
+        page.into_iter()
+            .filter_map(|d| d.event.map(|env| (d.sequence, env)))
+            .map(|(seq, env)| Ok((seq, serde_json::from_slice(&env.payload)?)))
+            .collect()
+    }
+
+    async fn recover_tip(&self) -> AuthResult<ChainState> {
+        let end = self.end_sequence().await?;
+        if end > 0 {
+            let last = self.read_page(end, 1).await?.pop().ok_or_else(|| {
+                AuthError::Storage(format!("audit entry at offset {end} is unreadable"))
+            })?;
+            if last.1.seq != end || last.1.compute_hash() != last.1.entry_hash {
+                return Err(AuthError::Storage("invalid audit tip".into()));
+            }
+            return Ok(ChainState {
+                next_seq: last.1.seq + 1,
+                last_hash: last.1.entry_hash,
+            });
+        }
+        let mut cfg = StreamConfig::new("default", SECURITY_AUDIT_STREAM);
+        cfg.schemaless = true;
+        match self.broker.create_stream_replicated(cfg).await {
+            Ok(_) | Err(BrokerError::StreamAlreadyExists { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
+        Ok(ChainState {
+            next_seq: 1,
+            last_hash: GENESIS_HASH.to_owned(),
+        })
+    }
+
+    /// Appends a new hash-chained entry to `_sys.audit.security`.
+    ///
+    /// Sequence zero indicates a failed or refused attempt. The chain only advances once the entry is stored. Entries are written in chain order.
     #[allow(clippy::too_many_arguments)]
     pub async fn append(
         &self,
@@ -393,42 +364,205 @@ impl AuditChain {
         outcome: &str,
         reason: &str,
     ) -> AuditEntry {
-        match self
-            .try_append(
-                actor, action, namespace, resource, event_type, outcome, reason,
-            )
-            .await
+        self.append_checked(
+            actor, action, namespace, resource, event_type, outcome, reason, true,
+        )
+        .await
+        .0
+    }
+
+    /// Appends an entry. With `wait`, returns after it is on disk. Without, returns once it is
+    /// queued, and the result only tells whether the queue took it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_checked(
+        &self,
+        actor: &str,
+        action: &str,
+        namespace: &str,
+        resource: &str,
+        event_type: &str,
+        outcome: &str,
+        reason: &str,
+        wait: bool,
+    ) -> (AuditEntry, AuthResult<()>) {
+        let entry = AuditEntry {
+            seq: 0,
+            timestamp_ns: now_ns(),
+            actor: actor.to_owned(),
+            action: action.to_owned(),
+            namespace: namespace.to_owned(),
+            resource: resource.to_owned(),
+            event_type: event_type.to_owned(),
+            outcome: outcome.to_owned(),
+            reason: reason.to_owned(),
+            prev_hash: String::new(),
+            entry_hash: String::new(),
+        };
+        let started = Instant::now();
+        let sender = self.sender.get_or_init(|| {
+            let (tx, rx) = mpsc::channel(QUEUE);
+            tokio::spawn(Self::write_loop(Arc::downgrade(&self.broker), rx));
+            tx
+        });
+        let (done, rx) = oneshot::channel();
+        let done = wait.then_some(done);
+        let size = actor.len()
+            + action.len()
+            + namespace.len()
+            + resource.len()
+            + event_type.len()
+            + outcome.len()
+            + reason.len();
+        // Reserve headroom for simultaneous producers. Never park a second queue of senders.
+        let failure = if size > 65_536
+            || sender.capacity() <= QUEUE / 8
+            || sender
+                .try_send(Request::Store(Box::new(Pending {
+                    entry: entry.clone(),
+                    queued: started,
+                    done,
+                })))
+                .is_err()
         {
-            Ok(entry) => entry,
-            Err(err) => {
-                warn!(error = %err, "failed to persist _sys.audit.security entry");
-                AuditEntry {
-                    seq: 0,
-                    timestamp_ns: now_ns(),
-                    actor: actor.to_owned(),
-                    action: action.to_owned(),
-                    namespace: namespace.to_owned(),
-                    resource: resource.to_owned(),
-                    event_type: event_type.to_owned(),
-                    outcome: outcome.to_owned(),
-                    reason: reason.to_owned(),
-                    prev_hash: GENESIS_HASH.to_owned(),
-                    entry_hash: String::new(),
+            REFUSED.fetch_add(1, Relaxed);
+            None
+        } else if !wait {
+            return (entry, Ok(()));
+        } else {
+            match rx.await {
+                Ok(Ok(stored)) => return (stored, Ok(())),
+                Ok(Err(error)) => Some(error),
+                Err(_) => None,
+            }
+        };
+        ERRORS.fetch_add(1, Relaxed);
+        APPEND_US.fetch_add(micros(started), Relaxed);
+        (
+            entry,
+            Err(failure.unwrap_or_else(|| AuthError::Storage("security audit unavailable".into()))),
+        )
+    }
+
+    async fn write_loop(broker: std::sync::Weak<Broker>, mut rx: mpsc::Receiver<Request>) {
+        let mut state = None;
+        let mut requests = Vec::with_capacity(BATCH);
+        let mut batch = Vec::with_capacity(BATCH);
+        // Dropped, and so answered, after the entries queued before them.
+        let mut barriers = Vec::new();
+        while rx.recv_many(&mut requests, BATCH).await > 0 {
+            for request in requests.drain(..) {
+                match request {
+                    Request::Store(pending) => batch.push(*pending),
+                    Request::Barrier(done) => barriers.push(done),
                 }
+            }
+            if batch.is_empty() {
+                barriers.clear();
+                continue;
+            }
+            let Some(node) = broker.upgrade() else { break };
+            for request in &batch {
+                WAIT_US.fetch_add(micros(request.queued), Relaxed);
+            }
+            LOCKS.fetch_add(batch.len() as u64, Relaxed);
+            BATCHES.fetch_add(1, Relaxed);
+            // Forget the speculative tip on every error, including ambiguous disk outcomes.
+            match Self::new(node).store_batch(state.take(), &mut batch).await {
+                Ok(tip) => state = Some(tip),
+                Err(err) => {
+                    error!(error=%err,"security audit batch failed");
+                    let capacity = match &err {
+                        AuthError::Broker(chaski_core::BrokerError::Log(source)) => {
+                            source.capacity()
+                        }
+                        _ => None,
+                    };
+                    for request in batch.drain(..) {
+                        let cause = capacity.map_or_else(
+                            || AuthError::Storage("security audit unavailable".into()),
+                            AuthError::AuditCapacity,
+                        );
+                        if let Some(done) = request.done {
+                            let _ = done.send(Err(cause));
+                        } else {
+                            ERRORS.fetch_add(1, Relaxed);
+                        }
+                    }
+                    barriers.clear();
+                    continue;
+                }
+            }
+            for request in batch.drain(..) {
+                APPEND_US.fetch_add(micros(request.queued), Relaxed);
+                if let Some(done) = request.done {
+                    let _ = done.send(Ok(request.entry));
+                }
+            }
+            barriers.clear();
+        }
+    }
+
+    async fn store_batch(
+        &self,
+        state: Option<ChainState>,
+        batch: &mut [Pending],
+    ) -> AuthResult<ChainState> {
+        // Another member may have extended the chain while this node was not the leader.
+        self.broker.ready_leader().await?;
+        let state = match state {
+            Some(tip) if self.broker.raft().is_some() => {
+                (self.end_sequence().await? + 1 == tip.next_seq).then_some(tip)
+            }
+            state => state,
+        };
+        let mut tip = match state {
+            Some(tip) => tip,
+            None => self.recover_tip().await?,
+        };
+        let policy = if batch.iter().any(|request| request.done.is_some()) {
+            FsyncPolicy::Always
+        } else {
+            FsyncPolicy::default()
+        };
+        let mut records = Vec::with_capacity(batch.len());
+        for request in batch {
+            let entry = &mut request.entry;
+            entry.seq = tip.next_seq;
+            entry.prev_hash.clone_from(&tip.last_hash);
+            entry.entry_hash = entry.compute_hash();
+            records.push((entry.actor.clone(), serde_json::to_vec(entry)?));
+            tip.next_seq += 1;
+            tip.last_hash.clone_from(&entry.entry_hash);
+        }
+        self.broker.append_security_audit(records, policy).await?;
+        Ok(tip)
+    }
+
+    /// Waits until every entry queued so far has been handled.
+    pub async fn drain(&self) {
+        if let Some(sender) = self.sender.get() {
+            let (done, handled) = oneshot::channel();
+            if sender.send(Request::Barrier(done)).await.is_ok() {
+                // The writer answers by dropping the sender.
+                let _ = handled.await;
             }
         }
     }
 
-    /// Reads up to `limit` audit entries from `_sys.audit.security`.
+    /// Reads the most recent `limit` audit entries (at most 500), oldest first.
     ///
     /// # Errors
     /// Returns [`AuthError::Broker`] or [`AuthError::Json`].
     pub async fn read_entries(&self, limit: usize) -> AuthResult<Vec<AuditEntry>> {
-        let mut all = read_all_entries_from_broker(&self.broker).await?;
-        if all.len() > limit {
-            all.truncate(limit);
+        self.drain().await;
+        let end = self.end_sequence().await?;
+        if end == 0 {
+            return Ok(Vec::new());
         }
-        Ok(all)
+        let limit = limit.clamp(1, PAGE);
+        let from = end.saturating_sub(limit as u64) + 1;
+        let page = self.read_page(from, limit).await?;
+        Ok(page.into_iter().map(|(_, entry)| entry).collect())
     }
 
     /// Reads and cryptographically verifies the entire `_sys.audit.security` chain.
@@ -436,338 +570,28 @@ impl AuditChain {
     /// # Errors
     /// Returns [`AuthError::AuditTampered`] if verification fails, or storage errors.
     pub async fn verify_stored_chain(&self) -> AuthResult<AuditVerifyReport> {
-        let entries = read_all_entries_from_broker(&self.broker).await?;
-        let report = verify_audit_chain(&entries);
-        if !report.valid {
-            return Err(AuthError::AuditTampered {
-                sequence: report.tampered_at_seq.unwrap_or(0),
-                reason: report.error.unwrap_or_else(|| "unknown tamper".to_owned()),
-            });
-        }
-        Ok(report)
-    }
-}
-
-async fn read_all_entries_from_broker(broker: &Broker) -> AuthResult<Vec<AuditEntry>> {
-    const PAGE: usize = 500;
-    let mut from_seq = 1u64;
-    let mut out: Vec<(u64, AuditEntry)> = Vec::new();
-    loop {
-        let deliveries = match broker
-            .read_events("default", SECURITY_AUDIT_STREAM, from_seq, PAGE)
-            .await
-        {
-            Ok(d) => d,
-            Err(chaski_core::BrokerError::StreamNotFound { .. }) => break,
-            Err(err) => return Err(AuthError::Broker(err)),
-        };
-        if deliveries.is_empty() {
-            break;
-        }
-        let mut max_stream_seq = from_seq;
-        for d in deliveries {
-            if d.sequence > max_stream_seq {
-                max_stream_seq = d.sequence;
-            }
-            if let Some(env) = d.event {
-                let entry: AuditEntry = serde_json::from_slice(&env.payload)?;
-                out.push((d.sequence, entry));
-            }
-        }
-        // Advance past the highest log offset seen (never stop early on byte-limited short pages).
-        from_seq = max_stream_seq.saturating_add(1);
-    }
-    // Preserve physical log offset order so sequence tampering/reordering is caught by verify_audit_chain.
-    out.sort_by_key(|(offset, _)| *offset);
-    Ok(out.into_iter().map(|(_, entry)| entry).collect())
-}
-
-#[allow(clippy::too_many_lines)]
-async fn run_audit_writer(
-    broker_weak: Weak<Broker>,
-    mut rx: mpsc::Receiver<AuditCommand>,
-    max_batch: usize,
-    counters: Arc<AuditCounters>,
-) {
-    let mut state = ChainState {
-        initialized: false,
-        next_seq: 1,
-        last_hash: GENESIS_HASH.to_owned(),
-    };
-
-    while let Some(first) = rx.recv().await {
-        let Some(broker) = broker_weak.upgrade() else {
-            let _ = first.reply.send(Err(AuthError::AuditUnavailable(
-                "broker shutting down".to_owned(),
-            )));
-            break;
-        };
-        let mut batch = Vec::with_capacity(max_batch.min(64));
-        batch.push(first);
-        while batch.len() < max_batch {
-            match rx.try_recv() {
-                Ok(next) => batch.push(next),
-                Err(_) => break,
-            }
-        }
-
-        // Hydrate tip from disk on first write or after any interrupted/failed batch.
-        if !state.initialized {
-            match read_all_entries_from_broker(&broker).await {
-                Ok(existing) => {
-                    if let Some(last) = existing.last() {
-                        state.next_seq = last.seq.saturating_add(1);
-                        state.last_hash.clone_from(&last.entry_hash);
-                    } else {
-                        state.next_seq = 1;
-                        GENESIS_HASH.clone_into(&mut state.last_hash);
-                    }
-                    state.initialized = true;
-                }
-                Err(err) => {
-                    counters.write_failures.fetch_add(1, Ordering::Relaxed);
-                    let msg = format!("failed to hydrate audit chain from disk: {err}");
-                    for cmd in batch {
-                        let _ = cmd
-                            .reply
-                            .send(Err(AuthError::AuditUnavailable(msg.clone())));
-                    }
-                    continue;
-                }
-            }
-        }
-
-        // Build hash-chained entries in strict FIFO order without mutating `state` until commit succeeds.
-        let mut next_seq = state.next_seq;
-        let mut prev_hash = state.last_hash.clone();
-        let mut entries = Vec::with_capacity(batch.len());
-        let mut envelopes = Vec::with_capacity(batch.len());
-
-        for cmd in &batch {
-            let mut entry = AuditEntry {
-                seq: next_seq,
-                timestamp_ns: now_ns(),
-                actor: cmd.actor.clone(),
-                action: cmd.action.clone(),
-                namespace: cmd.namespace.clone(),
-                resource: cmd.resource.clone(),
-                event_type: cmd.event_type.clone(),
-                outcome: cmd.outcome.clone(),
-                reason: cmd.reason.clone(),
-                prev_hash: prev_hash.clone(),
-                entry_hash: String::new(),
+        self.drain().await;
+        let end = self.end_sequence().await?;
+        let mut cursor = ChainCursor::genesis();
+        let mut from = 1;
+        while from <= end {
+            let page = self.read_page(from, PAGE).await?;
+            let Some((last, _)) = page.last() else {
+                return Err(AuthError::AuditTampered {
+                    sequence: cursor.checked + 1,
+                    reason: format!("entries from offset {from} to {end} are missing"),
+                });
             };
-            entry.entry_hash = entry.compute_hash();
-            prev_hash.clone_from(&entry.entry_hash);
-            next_seq = next_seq.saturating_add(1);
-
-            let payload = serde_json::to_vec(&entry).unwrap_or_default();
-            envelopes.push(CloudEventEnvelope {
-                id: Uuid::now_v7().to_string(),
-                source: "chaski://auth/audit".to_owned(),
-                specversion: "1.0".to_owned(),
-                event_type: "chaski.audit.security".to_owned(),
-                datacontenttype: "application/json".to_owned(),
-                payload: payload.into(),
-                partition_key: "audit-chain".to_owned(),
-                sender: cmd.actor.clone(),
-                ..CloudEventEnvelope::default()
-            });
-            entries.push(entry);
-        }
-
-        // Single durable writev + fdatasync for the entire batch.
-        match broker
-            .append_audit_batch("default", SECURITY_AUDIT_STREAM, envelopes)
-            .await
-        {
-            Ok(_) => {
-                state.next_seq = next_seq;
-                state.last_hash = prev_hash;
-                counters.batches_committed.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .entries_committed
-                    .fetch_add(entries.len() as u64, Ordering::Relaxed);
-                // Individual confirmation ONLY after durable batch persistence.
-                for (cmd, entry) in batch.into_iter().zip(entries) {
-                    let _ = cmd.reply.send(Ok(entry));
-                }
-            }
-            Err(err) => {
-                // Interrupted batch recovery: force re-hydration from disk on next batch.
-                state.initialized = false;
-                counters.write_failures.fetch_add(1, Ordering::Relaxed);
-                let msg = format!("durable audit batch write failed: {err}");
-                warn!(error = %err, batch_size = batch.len(), "audit batch commit failed");
-                for cmd in batch {
-                    let _ = cmd
-                        .reply
-                        .send(Err(AuthError::AuditUnavailable(msg.clone())));
-                }
+            from = last + 1;
+            for (_, entry) in &page {
+                cursor
+                    .accept(entry)
+                    .map_err(|reason| AuthError::AuditTampered {
+                        sequence: entry.seq,
+                        reason,
+                    })?;
             }
         }
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-mod tests {
-    use super::*;
-    use chaski_core::Broker;
-    use tempfile::tempdir;
-
-    #[tokio::test]
-    async fn batched_audit_writer_preserves_order_and_coalesces_concurrent_writes() {
-        let dir = tempdir().expect("tempdir");
-        let broker = Broker::open(dir.path()).expect("open broker");
-        let audit = Arc::new(AuditChain::with_config(
-            broker,
-            256,
-            64,
-            AuditPolicy::Mandatory,
-        ));
-
-        let mut handles = Vec::new();
-        for i in 0..80 {
-            let a = Arc::clone(&audit);
-            handles.push(tokio::spawn(async move {
-                a.try_append(
-                    &format!("agent:w-{i}"),
-                    "publish",
-                    "default",
-                    "orders",
-                    "order.created",
-                    "allow",
-                    "concurrent test",
-                )
-                .await
-            }));
-        }
-
-        let mut seqs = Vec::new();
-        for h in handles {
-            let entry = h.await.expect("join").expect("audit commit");
-            seqs.push(entry.seq);
-        }
-        seqs.sort_unstable();
-        assert_eq!(seqs, (1..=80).collect::<Vec<u64>>());
-
-        let report = audit.verify_stored_chain().await.expect("verify chain");
-        assert!(report.valid);
-        assert_eq!(report.entries_checked, 80);
-
-        let stats = audit.stats();
-        assert_eq!(stats.entries_committed, 80);
-        assert!(
-            stats.batches_committed < 80,
-            "expected coalescing into fewer batches than entries, got {}",
-            stats.batches_committed
-        );
-    }
-
-    #[tokio::test]
-    async fn bounded_audit_queue_applies_backpressure_under_saturation() {
-        let dir = tempdir().expect("tempdir");
-        let broker = Broker::open(dir.path()).expect("open broker");
-        // Tiny queue capacity of 1 with 32 simultaneous callers triggers deterministic backpressure.
-        let audit = Arc::new(AuditChain::with_config(
-            broker,
-            1,
-            1,
-            AuditPolicy::Mandatory,
-        ));
-
-        let mut handles = Vec::new();
-        for i in 0..32 {
-            let a = Arc::clone(&audit);
-            handles.push(tokio::spawn(async move {
-                a.try_append(
-                    &format!("agent:burst-{i}"),
-                    "publish",
-                    "default",
-                    "orders",
-                    "order.created",
-                    "allow",
-                    "burst",
-                )
-                .await
-            }));
-        }
-        let mut ok_count = 0usize;
-        let mut rejected_count = 0usize;
-        for h in handles {
-            match h.await.expect("join") {
-                Ok(_) => ok_count += 1,
-                Err(AuthError::AuditUnavailable(_)) => rejected_count += 1,
-                Err(other) => panic!("unexpected error: {other}"),
-            }
-        }
-        assert!(ok_count >= 1);
-        assert!(rejected_count >= 1, "expected backpressure rejections");
-        assert_eq!(audit.stats().queue_rejected, rejected_count as u64);
-
-        // Chain on disk must remain 100% valid despite rejected burst entries.
-        let report = audit.verify_stored_chain().await.expect("verify chain");
-        assert!(report.valid);
-        assert_eq!(report.entries_checked, ok_count);
-    }
-
-    #[tokio::test]
-    async fn large_audit_chain_past_500_entries_verifies_after_restart() {
-        let dir = tempdir().expect("tempdir");
-        let big_reason = "r".repeat(3000);
-        {
-            let broker = Broker::open(dir.path()).expect("open broker 1");
-            let audit = Arc::new(AuditChain::with_config(
-                broker,
-                1024,
-                64,
-                AuditPolicy::Mandatory,
-            ));
-            let mut handles = Vec::new();
-            for i in 0..520 {
-                let a = Arc::clone(&audit);
-                let reason = format!("{big_reason}-{i}");
-                handles.push(tokio::spawn(async move {
-                    a.try_append(
-                        "agent:large",
-                        "publish",
-                        "default",
-                        "orders",
-                        "order.created",
-                        "allow",
-                        &reason,
-                    )
-                    .await
-                }));
-            }
-            for h in handles {
-                h.await.expect("join").expect("audit commit");
-            }
-        }
-        // Reopen on same directory and verify all 520 large entries across byte-limited pages
-        {
-            let broker = Broker::open(dir.path()).expect("open broker 2");
-            let audit = AuditChain::with_config(broker, 256, 64, AuditPolicy::Mandatory);
-            let report = audit.verify_stored_chain().await.expect("verify 520");
-            assert!(report.valid);
-            assert_eq!(report.entries_checked, 520);
-            let next = audit
-                .try_append(
-                    "agent:large",
-                    "publish",
-                    "default",
-                    "orders",
-                    "order.created",
-                    "allow",
-                    "post-restart",
-                )
-                .await
-                .expect("post-restart append");
-            assert_eq!(next.seq, 521);
-            let report2 = audit.verify_stored_chain().await.expect("verify 521");
-            assert!(report2.valid);
-            assert_eq!(report2.entries_checked, 521);
-        }
+        Ok(cursor.report(None))
     }
 }

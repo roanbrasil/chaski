@@ -5,14 +5,20 @@
 //! - PII Master KEK & per-subject wrapped DEKs / crypto-shredded tombstones
 //! - Policy-as-Code Tool Sandbox policies
 //! - SSRF Egress Firewall & Data-Plane Guardrail policies
+//! - API keys (salted hashes only), ACL rules and the enforcement flag
+//!
+//! The database holds key material, so the file is readable by its owner only.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::replicated::ReplicatedStore;
 
 const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("security_kv");
 
@@ -20,6 +26,7 @@ const SECURITY_KV: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("secu
 pub struct SecurityStore {
     db: Arc<Database>,
     fail_writes: AtomicBool,
+    replication: OnceLock<Arc<ReplicatedStore>>,
 }
 
 impl std::fmt::Debug for SecurityStore {
@@ -37,6 +44,7 @@ impl SecurityStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        restrict_to_owner(path)?;
         let db = Database::create(path).map_err(|e| e.to_string())?;
         let write_txn = db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -48,13 +56,125 @@ impl SecurityStore {
         Ok(Self {
             db: Arc::new(db),
             fail_writes: AtomicBool::new(false),
+            replication: OnceLock::new(),
         })
     }
 
-    /// Injects simulated storage write failures for chaos/fault-injection testing.
+    /// Makes every write fail, so tests can check what callers do when storage is broken.
     #[doc(hidden)]
     pub fn set_fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::Release);
+    }
+
+    /// Sends changes of the replicated sections through a cluster from now on.
+    pub(crate) fn replicate_through(&self, cluster: Arc<ReplicatedStore>) {
+        let _ = self.replication.set(cluster);
+    }
+
+    pub(crate) fn replication(&self) -> Option<&Arc<ReplicatedStore>> {
+        self.replication.get()
+    }
+
+    /// Writes several values in one transaction.
+    pub(crate) fn write_all(&self, values: &[(&str, &[u8])]) -> Result<(), String> {
+        let write_txn = self.begin_write()?;
+        {
+            let mut table = write_txn
+                .open_table(SECURITY_KV)
+                .map_err(|e| e.to_string())?;
+            for (key, value) in values {
+                table.insert(*key, *value).map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())
+    }
+
+    fn begin_write(&self) -> Result<redb::WriteTransaction, String> {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return Err("simulated storage write failure".to_owned());
+        }
+        self.db.begin_write().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn keys(&self) -> Result<Vec<String>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = read_txn
+            .open_table(SECURITY_KV)
+            .map_err(|e| e.to_string())?;
+        let entries = table.iter().map_err(|e| e.to_string())?;
+        entries
+            .map(|entry| {
+                entry
+                    .map(|(key, _)| key.value().to_owned())
+                    .map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+
+    /// Reads a JSON-encoded value by `key`, keeping "absent" and "unreadable" apart so that
+    /// callers can refuse to start instead of silently falling back to permissive defaults.
+    ///
+    /// # Errors
+    /// Returns an error if the read fails or the stored value cannot be decoded.
+    pub fn load<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
+        chaski_core::RegistryStore::read(self, key)?.map_or(Ok(None), |bytes| {
+            serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("cannot decode '{key}': {e}"))
+        })
+    }
+
+    /// Reads every value whose key starts with `prefix`, keyed by the rest of the key.
+    ///
+    /// # Errors
+    /// Returns an error if the read fails or a stored value cannot be decoded.
+    pub fn load_prefix<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+    ) -> Result<HashMap<String, T>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = read_txn
+            .open_table(SECURITY_KV)
+            .map_err(|e| e.to_string())?;
+        let mut found = HashMap::new();
+        for entry in table.range(prefix..).map_err(|e| e.to_string())? {
+            let (key, value) = entry.map_err(|e| e.to_string())?;
+            let Some(name) = key.value().strip_prefix(prefix) else {
+                break;
+            };
+            let value = serde_json::from_slice(value.value())
+                .map_err(|e| format!("cannot decode '{}': {e}", key.value()))?;
+            found.insert(name.to_owned(), value);
+        }
+        Ok(found)
+    }
+
+    /// Writes one value per entry under `prefix` and deletes `removed`, in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error if serialization or the `redb` write transaction fails.
+    pub fn put_prefix_and_remove<T: Serialize>(
+        &self,
+        prefix: &str,
+        values: &HashMap<String, T>,
+        removed: &[&str],
+    ) -> Result<(), String> {
+        let write_txn = self.begin_write()?;
+        {
+            let mut table = write_txn
+                .open_table(SECURITY_KV)
+                .map_err(|e| e.to_string())?;
+            for (name, value) in values {
+                let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+                table
+                    .insert(format!("{prefix}{name}").as_str(), bytes.as_slice())
+                    .map_err(|e| e.to_string())?;
+            }
+            for key in removed {
+                table.remove(*key).map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())
     }
 
     /// Reads a JSON-encoded value by `key`.
@@ -71,20 +191,59 @@ impl SecurityStore {
     /// # Errors
     /// Returns an error if serialization or the `redb` write transaction fails.
     pub fn put_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
-        if self.fail_writes.load(Ordering::Acquire) {
-            return Err("simulated storage write failure".to_owned());
-        }
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let write_txn = self.db.begin_write().map_err(|e| e.to_string())?;
+        chaski_core::RegistryStore::write(self, key, &bytes)
+    }
+}
+
+impl chaski_core::RegistryStore for SecurityStore {
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = read_txn
+            .open_table(SECURITY_KV)
+            .map_err(|e| e.to_string())?;
+        let value = table.get(key).map_err(|e| e.to_string())?;
+        Ok(value.map(|v| v.value().to_vec()))
+    }
+
+    fn write(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        let write_txn = self.begin_write()?;
         {
             let mut table = write_txn
                 .open_table(SECURITY_KV)
                 .map_err(|e| e.to_string())?;
-            table
-                .insert(key, bytes.as_slice())
-                .map_err(|e| e.to_string())?;
+            table.insert(key, value).map_err(|e| e.to_string())?;
         }
-        write_txn.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        write_txn.commit().map_err(|e| e.to_string())
     }
+}
+
+/// Creates `path` with mode `0600` when missing and tightens an existing file.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mode = file
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn restrict_to_owner(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
