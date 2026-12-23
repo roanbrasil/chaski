@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agents whose ID contains a slash, such as a SPIFFE ID, can receive tasks.
 - A task cannot start below a canceled one.
 - The Helm chart can be upgraded with `--reuse-values` from versions without `metaCacheMib` and `startupProbe`.
+- In quorum mode, a record no longer uses up a delivery attempt, or reaches the dead-letter stream, before a consumer received it. This needs one more replicated write per delivery, which lowers the delivery rate of a consumer group.
 - A task that ends frees its agent's slot and sends one final A2A event, whether it completes, fails, is refused, is canceled or misses its deadline.
 - Canceling a task cancels the tasks below it first. If the broker dies halfway, the task stays open and can be canceled again.
 

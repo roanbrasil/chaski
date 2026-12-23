@@ -1383,9 +1383,15 @@ impl Broker {
         }
     }
 
-    async fn delivery_guard(&self, group: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    async fn delivery_guard(
+        &self,
+        id: &StreamId,
+        group: &str,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.raft()?;
-        Some(self.delivery_locks[publish_slot(group)].lock().await)
+        // Groups of the same name on other streams have nothing to wait for.
+        let slot = publish_slot(&format!("{id}\0{group}"));
+        Some(self.delivery_locks[slot].lock().await)
     }
 
     // A zero deadline reserves a cursor position and records the number of
@@ -1505,7 +1511,7 @@ impl Broker {
                         continue;
                     };
                     if item.visible_at_ns != 0 && item.attempt >= opts.max_deliveries {
-                        let _guard = self.delivery_guard(&group).await;
+                        let _guard = self.delivery_guard(&id, &group).await;
                         // An ACK may have committed while we waited for the guard.
                         if self.raft().is_some()
                             && !self
@@ -1529,7 +1535,7 @@ impl Broker {
                     if tx.capacity() == 0 && tx.reserve().await.is_err() {
                         return;
                     }
-                    let _guard = self.delivery_guard(&group).await;
+                    let _guard = self.delivery_guard(&id, &group).await;
                     if let Ok(env) = stored_record_to_envelope(rec) {
                         let old = item.clone();
                         item.delivery_id = Uuid::now_v7().to_string();
@@ -1631,7 +1637,7 @@ impl Broker {
                         if tx.capacity() == 0 && tx.reserve().await.is_err() {
                             return;
                         }
-                        let _guard = self.delivery_guard(&group).await;
+                        let _guard = self.delivery_guard(&id, &group).await;
                         let lease = InFlightRecord {
                             delivery_id: Uuid::now_v7().to_string(),
                             partition: p,
@@ -1683,9 +1689,9 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
-        let _guard = self.delivery_guard(group).await;
-        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        let _guard = self.delivery_guard(&id, group).await;
+        self.ready_leader().await?;
         let receipt_at_ns = self.audit_acks.load(Ordering::Acquire).then(now_ns);
         let removed = self
             .group_ack(&id, group, delivery_id, receipt_at_ns)
@@ -1746,9 +1752,9 @@ impl Broker {
         reason: &str,
         retry_delay_ms: u64,
     ) -> BrokerResult<NackOutcome> {
-        let _guard = self.delivery_guard(group).await;
-        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        let _guard = self.delivery_guard(&id, group).await;
+        self.ready_leader().await?;
         let meta = self
             .meta
             .get_stream(&id)?
