@@ -308,8 +308,10 @@ impl RbacEngine {
             });
         }
 
-        if matches!(req.action, Action::Publish | Action::DeleteStream)
-            && is_task_stream(req.stream)
+        if matches!(
+            req.action,
+            Action::Publish | Action::CreateStream | Action::DeleteStream
+        ) && is_task_stream(req.stream)
             && !principal.is_global_admin()
         {
             return Err(AuthError::Forbidden(format!(
