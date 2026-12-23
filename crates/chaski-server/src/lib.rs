@@ -206,13 +206,17 @@ where
     let credential = security_profile::credential(&config)?;
     let cluster_shared_secret = cluster.shared_secret.clone();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
-    // The registry exists before the broker: in a cluster its handler must be registered before
-    // the node recovers, so that entries replayed at startup reach it.
-    std::fs::create_dir_all(&config.data_dir)?;
-    let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let schema_control = schema_replication::SchemaControl::new(Arc::clone(&schema_registry));
-    let schema_writer =
-        schema_replication::SchemaWriter::new(Arc::clone(&schema_registry), schema_control.clone());
+    // In a cluster the registry exists before the broker: its handler must be registered before
+    // the node recovers, so that entries replayed at startup reach it. Elsewhere it opens after
+    // the broker, because split storage requires the directories to be empty until then.
+    let early_schemas = if replicate {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        Some((registry, control))
+    } else {
+        None
+    };
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -228,10 +232,12 @@ where
             cluster.node_id,
             cluster.peers.keys().copied().collect(),
             transport.clone(),
-            vec![(schema_replication::PREFIX.to_owned(), schema_control)],
+            early_schemas
+                .iter()
+                .map(|(_, control)| (schema_replication::PREFIX.to_owned(), control.clone() as _))
+                .collect(),
         )
         .await?;
-        schema_writer.attach(Arc::clone(&broker));
         (broker, Some((node, Some(transport))))
     } else {
         (
@@ -240,6 +246,18 @@ where
         )
     };
     configure_ingress(&broker, replicate)?;
+    let (schema_registry, schema_control) = if let Some(pair) = early_schemas {
+        pair
+    } else {
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        (registry, control)
+    };
+    let schema_writer =
+        schema_replication::SchemaWriter::new(Arc::clone(&schema_registry), schema_control);
+    if replicate {
+        schema_writer.attach(Arc::clone(&broker));
+    }
     let governance = schema_governance::Governance::load(&broker)?;
     let access = stream_access::Access::load(
         &config.data_dir,
