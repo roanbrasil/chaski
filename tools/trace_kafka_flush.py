@@ -15,7 +15,7 @@ from confluent_kafka.admin import AdminClient, ConfigResource, NewTopic, Resourc
 
 
 def docker(*args):
-    return subprocess.check_output(["docker", *args], text=True, timeout=60).strip()
+    return subprocess.check_output(["docker", *args], text=True, timeout=300).strip()
 
 
 def ready(container, client):

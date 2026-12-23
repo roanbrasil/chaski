@@ -25,7 +25,7 @@ def invoke(tool, *args):
     subprocess.run(
         [sys.executable, Path(__file__).with_name(tool), *map(str, args)],
         check=True,
-        timeout=300,
+        timeout=600,
     )
 
 

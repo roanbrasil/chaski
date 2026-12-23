@@ -4,8 +4,8 @@
 
 Keep synchronous publishing for standalone streams that require durable receipts.
 Keep enterprise deployment at pilot scope. The Kafka control shows a cost to
-forcing log flushes. Changing Chaski to interval sync did not reliably meet the
-deadline and can acknowledge an event before its segment reaches stable storage.
+forcing log flushes. Interval sync, the default, is comparable to Kafka's
+default and can acknowledge an event before its segment reaches stable storage.
 
 ## What Kafka does
 
@@ -27,7 +27,36 @@ variable SSD performance in [The Tail at Store, FAST 2016](https://www.usenix.or
 That observation motivates measuring individual phases. It cannot identify the
 cause of a specific stall on this host.
 
-## Local experiment
+## Same guarantee, same disk
+
+Both products at the same durability, with replication factor one for Kafka and
+the [durability levels](../guides/runtime.md#durability-levels) of commit
+c25145e for Chaski. One partition, 1 KiB payloads, 16 clients, both logs on
+the same Samsung 970 EVO Plus. Each cell is one trial of 10 seconds, and all
+trials accepted every event. The host was shared, with a load average above 25.
+
+| Load | Guarantee | Chaski p50 ms | Chaski p99 ms | Kafka p50 ms | Kafka p99 ms |
+|---|---|---|---|---|---|
+| 120/s | Background sync (default of both) | 0.9, 0.9, 1.0, 1.7 | 13.5, 13.3, 12.9, 17.9 | 0.9, 0.5, 0.7, 0.6 | 4.8, 3.1, 3.4, 8.5 |
+| 120/s | Every event synced | 36.6, 37.5, 37.9, 38.1 | 74.3, 76.1, 71.5, 81.5 | 69.1, 68.2, 69.1, 65.9 | 140.1, 122.9, 133.6, 123.6 |
+| 120/s | Restricted profile, event and audit synced | 77.9, 76.1 | 123.1, 126.1 | none | none |
+| 480/s | Background sync (default of both) | 0.7, 2.4, 3.3, 3.5 | 19.2, 33.4, 23.6, 22.0 | 1.8, 1.4 | 14.0, 11.3 |
+| 480/s | Every event synced | above 2,000 | above 3,700 | 43.4, 43.2 | 183.7, 171.0 |
+
+- At the default, both answer in about 1 ms in the median at 120/s. Kafka has
+  the shorter tail. Every Chaski event arrived within 100 ms.
+- With every event synced, Chaski was faster at 120/s but cannot keep up with
+  480/s on one partition: requests pile up. Kafka groups events in one sync.
+- Kafka ran without authentication or audit, and through a persistent client.
+  Chaski checked a stream grant, wrote an audit entry and served one new HTTP
+  connection per event.
+
+Reproduce it with `tools/paired_ssd.py`, on a disk that no other process uses.
+
+## Earlier experiment
+
+These runs predate the durability levels. Chaski then synced an audit entry and
+a deduplication receipt for every event, even with interval sync.
 
 Each row represents 1,800 scheduled attempts at 120/s for 15 seconds. One
 partition, unique keys or IDs, 1 KiB application data, loopback, AMD64,

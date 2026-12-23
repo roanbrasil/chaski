@@ -65,7 +65,8 @@ class Broker:
                     if self.call("GET", "/readyz")[0] == 200:
                         break
                 except OSError:
-                    time.sleep(0.1)
+                    pass
+                time.sleep(0.1)
             else:
                 raise AssertionError("readiness timeout")
             yield self
