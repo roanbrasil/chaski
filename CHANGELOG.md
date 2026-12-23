@@ -5,72 +5,37 @@ All notable changes to **Chaski** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.3.0] - 2026-12-15
+## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 
-### Added
+> **Version Policy:** All capabilities previously tracked across `0.9.0`–`1.3.0` plus the AI-Native Governance, Agentic Commerce, and Security Hardening work are consolidated into **`0.9.0` (Pre-GA)** with **zero features removed**. `1.0.0` GA is reserved until full enterprise production acceptance criteria (predictable NVMe tail latency, multi-node Raft failover with remote snapshots across independent hosts, and final unified security-boundary sign-off) are completed.
+
+### Added (AI-Native Governance, Agentic Commerce & Research)
+- **Agentic Commerce Broker (`chaski-auth`, `chaski-server`, `sdks/`, `examples/`)** (`#224`)
+  - Cryptographic Ed25519 `CommerceMandate`, co-signed `CommerceAgreement`, and `EvidenceBundle` verification endpoints (`/v1/commerce/{mandates/verify,agreements/verify,evidence/build,evidence/verify}`), runnable B2B negotiation demo, and pluggable external MCP payment rail adapter (`x402-usdc`, `google-ap2`, `openai-acp`, `pix-br`) verified live through `McpProxy` + `ToolSandbox` Auto-HITL.
+- **Five P2 AI-Native Governance Engines (`chaski-gateway-ai`, `chaski-schema`, `chaski-agents`, `chaski-server`, `sdks/`)** (`#225`, `#226`)
+  - **Event-Driven Semantic Cache Invalidation & Decision Replay** (`/v1/ai/cache/*`) with explicit field-filtered dependencies, implicit spatial invalidation (`GeoBoundingBox` + dynamic top-K Haversine `GeoRadiusScope` `R_k`), and `DecisionEvidenceRecord` logs.
+  - **Semantic Contract Drift Detection** (`/v1/schemas/drift/*`) catching business-meaning, enum, unit, policy, and runtime data drift on structurally identical schemas.
+  - **Semantic Idempotency & Multi-Source Event Deduplication** (`/v1/events/idempotency/*`) distinguishing exact duplicates, same-source semantic duplicates, and independent multi-source corroborations.
+  - **Minimum Sufficient Context Selector** (`/v1/context/select`) using cost-aware submodular MMR with early stopping at `1 - epsilon`.
+  - **Event Storm Prevention** (`/v1/events/storm/*`) halting indirect multi-agent cycles, hop-depth loops, and fan-out storms (`409 Conflict` + `cycle_path`).
+  - Full Python & TypeScript SDK parity + reproducible Montreal YUL POI benchmark (`examples/research-semantic-cache-invalidation/`, achieving `97.30%` token reduction, `0.00%` stale rate, `0` false invalidations, and `J = 14.19`).
+
+### Added (Security Hardening, Storage & Cluster Prep)
+- **Security Hardening & Supply-Chain Controls** (`#218`, `#219`, `#220`, `#221`, `#222`)
+  - Persisted security policies, API keys, RBAC rules, webhooks, schedules, and AI virtual keys; HTTP/gRPC/MCP security parity; mandatory authenticated `ToolSandbox`; DNS-pinned SSRF egress firewall on webhooks, OTLP, MCP, and A2A; audit chain restart hydration & >500 pagination; strict `CHASKI_MASTER_KEK_B64` validation; SHA-pinned GitHub Actions + SPDX SBOM + SLSA build provenance; authenticated Raft HTTP transport; persistent `.idx`/`.tix` handles and group-commit writer lanes.
+
+### Added (Consolidated from prior 0.9.x–1.3.x milestones)
 - **Event-Driven DAG Workflow Orchestrator (`chaski-agents`, `chaski-server`)** (`#142`)
   - Deterministic Kahn topological sorting with cycle/self-loop detection, automatic parallel fan-out (`ready_nodes`), dependency-driven fan-in (`newly_ready`), failure propagation (`skipped`), and event-sourced audit trail (`_sys.dags`).
-  - Endpoints: `GET/POST /admin/v1/dags`, `GET /admin/v1/dags/{id}`, `POST /admin/v1/dags/{id}/nodes/{node_id}/{start,complete,fail}`.
 - **Versioned Agent Prompt Registry (`chaski-agents`, `chaski-server`)** (`#143`)
-  - Immutable prompt versions with automatic `{{variable}}` extraction, SHA-256 content pinning, mutable aliases (`production`, `canary`, `staging`), strict/lenient rendering, audit trail (`_sys.prompts`), and direct exposure in `/llmapi.json`.
-  - Endpoints: `GET/POST /admin/v1/prompts`, `GET /admin/v1/prompts/{name}`, `PUT /admin/v1/prompts/{name}/aliases/{alias}`, `POST /admin/v1/prompts/{name}/render`.
+  - Immutable prompt versions with automatic `{{variable}}` extraction, SHA-256 content pinning, mutable aliases (`production`, `canary`, `staging`), strict/lenient rendering, and exposure in `/llmapi.json`.
 - **Native AsyncAPI 3.0 & LLMAPI / `llms.txt` Discovery (`chaski-server`)** (`#152`, `#153`)
-  - `GET /asyncapi.json` & `POST /v1/asyncapi/import` for dynamic AsyncAPI 3.0.0 export and idempotent stream/schema provisioning.
-  - `GET /llmapi.json`, `GET /llms.txt`, and `GET /llms-full.txt` unifying MCP tools, agents, prompts, channels, and security policies for LLM/agent self-discovery.
-- **SSRF & Egress Firewall (`chaski-auth`, `chaski-server`)** (`#147`)
-  - Blocks private/loopback/link-local/cloud-metadata (`169.254.169.254`, `metadata.google.internal`), CGNAT, and IPv4-mapped private IPv6 targets across outbound webhooks and MCP proxy registration, with HTTP 3xx redirect bypass disabled and live policy API (`GET/PUT /admin/v1/auth/egress`, `POST /admin/v1/auth/egress/check`).
-- **Data-Plane Secret Redaction & Indirect Prompt-Injection Guardrails (`chaski-auth`, `chaski-server`)** (`#148`)
-  - Inspects event payloads before persistence with configurable `off`/`audit`/`redact`/`block` modes for AWS/OpenAI/Anthropic/GitHub/Stripe/Slack/JWT/PEM secrets and indirect prompt-injection signatures (`GET/PUT /admin/v1/auth/guardrails`, `POST /admin/v1/auth/guardrails/scan`).
-- **Python & TypeScript SDK Parity (`sdks/`)** (`#144`)
-  - Full zero-dependency wrappers in Python and TypeScript for DAGs, Prompts, AsyncAPI, LLMAPI, Egress Firewall, and Data-Plane Guardrails.
-
-### Fixed
-- Aligned `examples/edaa-support-triage/run_triage_demo.py` with `ChaskiClient.publish()` argument order and `ChaskiError` handling (`#155`).
-
-## [1.2.0] - 2026-12-14
-
-### Added
-- **Web Console v7 (`web/`)** (`#135`)
-  - Added **Webhooks & Canary** tab (`web/src/WebhooksAndCanaryV7.tsx`) for managing Outbound HTTP Push Webhooks (with live delivered/failed counts), Weighted Canary A/B Version Splits, and Portable NDJSON Stream Snapshot export & idempotent restore (`web/dist/index.html` 336.11 kB, 94.39 kB gzip).
-- **Python & TypeScript SDK + OpenAPI 3.1 Parity (`sdks/`, `chaski-server`)** (`#136`)
-  - Added typed wrappers and OpenAPI 3.1 endpoints for Outbound Webhooks (`create_webhook`, `list_webhooks`, `delete_webhook`), Stream Snapshots (`export_snapshot`, `restore_snapshot`), and Canary Policies (`set_canary_policy`, `list_canary_policies`, `delete_canary_policy`).
-- **CLI Commands for Webhooks, Snapshots & Canary Splits (`chaski-cli`)** (`#137`)
-  - Added `chaski webhook {list,create,delete}`, `chaski snapshot {export,restore}`, and `chaski canary {list,set,delete}`.
-
-## [1.1.0] - 2026-12-14
-
-### Added
-- **Native Outbound Webhook Push Subscriptions (`chaski-server`)** (`#128`)
-  - `OutboundWebhookEngine` delivering stream events via HTTP `POST` with wildcard `event_type_filter`, anti-replay `X-Chaski-Signature-256` (`t=<ts>,v1=<hmac>`) signing, exponential backoff retries, and live delivery telemetry (`GET/POST /admin/v1/webhooks`, `DELETE /admin/v1/webhooks/{id}`).
-- **Stream Snapshots & Portable NDJSON Restore API (`chaski-server`)** (`#129`)
-  - `GET /admin/v1/streams/{ns}/{name}/snapshot` (`application/x-ndjson`) and idempotent `POST /admin/v1/streams/{ns}/{name}/restore` preserving full `CloudEvents` metadata, headers, and payload for disaster recovery, migration, and golden eval datasets.
-- **Weighted Canary & A/B Traffic Splitting by Agent Version (`chaski-agents`, `chaski-server`)** (`#130`)
-  - `CanaryPolicy` with GCD-reduced smooth weighted version routing in `AgentRegistry::route_capability` (respecting circuit breakers and concurrency caps), exposed at `GET/POST /admin/v1/agents/canary` and `DELETE /admin/v1/agents/canary/{ns}/{capability}`.
-
-## [1.0.0] - 2026-12-14
-
-### General Availability
-Chaski `v1.0.0` marks the first stable General Availability release of the single-binary **Event-Driven Agentic Architecture (EDAA)** runtime in Rust (`Apache-2.0`, zero `unsafe`, air-gap ready).
-
-### Added since `v0.9.0`
-- **Complete v1.0 SDK & OpenAPI 3.1 Parity (`sdks/python`, `sdks/typescript`, `chaski-server`)** (`#124`)
-  - Added typed wrappers and OpenAPI 3.1 paths for Outbox Batch Flush (`outbox_flush`), Consumer Inbox Deduplication (`inbox_claim`, `inbox_stats`), and Agent Health Circuit Breakers (`agent_circuit_status`, `agent_record_failure`, `agent_record_success`, `agent_reset_circuit`).
-- **v1.0.0 GA Release Cut (`#125`)**
-  - Unified `1.0.0` versioning across all 12 Rust crates, Python SDK, TypeScript SDK, Helm Chart, 3-node Raft Docker Compose, and `README.md`, with automated multi-platform binaries (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) + SHA-256 checksums + GHCR Docker image (`ghcr.io/roanbrasil/chaski:v1.0.0`).
-
-## [0.9.0] - 2026-12-14
-
-### Added
-- **Broker-Managed Outbox Batch Flush & Consumer Inbox Deduplication (`chaski-core`, `chaski-server`)** (`#116`)
-  - `POST /v1/namespaces/{ns}/streams/{stream}/outbox/flush` for idempotent batch publishing of transactional outbox rows with per-item `published`/`deduplicated`/`error` reporting.
-  - `InboxStore` exposed via `POST /admin/v1/inbox/{consumer_group}/claim` and `GET /admin/v1/inbox/{consumer_group}/stats` for TTL-bounded `(source, event_id)` duplicate absorption.
-- **Agent-Level Health Circuit Breakers & Auto-Quarantine (`chaski-agents`, `chaski-server`)** (`#117`)
-  - Per-agent `CircuitState::{Closed, Open, HalfOpen}` in `AgentRegistry` automatically skipping quarantined agents in `route_capability` and `route_semantic`.
-  - REST endpoints: `GET /admin/v1/agents/{ns}/{agent_id}/circuit`, `POST .../health/failure`, `POST .../health/success`, `POST .../circuit/reset`.
-- **Production Deployment Pack (`deploy/`)** (`#118`)
-  - Added 3-node Raft `deploy/docker-compose.cluster.yml` and updated Helm chart (`deploy/helm/chaski/`) to `0.9.0`.
-- **README.md Overhaul (`README.md`)** (`#119`)
-  - Updated root documentation with full v0.9.0 capability matrix, Docker/Binary/Cargo/Cluster quickstarts, EDAA Support-Triage demo, and SDKs.
+  - `GET /asyncapi.json`, `POST /v1/asyncapi/import`, `GET /llmapi.json`, `GET /llms.txt`, and `GET /llms-full.txt`.
+- **SSRF & Egress Firewall + Data-Plane Guardrails (`chaski-auth`, `chaski-server`)** (`#147`, `#148`)
+  - Blocks private/loopback/link-local/cloud-metadata/CGNAT targets; inspects payloads for secrets and prompt-injection signatures.
+- **Native Outbound Webhooks, Portable NDJSON Snapshots, Weighted Canary Splits & Web Console v7/v8** (`#128`, `#129`, `#130`, `#135`, `#136`, `#137`)
+- **Broker-Managed Outbox Batch Flush, Consumer Inbox Dedup, Agent Health Circuit Breakers & Deployment Pack** (`#116`, `#117`, `#118`, `#119`, `#124`)
+- **Visual `README.md` Redesign & `Developed by Daath.ai` Attribution** (`#227`, `#228`).
 
 ## [0.8.0] - 2026-12-14
 
