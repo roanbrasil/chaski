@@ -589,6 +589,213 @@ async fn a_stream_created_without_a_majority_is_not_left_behind() {
     );
 }
 
+fn group_options(group: &str, consumer: &str) -> SubscriptionOptions {
+    SubscriptionOptions {
+        namespace: "default".to_owned(),
+        stream: "jobs".to_owned(),
+        consumer_group: group.to_owned(),
+        consumer_id: consumer.to_owned(),
+        start_position: StartPosition::Earliest,
+        start_sequence: 1,
+        start_timestamp_ns: 0,
+        max_in_flight: 10,
+        visibility_timeout_ms: 300,
+        max_deliveries: 5,
+    }
+}
+
+#[tokio::test]
+async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeating_acked_work() {
+    let (_root, network, brokers, nodes) = quorum_cluster().await;
+    assert!(nodes[0].start_election().await);
+    let mut cfg = StreamConfig::new("default", "jobs");
+    cfg.visibility_timeout_ms = 300;
+    brokers[0].create_stream_replicated(cfg).await.unwrap();
+    for id in ["j1", "j2", "j3"] {
+        brokers[0]
+            .publish("default", "jobs", make_event(id, "k", id))
+            .await
+            .unwrap();
+    }
+    // A follower never hands out records.
+    assert!(brokers[1].subscribe(group_options("w", "c")).await.is_err());
+
+    let mut rx = brokers[0]
+        .subscribe(group_options("w", "c1"))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        seen.push(d);
+    }
+    assert_eq!(
+        seen.iter().map(|d| d.sequence).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    // Acknowledge only the first record.
+    assert!(
+        brokers[0]
+            .ack_async("default", "jobs", "w", &seen[0].delivery_id)
+            .await
+            .unwrap()
+    );
+    drop(rx);
+    nodes[0].heartbeat().await.unwrap();
+
+    // Every member holds the same progress: cursor at 3 and two leases still pending.
+    for broker in &brokers {
+        let mut in_flight = broker.list_group_in_flight("default", "jobs", "w").unwrap();
+        in_flight.sort_by_key(|l| l.sequence);
+        assert_eq!(
+            in_flight.iter().map(|l| l.sequence).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    // The leader fails. The new leader redelivers 2 and 3 once, and never 1.
+    network.isolate(1).await;
+    assert!(nodes[1].start_election().await);
+    let mut rx = brokers[1]
+        .subscribe(group_options("w", "c2"))
+        .await
+        .unwrap();
+    let mut redelivered = Vec::new();
+    for _ in 0..2 {
+        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("pending work was lost in the change of leader")
+            .unwrap();
+        assert_eq!(d.delivery_attempt, 2);
+        redelivered.push(d);
+    }
+    redelivered.sort_by_key(|d| d.sequence);
+    assert_eq!(
+        redelivered.iter().map(|d| d.sequence).collect::<Vec<_>>(),
+        [2, 3]
+    );
+    for d in &redelivered {
+        assert!(
+            brokers[1]
+                .ack_async("default", "jobs", "w", &d.delivery_id)
+                .await
+                .unwrap()
+        );
+    }
+    // Everything is acknowledged: nothing is delivered again.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(900), rx.recv())
+            .await
+            .is_err()
+    );
+
+    // The old leader rejoins and converges on the same empty set of leases.
+    network.heal(1).await;
+    nodes[1].heartbeat().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !brokers[0]
+        .list_group_in_flight("default", "jobs", "w")
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "old leader never converged"
+        );
+        nodes[1].heartbeat().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct Recorder(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl chaski_core::ControlHandler for Recorder {
+    async fn apply(&self, kind: &str, body: &str) -> chaski_log::LogResult<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((kind.to_owned(), body.to_owned()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn control_plane_changes_reach_every_member_in_order_and_only_through_the_leader() {
+    use chaski_log::{InMemoryNodeTransport, InMemoryRaftNetwork};
+    use std::sync::Arc;
+    let root = tempdir().unwrap();
+    let network = Arc::new(InMemoryRaftNetwork::new());
+    let mut brokers = Vec::new();
+    let mut nodes = Vec::new();
+    let mut recorders = Vec::new();
+    for id in 1..=3 {
+        let recorder = Arc::new(Recorder::default());
+        let (broker, node) = Broker::open_quorum_with(
+            &root.path().join(id.to_string()),
+            id,
+            vec![1, 2, 3],
+            Arc::new(InMemoryNodeTransport::new(id, network.clone())),
+            vec![("auth.".to_owned(), recorder.clone())],
+        )
+        .await
+        .unwrap();
+        network.register(node.clone()).await;
+        brokers.push(broker);
+        nodes.push(node);
+        recorders.push(recorder);
+    }
+    assert!(nodes[0].start_election().await);
+    for (i, body) in ["key-1", "rule-2", "key-3"].into_iter().enumerate() {
+        let kind = if i == 1 { "auth.rule" } else { "auth.key" };
+        assert!(
+            brokers[0]
+                .replicate_control(kind, body.to_owned())
+                .await
+                .unwrap()
+        );
+    }
+    // A follower refuses, and a kind without a handler is rejected, not dropped.
+    assert!(
+        brokers[1]
+            .replicate_control("auth.key", "x".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        brokers[0]
+            .replicate_control("schema.add", "x".into())
+            .await
+            .is_err()
+    );
+    // Reserved and overlapping prefixes cannot be claimed.
+    let other: Arc<dyn chaski_core::ControlHandler> = Arc::new(Recorder::default());
+    assert!(
+        brokers[0]
+            .register_control_handler("stream.x", other.clone())
+            .is_err()
+    );
+    assert!(
+        brokers[0]
+            .register_control_handler("auth.key", other)
+            .is_err()
+    );
+
+    nodes[0].heartbeat().await.unwrap();
+    let expected = vec![
+        ("auth.key".to_owned(), "key-1".to_owned()),
+        ("auth.rule".to_owned(), "rule-2".to_owned()),
+        ("auth.key".to_owned(), "key-3".to_owned()),
+    ];
+    for recorder in &recorders {
+        assert_eq!(*recorder.0.lock().unwrap(), expected);
+    }
+}
+
 #[tokio::test]
 async fn grouped_segment_receipts_match_data_after_reopen() {
     let root = tempdir().unwrap();

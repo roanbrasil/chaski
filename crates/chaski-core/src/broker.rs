@@ -25,7 +25,9 @@ use crate::envelope::{
 };
 use crate::error::{BrokerError, BrokerResult};
 
+mod consumer;
 mod replication;
+pub use replication::ControlHandler;
 
 const BROADCAST_CAPACITY: usize = 4096;
 
@@ -239,6 +241,23 @@ impl Broker {
         peers: Vec<u64>,
         transport: Arc<dyn chaski_log::RaftTransport>,
     ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
+        Self::open_quorum_with(root, id, peers, transport, Vec::new()).await
+    }
+
+    /// Like [`Broker::open_quorum`], registering control-plane handlers before the node recovers.
+    ///
+    /// Entries above the applied marker are replayed during recovery. A handler registered
+    /// afterwards would miss them, so permissions or schemas must be wired through here.
+    ///
+    /// # Errors
+    /// Same as [`Broker::open_quorum`], and when a handler prefix is invalid.
+    pub async fn open_quorum_with(
+        root: &Path,
+        id: u64,
+        peers: Vec<u64>,
+        transport: Arc<dyn chaski_log::RaftTransport>,
+        handlers: Vec<(String, Arc<dyn ControlHandler>)>,
+    ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
         if peers
             .iter()
             .copied()
@@ -254,6 +273,9 @@ impl Broker {
         let dir = root.join("quorum-v1");
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
         let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
+        for (prefix, handler) in handlers {
+            broker.register_control_handler(&prefix, handler)?;
+        }
         // The hook needs the broker and the node needs the hook, so the node is attached last.
         let node = Arc::new(
             chaski_log::RaftNode::new(id, peers, store, transport)
@@ -612,6 +634,7 @@ impl Broker {
         opts: &SubscriptionOptions,
         partition: u32,
     ) -> BrokerResult<u64> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(&opts.namespace), &opts.stream);
         let group = &opts.consumer_group;
         let members = self.members.read().await;
@@ -630,8 +653,8 @@ impl Broker {
             return Err(BrokerError::InvalidArgument("seek requires an inactive durable group, a valid partition and no pending deliveries".into()));
         }
         let next = self.start_sequence(&id, partition, opts).await?;
-        self.meta
-            .set_cursor(&id, group, partition, next.saturating_sub(1))?;
+        self.group_set_cursor(&id, group, partition, next.saturating_sub(1))
+            .await?;
         Ok(next)
     }
 
@@ -739,7 +762,7 @@ impl Broker {
         stream: &str,
         mut event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
-        self.require_leader()?;
+        self.ready_leader().await?;
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
         let meta = self
@@ -1070,6 +1093,7 @@ impl Broker {
         self: &Arc<Self>,
         mut opts: SubscriptionOptions,
     ) -> BrokerResult<mpsc::Receiver<Delivery>> {
+        self.ready_leader().await?;
         opts.namespace = normalize_namespace(&opts.namespace);
         let id = StreamId::new(&opts.namespace, &opts.stream);
         let meta = self
@@ -1247,6 +1271,10 @@ impl Broker {
             if tx.is_closed() {
                 return;
             }
+            // Only the leader hands out records. A follower ends the stream and the client reconnects.
+            if self.require_leader().is_err() {
+                return;
+            }
             let Ok(Some(stream)) = self.meta.get_stream(&id) else {
                 return;
             };
@@ -1287,7 +1315,7 @@ impl Broker {
                         .filter(|r| r.sequence == item.sequence && !r.is_expired(current_ns))
                     else {
                         warn!(stream=%id,partition=item.partition,sequence=item.sequence,"pending record expired or compacted");
-                        let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                        let _ = self.group_remove(&id, &group, &item.delivery_id).await;
                         continue;
                     };
                     if item.attempt >= opts.max_deliveries {
@@ -1296,7 +1324,7 @@ impl Broker {
                             .await
                             .is_ok()
                         {
-                            let _ = self.meta.remove_in_flight(&id, &group, &item.delivery_id);
+                            let _ = self.group_remove(&id, &group, &item.delivery_id).await;
                         }
                         continue;
                     }
@@ -1306,7 +1334,7 @@ impl Broker {
                         item.attempt = item.attempt.saturating_add(1);
                         item.consumer_id.clone_from(&opts.consumer_id);
                         item.visible_at_ns = now_ns().saturating_add(vis_ns);
-                        if !matches!(self.meta.renew(&id, &group, &old, &item), Ok(true)) {
+                        if !matches!(self.group_renew(&id, &group, &old, &item).await, Ok(true)) {
                             continue;
                         }
 
@@ -1351,7 +1379,7 @@ impl Broker {
                             };
                             let initial = start.saturating_sub(1);
                             if !matches!(
-                                self.meta.dispatch(&id, &group, p, None, initial, None),
+                                self.group_advance(&id, &group, p, None, initial).await,
                                 Ok(true)
                             ) {
                                 continue;
@@ -1379,26 +1407,21 @@ impl Broker {
                     };
 
                     if records.is_empty() && stats.message_count == 0 {
-                        let _ = self.meta.dispatch(
-                            &id,
-                            &group,
-                            p,
-                            Some(cursor),
-                            stats.next_sequence.saturating_sub(1),
-                            None,
-                        );
+                        let _ = self
+                            .group_advance(
+                                &id,
+                                &group,
+                                p,
+                                Some(cursor),
+                                stats.next_sequence.saturating_sub(1),
+                            )
+                            .await;
                     }
                     for rec in records {
                         if rec.is_expired(current_ns) {
                             if !matches!(
-                                self.meta.dispatch(
-                                    &id,
-                                    &group,
-                                    p,
-                                    Some(cursor),
-                                    rec.sequence,
-                                    None
-                                ),
+                                self.group_advance(&id, &group, p, Some(cursor), rec.sequence)
+                                    .await,
                                 Ok(true)
                             ) {
                                 break;
@@ -1420,7 +1443,7 @@ impl Broker {
                             visible_at_ns: now_ns().saturating_add(vis_ns),
                         };
                         if !matches!(
-                            self.commits.dispatch(&id, &group, cursor, &lease).await,
+                            self.group_dispatch(&id, &group, cursor, &lease).await,
                             Ok(true)
                         ) {
                             break;
@@ -1471,14 +1494,12 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
-        let removed = if self.audit_acks.load(Ordering::Acquire) {
-            self.commits
-                .ack_with_receipt(&id, group, delivery_id, now_ns())
-                .await?
-        } else {
-            self.commits.ack(&id, group, delivery_id).await?
-        };
+        let receipt_at_ns = self.audit_acks.load(Ordering::Acquire).then(now_ns);
+        let removed = self
+            .group_ack(&id, group, delivery_id, receipt_at_ns)
+            .await?;
         if removed && self.lightweight {
             self.notify_stream(&id).await;
         }
@@ -1497,6 +1518,11 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
+        if self.raft().is_some() {
+            return Err(BrokerError::InvalidArgument(
+                "a clustered broker acknowledges through ack_async".into(),
+            ));
+        }
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let removed = if self.audit_acks.load(Ordering::Acquire) {
             self.meta
@@ -1530,6 +1556,7 @@ impl Broker {
         reason: &str,
         retry_delay_ms: u64,
     ) -> BrokerResult<NackOutcome> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let meta = self
             .meta
@@ -1558,7 +1585,7 @@ impl Broker {
                 .filter(|r| r.sequence == item.sequence)
                 .ok_or_else(|| BrokerError::DeliveryNotFound(delivery_id.to_owned()))?;
             self.send_to_dlq(&id, group, rec, reason).await?;
-            self.meta.remove_in_flight(&id, group, delivery_id)?;
+            self.group_remove(&id, group, delivery_id).await?;
             return Ok(NackOutcome {
                 requeued: false,
                 dead_lettered: true,
@@ -1578,7 +1605,7 @@ impl Broker {
         let old = item.clone();
         item.delivery_id = Uuid::now_v7().to_string();
         item.visible_at_ns = now_ns().saturating_add(backoff_ns);
-        if !self.meta.renew(&id, group, &old, &item)? {
+        if !self.group_renew(&id, group, &old, &item).await? {
             return Err(BrokerError::DeliveryNotFound(delivery_id.to_owned()));
         }
 
@@ -1628,6 +1655,20 @@ impl Broker {
             .publish(&source_stream.namespace, &dlq_name, env)
             .await?;
         Ok(())
+    }
+
+    /// Lists the unacknowledged deliveries of a consumer group, ordered by delivery ID.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::Log`] on metadata failure.
+    pub fn list_group_in_flight(
+        &self,
+        namespace: &str,
+        stream: &str,
+        group: &str,
+    ) -> BrokerResult<Vec<chaski_log::InFlightRecord>> {
+        let id = StreamId::new(normalize_namespace(namespace), stream);
+        Ok(self.meta.list_in_flight(&id, group)?)
     }
 
     /// Returns cursor and in-flight information for a consumer group.
@@ -1696,7 +1737,7 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::Log`] on metadata failure.
-    pub fn reset_cursor(
+    pub async fn reset_cursor(
         &self,
         namespace: &str,
         stream: &str,
@@ -1704,6 +1745,7 @@ impl Broker {
         partition: u32,
         sequence: u64,
     ) -> BrokerResult<()> {
+        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
         let members = self
             .members
@@ -1725,8 +1767,7 @@ impl Broker {
                 "reset requires an inactive durable group and no pending deliveries".into(),
             ));
         }
-        self.meta.set_cursor(&id, group, partition, sequence)?;
-        Ok(())
+        self.group_set_cursor(&id, group, partition, sequence).await
     }
 
     // --- Request-Reply & Streaming Replies ---

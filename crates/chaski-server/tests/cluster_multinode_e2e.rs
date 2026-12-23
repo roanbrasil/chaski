@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -335,9 +336,17 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
                     break;
                 }
                 Err(_) if std::time::Instant::now() < deadline => {
+                    // Manual-election mode has no driver: a lost RPC is retried by a heartbeat.
+                    let _ = s2.raft_node.heartbeat().await;
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                Err(e) => panic!("stream never reached a follower: {e}"),
+                Err(e) => {
+                    let mut report = String::new();
+                    for (name, server) in [("s1", &s1), ("s2", &s2), ("s3", &s3)] {
+                        let _ = write!(report, "\n{name}: {:?}", server.raft_node.status().await);
+                    }
+                    panic!("stream never reached a follower: {e}{report}");
+                }
             }
         }
     }
@@ -391,9 +400,19 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
             if !events.is_empty() || std::time::Instant::now() >= deadline {
                 break events;
             }
+            let _ = s2.raft_node.heartbeat().await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
-        assert_eq!(events.len(), 1);
+        if events.len() != 1 {
+            let mut report = String::new();
+            for (name, server) in [("s1", &s1), ("s2", &s2), ("s3", &s3)] {
+                let _ = write!(report, "\n{name}: {:?}", server.raft_node.status().await);
+            }
+            panic!(
+                "a follower holds {} events instead of 1{report}",
+                events.len()
+            );
+        }
         let data: Value =
             serde_json::from_slice(&events[0].event.as_ref().unwrap().payload).unwrap();
         assert_eq!(data["order"], 99);
@@ -403,6 +422,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
                 std::time::Instant::now() < deadline,
                 "follower never checkpointed"
             );
+            let _ = s2.raft_node.heartbeat().await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }

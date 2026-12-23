@@ -518,8 +518,21 @@ async fn a_new_leader_commits_entries_it_inherited_without_a_new_write() {
     assert_eq!(count(&c.nodes[1], &stream).await, 0);
 
     // Node 2 wins the next term. Nothing is published afterwards.
+    assert!(!c.nodes[1].is_serving());
     c.network.isolate(1).await;
     assert!(c.nodes[1].start_election().await);
+    // The leader answers requests only after it applied what was acknowledged before its term:
+    // at the moment it starts serving, the inherited record is already there.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !c.nodes[1].is_serving() {
+        assert!(
+            Instant::now() < deadline,
+            "the new leader never started serving"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(c.nodes[1].is_leader());
+    assert_eq!(count(&c.nodes[1], &stream).await, 1);
     let deadline = Instant::now() + Duration::from_secs(5);
     while count(&c.nodes[1], &stream).await < 1 {
         assert!(

@@ -9,6 +9,7 @@
 //! Consumer cursors, leases and delayed messages stay local to each node.
 
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use chaski_log::{
     AppendReceipt, ApplyHook, DedupKey, EmbeddedLogStore, FsyncPolicy, IdempotencyRecord, LogError,
@@ -19,14 +20,35 @@ use tracing::warn;
 use twox_hash::XxHash3_64;
 
 use super::Broker;
+use super::consumer::{CONSUMER_OP, ConsumerOp};
 use crate::error::{BrokerError, BrokerResult};
 
+/// How long a request waits for a freshly elected leader to apply its inherited entries.
+const READY_WAIT: Duration = Duration::from_secs(2);
 const ENSURE_STREAM: &str = "stream.ensure";
 const MARKER_ID: &str = "applied";
 
 fn marker_stream() -> StreamId {
     StreamId::new("__chaski", "raft")
 }
+
+/// Applies replicated control-plane changes that belong to another crate (permissions, schemas).
+///
+/// Every member calls [`ControlHandler::apply`] for each committed entry of a registered kind,
+/// in log order. The change must be deterministic: the leader chooses identifiers and timestamps
+/// before it proposes. After a restart entries above the applied marker are delivered again, so
+/// the handler must be idempotent.
+#[async_trait::async_trait]
+pub trait ControlHandler: Send + Sync + std::fmt::Debug {
+    /// Applies one committed change.
+    ///
+    /// # Errors
+    /// A failure marks the node as faulted until it restarts and replays.
+    async fn apply(&self, kind: &str, body: &str) -> LogResult<()>;
+}
+
+/// Kind prefixes the broker keeps for itself.
+const RESERVED_KINDS: [&str; 4] = ["raft.", "stream.", "consumer.", "broker."];
 
 /// Deduplication receipt of one applied entry, waiting for its metadata commit.
 type Pending = (u64, Option<(StreamId, String, IdempotencyRecord)>);
@@ -38,6 +60,10 @@ pub(super) struct Replication {
     recent: std::sync::Mutex<std::collections::HashMap<(StreamId, String), IdempotencyRecord>>,
     /// Stream definitions already proposed, keyed to the term and definition hash.
     announced: std::sync::Mutex<std::collections::HashMap<StreamId, (u64, u64)>>,
+    /// Results of applied consumer entries, collected by the proposing leader.
+    pub(super) outcomes: super::consumer::Outcomes,
+    /// Handlers of replicated control-plane changes, by kind prefix.
+    handlers: std::sync::RwLock<Vec<(String, Arc<dyn ControlHandler>)>>,
 }
 
 #[derive(Debug)]
@@ -101,7 +127,28 @@ impl ApplyHook for BrokerHook {
                 broker.meta.adopt_stream(&adopted)?;
                 None
             }
-            (RaftCommand::Control { .. }, _) => None,
+            (RaftCommand::Control { kind, body }, _) if kind == CONSUMER_OP => {
+                let op: ConsumerOp = serde_json::from_str(body)?;
+                let took_effect = op.apply(&broker.meta)?;
+                if broker.raft().is_some_and(|node| node.is_leader()) {
+                    broker.replication.outcomes.record(index, took_effect);
+                }
+                None
+            }
+            (RaftCommand::Control { kind, body }, _) => {
+                let handler = broker
+                    .replication
+                    .handlers
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .find(|(prefix, _)| kind.starts_with(prefix.as_str()))
+                    .map(|(_, handler)| Arc::clone(handler));
+                if let Some(handler) = handler {
+                    handler.apply(kind, body).await?;
+                }
+                None
+            }
         };
         self.writer
             .send((index, work))
@@ -214,17 +261,37 @@ impl Broker {
     /// Whether this member may publish: always on a standalone broker, only the leader in a cluster.
     #[must_use]
     pub fn accepts_writes(&self) -> bool {
-        self.raft().is_none_or(|node| node.is_leader())
+        self.raft().is_none_or(|node| node.is_serving())
     }
 
     /// Fails fast on a node that cannot accept writes.
     pub(super) fn require_leader(&self) -> BrokerResult<()> {
         match self.raft() {
-            Some(node) if !node.is_leader() => Err(BrokerError::Log(LogError::NotLeader {
-                leader_id: node.leader_hint(),
+            // A leader that has not applied its inherited entries answers as if no leader is known:
+            // the condition is temporary and the caller retries.
+            Some(node) if !node.is_serving() => Err(BrokerError::Log(LogError::NotLeader {
+                leader_id: node.leader_hint().filter(|_| !node.is_leader()),
             })),
             _ => Ok(()),
         }
+    }
+
+    /// Like [`Broker::require_leader`], but waits briefly for a leader that has just been elected.
+    ///
+    /// A new leader first applies what was acknowledged before its term. The wait is short; a
+    /// node that is not the leader, or that stays unready, answers a retryable `NotLeader`.
+    pub(super) async fn ready_leader(&self) -> BrokerResult<()> {
+        let Some(node) = self.raft() else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + READY_WAIT;
+        while !node.is_serving() {
+            if !node.is_leader() || tokio::time::Instant::now() >= deadline {
+                return self.require_leader();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        Ok(())
     }
 
     /// Receipt applied by Raft whose metadata commit is still in flight.
@@ -281,7 +348,7 @@ impl Broker {
         let Some(node) = self.raft() else {
             return self.create_stream(config);
         };
-        self.require_leader()?;
+        self.ready_leader().await?;
         let summary = self.create_stream(config)?;
         let id = summary.meta.config.id();
         if let Err(e) = self
@@ -292,6 +359,67 @@ impl Broker {
             return Err(e.into());
         }
         Ok(summary)
+    }
+
+    /// Registers the handler of replicated control-plane entries whose kind starts with `prefix`.
+    ///
+    /// Register before the node recovers, so entries replayed at startup reach the handler.
+    ///
+    /// # Errors
+    /// Rejects an empty prefix, one the broker reserves, and one that overlaps a registered prefix.
+    pub fn register_control_handler(
+        &self,
+        prefix: &str,
+        handler: Arc<dyn ControlHandler>,
+    ) -> BrokerResult<()> {
+        if prefix.is_empty() || RESERVED_KINDS.iter().any(|r| prefix.starts_with(r)) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "control prefix '{prefix}' is empty or reserved"
+            )));
+        }
+        let mut handlers = self
+            .replication
+            .handlers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handlers
+            .iter()
+            .any(|(known, _)| known.starts_with(prefix) || prefix.starts_with(known.as_str()))
+        {
+            return Err(BrokerError::InvalidArgument(format!(
+                "control prefix '{prefix}' overlaps a registered one"
+            )));
+        }
+        handlers.push((prefix.to_owned(), handler));
+        Ok(())
+    }
+
+    /// Replicates one control-plane change and returns after a majority committed it and this
+    /// node applied it. A standalone broker applies nothing and returns `false`: the caller
+    /// then writes locally as before.
+    ///
+    /// # Errors
+    /// Fails with `NotLeader` on a follower, `NoQuorum` without a majority, and
+    /// `InvalidArgument` for a kind no handler is registered for.
+    pub async fn replicate_control(&self, kind: &str, body: String) -> BrokerResult<bool> {
+        let Some(node) = self.raft() else {
+            return Ok(false);
+        };
+        let known = self
+            .replication
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(prefix, _)| kind.starts_with(prefix.as_str()));
+        if !known {
+            return Err(BrokerError::InvalidArgument(format!(
+                "no control handler for kind '{kind}'"
+            )));
+        }
+        self.ready_leader().await?;
+        node.propose_control(kind.to_owned(), body).await?;
+        Ok(true)
     }
 
     /// Appends through Raft. Returns `None` on a standalone broker.
