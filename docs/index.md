@@ -4,6 +4,8 @@
 
 <div align="center" markdown>
 ![Chaski Logo](assets/logo.jpg){ width="160" style="border-radius: 14px;" }
+
+**Developed by [Daath.ai](https://daath.ai)**
 </div>
 
 **CHASKI** is an open-source (Apache-2.0), **single-binary Rust** event broker and embedded Hybrid Vector/GraphRAG database (`ChaskiDB`) engineered specifically for **Event-Driven Agentic Architectures (EDAA)**.

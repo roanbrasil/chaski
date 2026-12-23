@@ -14,6 +14,11 @@
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
   <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/version-v0.9.0%20(Pre--GA)-f59e0b.svg" alt="Version: v0.9.0 Pre-GA" /></a>
   <a href="https://chaski.daath.ai/"><img src="https://img.shields.io/badge/docs-chaski.daath.ai-00bcd4.svg" alt="Documentation" /></a>
+  <a href="https://daath.ai"><img src="https://img.shields.io/badge/developed%20by-Daath.ai-6366f1.svg" alt="Developed by Daath.ai" /></a>
+</p>
+
+<p align="center">
+  <strong>Developed by <a href="https://daath.ai">Daath.ai</a></strong>
 </p>
 
 <p align="center">
@@ -272,3 +277,7 @@ For `POST /v1/db/impact`, submit transitions such as `{"state":"transition","id"
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+<p align="center">
+  <sub>Developed by <a href="https://daath.ai"><strong>Daath.ai</strong></a></sub>
+</p>
