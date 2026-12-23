@@ -11,21 +11,26 @@ class BenchmarkInvalidationTests(unittest.TestCase):
         results = run_benchmark(seed=42, steps=600)
         by_name = {r["strategy"]: r for r in results}
 
-        chaski = by_name["Chaski Event-Driven"]
+        chaski_bbox = by_name["Chaski Event-Driven (Static BBox)"]
+        chaski_rk = by_name["Chaski Event-Driven (Dynamic R_k)"]
         ttl = by_name["SemanticCache+TTL"]
         explicit = by_name["ExplicitDepInvalidation"]
         nocache = by_name["NoCache"]
 
-        # Chaski must eliminate stale answers caused by new YUL hotels & category changes
-        self.assertEqual(chaski["stale_answer_rate_pct"], 0.0)
-        # Chaski must achieve >90% token reduction vs NoCache
-        self.assertGreater(chaski["token_reduction_pct"], 90.0)
-        # Baselines must suffer stale answers or far higher total cost J
+        # Both Chaski modes must eliminate stale answers completely
+        self.assertEqual(chaski_bbox["stale_answer_rate_pct"], 0.0)
+        self.assertEqual(chaski_rk["stale_answer_rate_pct"], 0.0)
+        # Dynamic R_k must eliminate all false spatial invalidations (0!)
+        self.assertEqual(chaski_rk["false_invalidations"], 0)
+        self.assertLess(chaski_rk["false_invalidations"], chaski_bbox["false_invalidations"])
+        # Dynamic R_k must achieve >95% token reduction and lowest total cost J
+        self.assertGreater(chaski_rk["token_reduction_pct"], 95.0)
         self.assertGreater(ttl["stale_answer_rate_pct"], 0.0)
         self.assertGreater(explicit["stale_answer_rate_pct"], 0.0)
-        self.assertLess(chaski["total_cost_j"], ttl["total_cost_j"])
-        self.assertLess(chaski["total_cost_j"], explicit["total_cost_j"])
-        self.assertLess(chaski["total_cost_j"], nocache["total_cost_j"])
+        self.assertLess(chaski_rk["total_cost_j"], chaski_bbox["total_cost_j"])
+        self.assertLess(chaski_rk["total_cost_j"], ttl["total_cost_j"])
+        self.assertLess(chaski_rk["total_cost_j"], explicit["total_cost_j"])
+        self.assertLess(chaski_rk["total_cost_j"], nocache["total_cost_j"])
 
 
 if __name__ == "__main__":

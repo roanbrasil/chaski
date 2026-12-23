@@ -37,6 +37,39 @@ impl GeoBoundingBox {
     }
 }
 
+/// Dynamic top-K radial spatial scope (WGS-84 Haversine distance in kilometers).
+///
+/// Tightens implicit spatial invalidation to the exact distance `R_k` of the k-th ranked
+/// result from `(center_lat, center_lon)`, eliminating false invalidations caused by new entities
+/// appearing inside a coarse bounding box yet farther than the current k-th entity.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GeoRadiusScope {
+    /// Reference point latitude in WGS-84 degrees (e.g. airport latitude).
+    pub center_lat: f64,
+    /// Reference point longitude in WGS-84 degrees (e.g. airport longitude).
+    pub center_lon: f64,
+    /// Maximum distance in kilometers (`R_k`) that can affect the cached top-K answer.
+    pub radius_km: f64,
+}
+
+impl GeoRadiusScope {
+    /// Returns `true` if `(lat, lon)` is within `radius_km` of `(center_lat, center_lon)`.
+    #[must_use]
+    pub fn contains(&self, lat: f64, lon: f64) -> bool {
+        haversine_km(self.center_lat, self.center_lon, lat, lon) <= self.radius_km
+    }
+}
+
+fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_KM: f64 = 6371.0088;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    EARTH_RADIUS_KM * c
+}
+
 /// Kind of external knowledge-base mutation event received from the event bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +139,10 @@ pub struct GroundedCacheEntry {
     /// Optional spatial scope for implicit `EntityCreated` invalidation (e.g. near airport).
     #[serde(default)]
     pub spatial_scope: Option<GeoBoundingBox>,
+    /// Optional tight top-K radial scope (`R_k` km from reference point) to avoid false
+    /// invalidations from new entities farther than the current k-th result.
+    #[serde(default)]
+    pub spatial_radius: Option<GeoRadiusScope>,
     /// Evidence IDs (facts/documents/events) backing this decision.
     #[serde(default)]
     pub evidence_ids: Vec<String>,
@@ -333,17 +370,27 @@ impl EventDrivenSemanticCache {
                 let implicit_hit = match event.kind {
                     KnowledgeChangeKind::PolicyChanged => topic_overlap,
                     KnowledgeChangeKind::EntityCreated => {
-                        let spatial_hit = match (entry.spatial_scope, event.geo_point) {
-                            (Some(bbox), Some((lat, lon))) => bbox.contains(lat, lon),
-                            _ => false,
+                        let has_spatial_constraint =
+                            entry.spatial_radius.is_some() || entry.spatial_scope.is_some();
+                        let spatial_hit = match event.geo_point {
+                            Some((lat, lon)) => {
+                                if let Some(radius) = entry.spatial_radius {
+                                    radius.contains(lat, lon)
+                                } else if let Some(bbox) = entry.spatial_scope {
+                                    bbox.contains(lat, lon)
+                                } else {
+                                    false
+                                }
+                            }
+                            None => false,
                         };
                         let semantic_hit = event.event_embedding.as_deref().is_some_and(|emb| {
                             cosine_similarity(emb, &entry.query_embedding)
                                 >= self.implicit_impact_threshold
                         });
-                        // If both spatial scope and geo_point exist, require spatial containment
-                        // so a hotel opening in Tokyo never invalidates a Montreal cache entry.
-                        if entry.spatial_scope.is_some() && event.geo_point.is_some() {
+                        // If both spatial constraint and geo_point exist, require spatial containment
+                        // so a hotel opening in Tokyo (or outside R_k) never invalidates Montreal cache.
+                        if has_spatial_constraint && event.geo_point.is_some() {
                             spatial_hit && topic_overlap
                         } else {
                             topic_overlap && semantic_hit
@@ -464,6 +511,7 @@ mod tests {
                 ]),
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 spatial_scope: Some(montreal_bbox),
+                spatial_radius: None,
                 evidence_ids: vec!["ev-osm-1".to_owned(), "ev-osm-2".to_owned()],
                 inserted_epoch: 0,
             })
@@ -567,6 +615,7 @@ mod tests {
                     relevant_fields: HashSet::from(["status".to_owned()]),
                     topic_tags: HashSet::from(["hotel".to_owned()]),
                     spatial_scope: None,
+                    spatial_radius: None,
                     evidence_ids: vec!["ev-1".to_owned()],
                     inserted_epoch: 0,
                 })
@@ -604,5 +653,64 @@ mod tests {
             .await;
         assert_eq!(r_pol.implicit_invalidated, vec!["c-b"]);
         assert_eq!(r_pol.entries_preserved, 0);
+    }
+
+    #[tokio::test]
+    async fn dynamic_top_k_radius_eliminates_false_spatial_invalidations() {
+        let cache = EventDrivenSemanticCache::default();
+        // Tight R_k = 0.8 km around Montreal Airport YUL (45.4706, -73.7408).
+        cache
+            .insert(GroundedCacheEntry {
+                entry_id: "cache-yul-rk".to_owned(),
+                namespace: "default".to_owned(),
+                query_sha256: EventDrivenSemanticCache::hash_query("top 3 hotels YUL"),
+                query_embedding: vec![1.0, 0.0, 0.0],
+                answer: json!({ "hotels": ["h1", "h2", "h3"] }),
+                model_version: "bge-m3+gpt-4o-2026".to_owned(),
+                estimated_tokens: 1800,
+                entity_deps: HashSet::from(["h1".to_owned(), "h2".to_owned(), "h3".to_owned()]),
+                relevant_fields: HashSet::from(["category".to_owned(), "coordinates".to_owned()]),
+                topic_tags: HashSet::from(["hotel".to_owned()]),
+                spatial_scope: None,
+                spatial_radius: Some(GeoRadiusScope {
+                    center_lat: 45.4706,
+                    center_lon: -73.7408,
+                    radius_km: 0.8,
+                }),
+                evidence_ids: vec!["ev-rk".to_owned()],
+                inserted_epoch: 0,
+            })
+            .await;
+
+        // New hotel in Montreal (~2.5 km from YUL -> outside R_k = 0.8 km) -> MUST NOT invalidate!
+        let r_far = cache
+            .on_knowledge_event(&KnowledgeChangeEvent {
+                event_id: "e-far".to_owned(),
+                namespace: "default".to_owned(),
+                kind: KnowledgeChangeKind::EntityCreated,
+                entity_id: "poi:hotel-montreal-far".to_owned(),
+                changed_fields: HashSet::new(),
+                topic_tags: HashSet::from(["hotel".to_owned()]),
+                geo_point: Some((45.493, -73.7408)),
+                event_embedding: Some(vec![1.0, 0.0, 0.0]),
+            })
+            .await;
+        assert_eq!(r_far.implicit_invalidated, Vec::<String>::new());
+        assert_eq!(r_far.entries_preserved, 1);
+
+        // New hotel ~0.3 km from YUL (inside R_k = 0.8 km) -> MUST invalidate!
+        let r_near = cache
+            .on_knowledge_event(&KnowledgeChangeEvent {
+                event_id: "e-near".to_owned(),
+                namespace: "default".to_owned(),
+                kind: KnowledgeChangeKind::EntityCreated,
+                entity_id: "poi:hotel-yul-terminal".to_owned(),
+                changed_fields: HashSet::new(),
+                topic_tags: HashSet::from(["hotel".to_owned()]),
+                geo_point: Some((45.473, -73.7408)),
+                event_embedding: Some(vec![1.0, 0.0, 0.0]),
+            })
+            .await;
+        assert_eq!(r_near.implicit_invalidated, vec!["cache-yul-rk"]);
     }
 }

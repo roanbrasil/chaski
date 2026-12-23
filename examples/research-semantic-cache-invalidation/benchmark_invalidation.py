@@ -37,6 +37,19 @@ QUERY_PARAPHRASES = [
 ]
 
 
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_r = 6371.0088
+    d_lat = math.radians(lat2 - lat1)
+    d_lon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_lat / 2.0) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(d_lon / 2.0) ** 2
+    )
+    return earth_r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
 @dataclass
 class HotelPoi:
     poi_id: str
@@ -47,9 +60,7 @@ class HotelPoi:
     phone: str = "514-555-0100"
 
     def distance_km(self) -> float:
-        dlat = (self.lat - YUL_LAT) * 111.0
-        dlon = (self.lon - YUL_LON) * 111.0 * math.cos(math.radians(YUL_LAT))
-        return math.hypot(dlat, dlon)
+        return haversine_km(YUL_LAT, YUL_LON, self.lat, self.lon)
 
 
 @dataclass
@@ -238,8 +249,9 @@ def evaluate_strategy(
                     if not answer_actually_changed:
                         false_inval += 1
                     sem_entry = None
-            elif strategy == "Chaski Event-Driven":
+            elif strategy in ("Chaski Event-Driven (Static BBox)", "Chaski Event-Driven (Dynamic R_k)"):
                 maint += 1
+                ns = "bench-yul-rk" if "Dynamic" in strategy else "bench-yul-bbox"
                 if chaski_url:
                     rep = _chaski_http(
                         chaski_url,
@@ -247,7 +259,7 @@ def evaluate_strategy(
                         "/v1/ai/cache/events",
                         {
                             "event_id": item["event_id"],
-                            "namespace": "bench-yul",
+                            "namespace": ns,
                             "kind": item["kind"],
                             "entity_id": item["entity_id"],
                             "changed_fields": item["changed_fields"],
@@ -267,11 +279,14 @@ def evaluate_strategy(
                             inv = True
                     elif item["kind"] == "entity_created":
                         lat, lon = item["geo_point"]
-                        in_box = (
-                            YUL_BBOX["min_lat"] <= lat <= YUL_BBOX["max_lat"]
-                            and YUL_BBOX["min_lon"] <= lon <= YUL_BBOX["max_lon"]
-                        )
-                        if in_box and "hotel" in item["topic_tags"]:
+                        if "Dynamic" in strategy:
+                            in_scope = haversine_km(YUL_LAT, YUL_LON, lat, lon) <= sem_entry["r_k"]
+                        else:
+                            in_scope = (
+                                YUL_BBOX["min_lat"] <= lat <= YUL_BBOX["max_lat"]
+                                and YUL_BBOX["min_lon"] <= lon <= YUL_BBOX["max_lon"]
+                            )
+                        if in_scope and "hotel" in item["topic_tags"]:
                             inv = True
                     if inv:
                         if not answer_actually_changed:
@@ -318,14 +333,16 @@ def evaluate_strategy(
                 sem_entry = {"answer": truth, "step": item["step"], "entity_deps": set(truth)}
             continue
 
-        if strategy == "Chaski Event-Driven":
+        if strategy in ("Chaski Event-Driven (Static BBox)", "Chaski Event-Driven (Dynamic R_k)"):
+            ns = "bench-yul-rk" if "Dynamic" in strategy else "bench-yul-bbox"
+            r_k = max((pois[pid].distance_km() for pid in truth), default=0.0)
             if chaski_url:
                 res = _chaski_http(
                     chaski_url,
                     "POST",
                     "/v1/ai/cache/lookup",
                     {
-                        "namespace": "bench-yul",
+                        "namespace": ns,
                         "query": item["query"],
                         "query_embedding": item["embedding"],
                     },
@@ -337,28 +354,30 @@ def evaluate_strategy(
                         stale += 1
                 else:
                     recomps += 1
-                    _chaski_http(
-                        chaski_url,
-                        "POST",
-                        "/v1/ai/cache/entries",
-                        {
-                            "query": item["query"],
-                            "entry_id": "cache-yul-top3",
-                            "namespace": "bench-yul",
-                            "query_sha256": "",
-                            "query_embedding": [1.0, 0.0, 0.0],
-                            "answer": {"hotels": truth},
-                            "model_version": "bge-m3+gpt-4o-2026",
-                            "estimated_tokens": TOKENS_PER_AGENT_RUN,
-                            "entity_deps": truth,
-                            "relevant_fields": ["category", "coordinates", "status"],
-                            "topic_tags": ["hotel"],
-                            "spatial_scope": YUL_BBOX,
-                            "evidence_ids": [f"step-{item['step']}"],
-                            "inserted_epoch": 0,
-                        },
-                        token,
-                    )
+                    entry_body: dict[str, Any] = {
+                        "query": item["query"],
+                        "entry_id": f"cache-{ns}",
+                        "namespace": ns,
+                        "query_sha256": "",
+                        "query_embedding": [1.0, 0.0, 0.0],
+                        "answer": {"hotels": truth},
+                        "model_version": "bge-m3+gpt-4o-2026",
+                        "estimated_tokens": TOKENS_PER_AGENT_RUN,
+                        "entity_deps": truth,
+                        "relevant_fields": ["category", "coordinates", "status"],
+                        "topic_tags": ["hotel"],
+                        "evidence_ids": [f"step-{item['step']}"],
+                        "inserted_epoch": 0,
+                    }
+                    if "Dynamic" in strategy:
+                        entry_body["spatial_radius"] = {
+                            "center_lat": YUL_LAT,
+                            "center_lon": YUL_LON,
+                            "radius_km": r_k,
+                        }
+                    else:
+                        entry_body["spatial_scope"] = YUL_BBOX
+                    _chaski_http(chaski_url, "POST", "/v1/ai/cache/entries", entry_body, token)
             else:
                 if sem_entry is not None:
                     hits += 1
@@ -366,7 +385,12 @@ def evaluate_strategy(
                         stale += 1
                 else:
                     recomps += 1
-                    sem_entry = {"answer": truth, "step": item["step"], "entity_deps": set(truth)}
+                    sem_entry = {
+                        "answer": truth,
+                        "step": item["step"],
+                        "entity_deps": set(truth),
+                        "r_k": r_k,
+                    }
 
     return StrategyResult(
         name=strategy,
@@ -390,14 +414,15 @@ def run_benchmark(
         "ExactCache",
         "SemanticCache+TTL",
         "ExplicitDepInvalidation",
-        "Chaski Event-Driven",
+        "Chaski Event-Driven (Static BBox)",
+        "Chaski Event-Driven (Dynamic R_k)",
     ]
     return [
         evaluate_strategy(
             s,
             initial_pois,
             timeline,
-            chaski_url=chaski_url if s == "Chaski Event-Driven" else None,
+            chaski_url=chaski_url if s.startswith("Chaski") else None,
             token=token,
         ).to_dict()
         for s in strategies
