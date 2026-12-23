@@ -81,6 +81,9 @@ async fn three_node_raft_election_replication_failover_split_brain_and_catchup()
     assert_eq!(r1.raft_term, 1);
     assert_eq!(r1.first_sequence, 1);
 
+    // The write is acknowledged at quorum. Followers apply after the next round.
+    assert_eq!(nodes[0].heartbeat().await.unwrap(), 3);
+
     // All 3 nodes applied msg-1 to their durable EmbeddedLogStore
     for node in &nodes {
         let recs = node
@@ -137,6 +140,7 @@ async fn three_node_raft_election_replication_failover_split_brain_and_catchup()
     assert_eq!(r2.raft_term, 2);
 
     // Node 2 and Node 3 both have msg-2; isolated Node 1 does not yet
+    assert_eq!(nodes[1].heartbeat().await.unwrap(), 2);
     assert_eq!(
         nodes[2]
             .store()
@@ -187,7 +191,7 @@ async fn durable_reopen_keeps_vote_and_does_not_duplicate_committed_data() {
         .recover(dir.path())
     };
     let stream = StreamId::new("default", "durable");
-    let node = open(1).await.unwrap();
+    let node = Arc::new(open(1).await.unwrap());
     assert!(node.start_election().await);
     node.propose_append(
         stream.clone(),

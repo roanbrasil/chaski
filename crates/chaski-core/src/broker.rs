@@ -25,6 +25,8 @@ use crate::envelope::{
 };
 use crate::error::{BrokerError, BrokerResult};
 
+mod replication;
+
 const BROADCAST_CAPACITY: usize = 4096;
 
 /// Result of publishing an event to a stream.
@@ -142,7 +144,8 @@ pub struct Broker {
     lightweight: bool,
     log: Arc<EmbeddedLogStore>,
     writers: std::sync::OnceLock<crate::append_queue::Writers>,
-    quorum: Option<Arc<chaski_log::RaftNode>>,
+    quorum: std::sync::OnceLock<Arc<chaski_log::RaftNode>>,
+    replication: replication::Replication,
     meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
@@ -250,12 +253,15 @@ impl Broker {
         }
         let dir = root.join("quorum-v1");
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
+        let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
+        // The hook needs the broker and the node needs the hook, so the node is attached last.
         let node = Arc::new(
             chaski_log::RaftNode::new(id, peers, store, transport)
+                .with_hook(broker.raft_hook())
                 .recover(&dir)
                 .await?,
         );
-        let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&node)))?;
+        broker.attach_raft(Arc::clone(&node))?;
         Ok((broker, node))
     }
 
@@ -263,14 +269,14 @@ impl Broker {
         data_dir: &Path,
         lightweight: bool,
         metadata_dir: Option<&Path>,
-        quorum: Option<Arc<chaski_log::RaftNode>>,
+        shared_log: Option<Arc<EmbeddedLogStore>>,
     ) -> BrokerResult<Arc<Self>> {
         let (metadata_path, store) = crate::volumes::open(data_dir, metadata_dir)?;
         let meta = Arc::new(store);
-        let log = if let Some(node) = &quorum {
-            Arc::clone(node.store())
-        } else {
-            Arc::new(EmbeddedLogStore::open(data_dir)?)
+        let clustered = shared_log.is_some();
+        let log = match shared_log {
+            Some(log) => log,
+            None => Arc::new(EmbeddedLogStore::open(data_dir)?),
         };
         #[cfg(unix)]
         let metadata_identity = {
@@ -292,7 +298,8 @@ impl Broker {
             readiness: Arc::default(),
             commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
             lightweight,
-            quorum,
+            quorum: std::sync::OnceLock::new(),
+            replication: replication::Replication::default(),
             log,
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
@@ -302,7 +309,7 @@ impl Broker {
             schema_validator: RwLock::new(None),
         });
 
-        if broker.quorum.is_none() {
+        if !clustered {
             broker.spawn_background_tasks();
         }
         Ok(broker)
@@ -373,7 +380,7 @@ impl Broker {
     /// # Errors
     /// Returns storage errors.
     pub async fn maintain_streams(&self) -> BrokerResult<()> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -421,7 +428,7 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] or [`BrokerError::StreamAlreadyExists`].
     pub fn create_stream(&self, mut config: StreamConfig) -> BrokerResult<StreamSummary> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             if config.compaction_enabled
                 || config.retention_max_age_ms != 0
                 || config.retention_max_bytes != 0
@@ -515,7 +522,14 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on storage failure.
     pub async fn delete_stream(&self, namespace: &str, name: &str) -> BrokerResult<bool> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
+            // The deletion would reach only this member, and recovery would restore the data
+            // from the Raft log on its next restart.
+            return Err(BrokerError::InvalidArgument(
+                "deleting a stream is not supported on a clustered broker".into(),
+            ));
+        }
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -541,7 +555,7 @@ impl Broker {
         stream: &str,
         partitions: u32,
     ) -> BrokerResult<()> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -644,7 +658,7 @@ impl Broker {
         namespace: &str,
         name: &str,
     ) -> BrokerResult<CompactionStats> {
-        if self.quorum.is_some() {
+        if self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "quorum log topology is immutable".into(),
             ));
@@ -718,12 +732,14 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
+    #[allow(clippy::too_many_lines)]
     pub async fn publish(
         &self,
         namespace: &str,
         stream: &str,
         mut event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
+        self.require_leader()?;
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
         let meta = self
@@ -746,9 +762,13 @@ impl Broker {
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
-        let _guard = self.lock_message(&message_id).await;
+        let mut guard = Some(self.lock_message(&message_id).await);
         let payload_sha256 = sha256_hex(&event.payload);
-        if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
+        let known = match self.recent_receipt(&id, &message_id) {
+            Some(recent) => Some(recent),
+            None => self.meta.get_idempotency(&id, &message_id)?,
+        };
+        if let Some(existing) = known {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
                 return Err(BrokerError::IdempotencyConflict {
                     message_id,
@@ -768,7 +788,7 @@ impl Broker {
         let current_ns = now_ns();
         let record = envelope_to_log_record(&event);
 
-        if self.quorum.is_some() && event.deliver_at_ns > current_ns {
+        if self.raft().is_some() && event.deliver_at_ns > current_ns {
             return Err(BrokerError::InvalidArgument(
                 "delayed quorum writes are unsupported".into(),
             ));
@@ -806,31 +826,51 @@ impl Broker {
         }
 
         let partition = self.select_partition(&event.partition_key, meta.config.partitions);
-        let receipt = self
-            .append_publish(&id, partition, meta.config.fsync_policy, record)
-            .await?;
-
-        self.commits
-            .publish(
+        if self.raft().is_some() {
+            // A quorum round can take seconds. Holding the bucket would queue unrelated
+            // events behind it. Apply decides repetitions from the log, so the lock is not needed.
+            guard.take();
+        }
+        // In cluster mode the applied entry stores the receipt and wakes subscribers on every node.
+        let replicated = self
+            .replicate(
                 &id,
+                &meta,
+                partition,
+                meta.config.fsync_policy,
+                record.clone(),
                 &message_id,
-                &chaski_log::IdempotencyRecord {
-                    partition,
-                    sequence: receipt.first_sequence,
-                    timestamp_ns: receipt.timestamp_ns,
-                    payload_sha256,
-                },
+                &payload_sha256,
             )
             .await?;
-
-        self.notify_stream(&id).await;
+        let (receipt, deduplicated) = if let Some(outcome) = replicated {
+            outcome
+        } else {
+            let receipt = self
+                .append_publish(&id, partition, meta.config.fsync_policy, record)
+                .await?;
+            self.commits
+                .publish(
+                    &id,
+                    &message_id,
+                    &chaski_log::IdempotencyRecord {
+                        partition,
+                        sequence: receipt.first_sequence,
+                        timestamp_ns: receipt.timestamp_ns,
+                        payload_sha256,
+                    },
+                )
+                .await?;
+            self.notify_stream(&id).await;
+            (receipt, false)
+        };
 
         Ok(PublishOutcome {
             message_id,
-            partition,
+            partition: receipt.partition,
             sequence: receipt.first_sequence,
             timestamp_ns: receipt.timestamp_ns,
-            deduplicated: false,
+            deduplicated,
         })
     }
 
@@ -839,7 +879,7 @@ impl Broker {
     /// # Errors
     /// Rejects invalid counts, quorum mode and repeated configuration.
     pub fn segment_writers(&self, count: usize) -> BrokerResult<()> {
-        if !(1..=16).contains(&count) || self.quorum.is_some() {
+        if !(1..=16).contains(&count) || self.raft().is_some() {
             return Err(BrokerError::InvalidArgument(
                 "expected 1..16 standalone segment lanes".into(),
             ));
@@ -861,7 +901,7 @@ impl Broker {
         {
             return Ok(writers.append(id, partition, record).await?);
         }
-        if let Some(node) = &self.quorum {
+        if let Some(node) = self.raft() {
             Ok(node
                 .propose_append(
                     id.clone(),

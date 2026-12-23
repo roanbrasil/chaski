@@ -549,6 +549,7 @@ name = "chaski-core"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "chaski-log",
@@ -654,6 +655,7 @@ version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "crc32fast",
  "criterion",

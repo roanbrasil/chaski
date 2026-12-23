@@ -13,10 +13,10 @@ pub use embedded::EmbeddedLogStore;
 pub use error::{LogError, LogResult};
 pub use meta::MetaStore;
 pub use raft::{
-    AppendEntriesRequest, AppendEntriesResponse, ClusterStatus, InMemoryNodeTransport,
-    InMemoryRaftNetwork, NodeId, RaftCommand, RaftEntry, RaftLogStore, RaftNode, RaftRole,
-    RaftSequencer, RaftTransport, ReplicatedRecord, RequestVoteRequest, RequestVoteResponse,
-    SingleNodeTransport,
+    AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
+    InMemoryNodeTransport, InMemoryRaftNetwork, NodeId, RaftCommand, RaftEntry, RaftLogStore,
+    RaftNode, RaftRole, RaftSequencer, RaftTiming, RaftTransport, ReplicatedRecord,
+    RequestVoteRequest, RequestVoteResponse, SingleNodeTransport,
 };
 pub use segment::{PartitionLog, SegmentOptions};
 pub use store::{LocalSequencer, LogStore, Sequencer};

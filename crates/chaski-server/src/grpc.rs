@@ -642,7 +642,11 @@ impl AdminService for GrpcAdminService {
             .config
             .ok_or_else(|| Status::invalid_argument("missing stream config"))?;
         let cfg = proto_to_stream_config(proto_cfg);
-        let summary = self.broker.create_stream(cfg).map_err(map_broker_err)?;
+        let summary = self
+            .broker
+            .create_stream_replicated(cfg)
+            .await
+            .map_err(map_broker_err)?;
         Ok(Response::new(summary_to_proto(summary)))
     }
 
@@ -848,6 +852,29 @@ fn map_broker_err(err: BrokerError) -> Status {
             Status::invalid_argument(err.to_string())
         }
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
+        BrokerError::Log(
+            chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
+        ) => Status::unavailable(err.to_string()),
         BrokerError::Log(_) | BrokerError::Decode(_) => Status::internal(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod quorum_status_tests {
+    use super::*;
+    use chaski_log::LogError;
+
+    #[test]
+    fn a_missing_majority_or_leader_is_unavailable_and_other_log_errors_stay_internal() {
+        let code = |e: LogError| map_broker_err(BrokerError::Log(e)).code();
+        assert_eq!(
+            code(LogError::NoQuorum { acks: 1, needed: 2 }),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            code(LogError::NotLeader { leader_id: None }),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(code(LogError::Meta("disk".into())), tonic::Code::Internal);
     }
 }
