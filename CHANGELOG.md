@@ -13,12 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `Broker::open_quorum` replicates stream definitions (with their original `stream_id`) and idempotency receipts through an `ApplyHook`. `Broker::create_stream_replicated` returns after a majority holds the stream.
   - The quorum server now elects a leader and heartbeats on its own. Set `CHASKI_CLUSTER_AUTO_ELECT=false` (or `ClusterConfig::auto_elect = false`) to elect by hand through `/admin/v1/cluster/elect`.
 
+- **Replicated consumer-group state.** Cursors, in-flight leases, ACKs (with audit receipts), NACK/retry/dead-letter transitions and manual seek/reset are Raft entries applied identically on every member. After a change of leader the new leader redelivers unacknowledged records once, and never an acknowledged one. Only the leader dispatches and acknowledges; a follower answers 503.
+- **A new leader serves only after it applied what was acknowledged before its term** (`RaftNode::is_serving`). Requests wait up to 2 s for it, then answer a retryable 503.
+
 ### Changed
+- `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- Offsets, ACKs, permissions, schemas and audit state; snapshots are not transferable between nodes.
+- Permissions, schemas and audit-writer state; snapshots are not transferable between nodes.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 

@@ -761,6 +761,7 @@ impl AdminService for GrpcAdminService {
                 req.partition,
                 req.sequence,
             )
+            .await
             .map_err(map_broker_err)?;
         Ok(Response::new(ResetCursorResponse { reset: true }))
     }
