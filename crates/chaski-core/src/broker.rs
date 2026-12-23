@@ -897,6 +897,66 @@ impl Broker {
         })
     }
 
+    /// Durably appends a batch of system audit `CloudEventEnvelope` records to partition `0`
+    /// of a schemaless system stream in a single `FsyncPolicy::Always` writev + fdatasync,
+    /// preserving strict FIFO ordering without redundant per-message idempotency `redb` commits.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError`] if the batch is empty or durable storage fails.
+    pub async fn append_audit_batch(
+        &self,
+        namespace: &str,
+        stream: &str,
+        mut events: Vec<CloudEventEnvelope>,
+    ) -> BrokerResult<chaski_log::AppendReceipt> {
+        if events.is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "audit batch must not be empty".to_owned(),
+            ));
+        }
+        let ns = normalize_namespace(namespace);
+        let id = StreamId::new(&ns, stream);
+        let meta = if let Some(existing) = self.meta.get_stream(&id)? {
+            existing
+        } else {
+            let mut cfg = StreamConfig::new(&ns, stream);
+            cfg.schemaless = true;
+            cfg.partitions = 1;
+            cfg.fsync_policy = chaski_log::FsyncPolicy::Always;
+            match self.create_stream(cfg) {
+                Ok(_) | Err(BrokerError::StreamAlreadyExists { .. }) => self
+                    .meta
+                    .get_stream(&id)?
+                    .ok_or_else(|| BrokerError::StreamNotFound {
+                        namespace: ns.clone(),
+                        name: stream.to_owned(),
+                    })?,
+                Err(err) => return Err(err),
+            }
+        };
+        if meta.config.partitions != 1 {
+            return Err(BrokerError::InvalidArgument(format!(
+                "audit stream '{ns}/{stream}' must have exactly 1 partition (found {})",
+                meta.config.partitions
+            )));
+        }
+        let mut records = Vec::with_capacity(events.len());
+        for event in &mut events {
+            normalize_envelope(event);
+            records.push(envelope_to_log_record(event));
+        }
+        let receipt = if let Some(node) = self.quorum.get() {
+            node.propose_append(id.clone(), 0, chaski_log::FsyncPolicy::Always, records)
+                .await?
+        } else {
+            self.log
+                .append(&id, 0, chaski_log::FsyncPolicy::Always, records)
+                .await?
+        };
+        self.notify_stream(&id).await;
+        Ok(receipt)
+    }
+
     /// Enable bounded durable segment lanes at startup.
     ///
     /// # Errors

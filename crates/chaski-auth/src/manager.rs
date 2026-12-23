@@ -9,7 +9,7 @@ use chaski_core::{Broker, now_ns};
 use serde_json::json;
 use tokio::sync::RwLock;
 
-use crate::audit::{AuditChain, AuditEntry, AuditVerifyReport};
+use crate::audit::{AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport};
 use crate::egress::{EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget};
 use crate::error::{AuthError, AuthResult};
 use crate::governance::{
@@ -31,6 +31,7 @@ use crate::store::SecurityStore;
 const STORE_KEY_EGRESS: &str = "egress.policy";
 const STORE_KEY_GUARDRAILS: &str = "guardrails.policy";
 const STORE_KEY_ENFORCE: &str = "auth.enforce_mode";
+const STORE_KEY_AUDIT_POLICY: &str = "auth.audit_policy";
 
 fn trust_mtls_header_from_env() -> bool {
     std::env::var("CHASKI_TRUST_MTLS_PROXY_HEADER")
@@ -93,6 +94,9 @@ impl SecurityManager {
     pub fn open(broker: Arc<Broker>, enforce_mode: bool, db_path: &Path) -> AuthResult<Self> {
         let store = Arc::new(SecurityStore::open(db_path).map_err(AuthError::InvalidPolicy)?);
         let audit = AuditChain::new(Arc::clone(&broker));
+        if let Some(saved_policy) = store.get_json::<AuditPolicy>(STORE_KEY_AUDIT_POLICY) {
+            audit.set_policy(saved_policy);
+        }
         let egress_policy = store
             .get_json::<EgressPolicy>(STORE_KEY_EGRESS)
             .unwrap_or_else(EgressPolicy::from_env);
@@ -377,6 +381,26 @@ impl SecurityManager {
         }
     }
 
+    /// Returns live telemetry for the dedicated batched audit writer.
+    #[must_use]
+    pub fn audit_stats(&self) -> AuditStats {
+        self.audit.stats()
+    }
+
+    /// Returns the active [`AuditPolicy`] (`BestEffort` vs `Mandatory`).
+    #[must_use]
+    pub fn audit_policy(&self) -> AuditPolicy {
+        self.audit.policy()
+    }
+
+    /// Updates and persists the [`AuditPolicy`] for regulated environments.
+    pub fn set_audit_policy(&self, policy: AuditPolicy) {
+        self.audit.set_policy(policy);
+        if let Some(store) = &self.store {
+            let _ = store.put_json(STORE_KEY_AUDIT_POLICY, &policy);
+        }
+    }
+
     /// Configures whether the reverse-proxy `X-Client-Cert-Subject` header is trusted for mTLS
     /// authentication (defaults to `false` to prevent header spoofing).
     pub fn set_trust_mtls_header(&self, trust: bool) {
@@ -507,17 +531,31 @@ impl SecurityManager {
             Err(e) => ("deny", e.to_string()),
         };
         let action_str = format!("{:?}", req.action).to_ascii_lowercase();
-        self.audit
-            .append(
-                &principal.subject,
-                &action_str,
-                req.namespace,
-                req.stream,
-                req.event_type,
-                outcome,
-                &reason,
-            )
-            .await;
+        if self.audit.policy() == AuditPolicy::Mandatory {
+            self.audit
+                .try_append(
+                    &principal.subject,
+                    &action_str,
+                    req.namespace,
+                    req.stream,
+                    req.event_type,
+                    outcome,
+                    &reason,
+                )
+                .await?;
+        } else {
+            self.audit
+                .append(
+                    &principal.subject,
+                    &action_str,
+                    req.namespace,
+                    req.stream,
+                    req.event_type,
+                    outcome,
+                    &reason,
+                )
+                .await;
+        }
         res
     }
 

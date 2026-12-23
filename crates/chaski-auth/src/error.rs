@@ -42,6 +42,10 @@ pub enum AuthError {
         reason: String,
     },
 
+    /// Dedicated audit writer queue saturated (backpressure) or durable batch write failed.
+    #[error("audit unavailable: {0}")]
+    AuditUnavailable(String),
+
     /// Invalid policy or ACL rule definition.
     #[error("invalid policy: {0}")]
     InvalidPolicy(String),

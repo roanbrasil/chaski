@@ -25,8 +25,8 @@ pub mod sandbox;
 pub mod store;
 
 pub use audit::{
-    AuditChain, AuditEntry, AuditVerifyReport, GENESIS_HASH, SECURITY_AUDIT_STREAM,
-    verify_audit_chain,
+    AuditChain, AuditEntry, AuditPolicy, AuditStats, AuditVerifyReport, GENESIS_HASH,
+    SECURITY_AUDIT_STREAM, verify_audit_chain,
 };
 pub use egress::{
     EgressFirewall, EgressPolicy, EgressViolation, ValidatedTarget, host_matches_pattern,

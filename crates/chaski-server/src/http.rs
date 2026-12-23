@@ -736,6 +736,7 @@ fn auth_err_to_response(err: &AuthError) -> Response {
             StatusCode::UNAUTHORIZED
         }
         AuthError::Forbidden(_) | AuthError::NamespaceViolation { .. } => StatusCode::FORBIDDEN,
+        AuthError::AuditUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (
