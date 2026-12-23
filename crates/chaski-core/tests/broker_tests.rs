@@ -508,12 +508,22 @@ async fn quorum_streams_and_receipts_reach_followers_and_survive_failover() {
     );
 }
 
-async fn quorum_cluster() -> (
+type TestCluster = (
     tempfile::TempDir,
     std::sync::Arc<chaski_log::InMemoryRaftNetwork>,
     Vec<std::sync::Arc<Broker>>,
     Vec<std::sync::Arc<chaski_log::RaftNode>>,
-) {
+);
+
+async fn quorum_cluster() -> TestCluster {
+    quorum_cluster_with(|inner| std::sync::Arc::new(inner)).await
+}
+
+async fn quorum_cluster_with(
+    transport: impl Fn(
+        chaski_log::InMemoryNodeTransport,
+    ) -> std::sync::Arc<dyn chaski_log::RaftTransport>,
+) -> TestCluster {
     use chaski_log::{InMemoryNodeTransport, InMemoryRaftNetwork};
     use std::sync::Arc;
     let root = tempdir().unwrap();
@@ -525,7 +535,7 @@ async fn quorum_cluster() -> (
             &root.path().join(id.to_string()),
             id,
             vec![1, 2, 3],
-            Arc::new(InMemoryNodeTransport::new(id, network.clone())),
+            transport(InMemoryNodeTransport::new(id, network.clone())),
         )
         .await
         .unwrap();
@@ -836,4 +846,181 @@ async fn grouped_segment_receipts_match_data_after_reopen() {
         assert_eq!(receipts.remove(&msg.sequence), Some(msg.event.unwrap().id));
     }
     assert!(receipts.is_empty());
+}
+
+/// Hold the quorum response past the visibility timeout without slowing unrelated writes.
+#[derive(Debug)]
+struct SlowDelivery {
+    inner: chaski_log::InMemoryNodeTransport,
+    started: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl chaski_log::RaftTransport for SlowDelivery {
+    async fn request_vote(
+        &self,
+        target: chaski_log::NodeId,
+        req: chaski_log::RequestVoteRequest,
+    ) -> chaski_log::LogResult<chaski_log::RequestVoteResponse> {
+        self.inner.request_vote(target, req).await
+    }
+    async fn append_entries(
+        &self,
+        target: chaski_log::NodeId,
+        req: chaski_log::AppendEntriesRequest,
+    ) -> chaski_log::LogResult<chaski_log::AppendEntriesResponse> {
+        if req.entries.iter().any(|entry| {
+            matches!(&entry.command,
+            chaski_log::RaftCommand::Control { kind, body }
+            if kind == "consumer.op" && body.contains("delivery_id") && !body.contains("Ack"))
+        }) {
+            self.started.notify_one();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        self.inner.append_entries(target, req).await
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Ack,
+    Disconnect,
+    Failover,
+    Retry,
+    Expire,
+}
+
+async fn stalled_delivery(scenario: Scenario) {
+    use std::sync::Arc;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (_root, network, brokers, nodes) = quorum_cluster_with(|inner| {
+        Arc::new(SlowDelivery {
+            inner,
+            started: started.clone(),
+        })
+    })
+    .await;
+    let (broker, node) = (&brokers[0], &nodes[0]);
+    assert!(node.start_election().await);
+    let mut cfg = StreamConfig::new("default", "jobs");
+    let limit = if scenario == Scenario::Retry { 2 } else { 1 };
+    cfg.max_deliveries = limit;
+    broker.create_stream_replicated(cfg).await.unwrap();
+    broker
+        .publish("default", "jobs", make_event("slow", "k", "slow"))
+        .await
+        .unwrap();
+    let options = || SubscriptionOptions {
+        visibility_timeout_ms: 80,
+        max_deliveries: limit,
+        ..group_options("slow", "worker")
+    };
+    let mut rx = broker.subscribe(options()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let broker = if scenario == Scenario::Failover {
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending = broker
+                    .list_group_in_flight("default", "jobs", "slow")
+                    .unwrap();
+                if let Some(reservation) = pending.first() {
+                    assert_eq!((reservation.attempt, reservation.visible_at_ns), (0, 0));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        node.heartbeat().await.unwrap();
+        network.isolate(1).await;
+        let (next, successor) = (&brokers[1], &nodes[1]);
+        assert!(successor.start_election().await);
+        rx = next.subscribe(options()).await.unwrap();
+        next
+    } else {
+        if scenario == Scenario::Disconnect {
+            drop(rx);
+            rx = broker.subscribe(options()).await.unwrap();
+        }
+        broker
+    };
+    let result = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+    assert!(
+        broker.stream_metadata("default", "jobs.dlq").is_err(),
+        "dead-lettered before delivery"
+    );
+    let mut delivery = result.unwrap().unwrap();
+    assert_eq!(delivery.delivery_attempt, 1);
+    if scenario == Scenario::Retry {
+        let nack = broker
+            .nack("default", "jobs", "slow", &delivery.delivery_id, "retry", 1)
+            .await
+            .unwrap();
+        assert!(nack.requeued);
+        delivery = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.delivery_attempt, 2);
+    }
+    if scenario == Scenario::Expire {
+        assert_dead_lettered(broker).await;
+        return;
+    }
+    assert!(
+        broker
+            .ack_async("default", "jobs", "slow", &delivery.delivery_id)
+            .await
+            .unwrap()
+    );
+    assert!(broker.stream_metadata("default", "jobs.dlq").is_err());
+}
+
+#[tokio::test]
+async fn stalled_quorum_allows_immediate_ack() {
+    stalled_delivery(Scenario::Ack).await;
+}
+
+#[tokio::test]
+async fn stalled_quorum_disconnect_does_not_consume_an_attempt() {
+    stalled_delivery(Scenario::Disconnect).await;
+}
+
+#[tokio::test]
+async fn stalled_quorum_retry_allows_immediate_ack() {
+    stalled_delivery(Scenario::Retry).await;
+}
+
+#[tokio::test]
+async fn stalled_quorum_unacked_delivery_still_reaches_dlq() {
+    stalled_delivery(Scenario::Expire).await;
+}
+
+#[tokio::test]
+async fn stalled_quorum_recovers_unsent_reservation_on_new_leader() {
+    stalled_delivery(Scenario::Failover).await;
+}
+
+async fn assert_dead_lettered(broker: &std::sync::Arc<Broker>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while broker.stream_metadata("default", "jobs.dlq").is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut dlq = broker
+            .subscribe(SubscriptionOptions {
+                stream: "jobs.dlq".to_owned(),
+                consumer_group: String::new(),
+                ..group_options("slow", "reader")
+            })
+            .await
+            .unwrap();
+        let event = dlq.recv().await.unwrap().event.unwrap();
+        assert_eq!(event.payload, Bytes::from_static(b"slow"));
+    })
+    .await
+    .unwrap();
 }
