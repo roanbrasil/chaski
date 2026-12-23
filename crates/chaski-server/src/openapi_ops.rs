@@ -564,6 +564,13 @@ pub(crate) const OPERATIONS: &[(&str, &str, &str, &str, &str)] = &[
         "200",
     ),
     (
+        "/v1/ai/cache/feedback",
+        "post",
+        "AI-Native Governance",
+        "Adjust the similarity threshold from a judged hit",
+        "200",
+    ),
+    (
         "/v1/ai/cache/stats",
         "get",
         "AI-Native Governance",

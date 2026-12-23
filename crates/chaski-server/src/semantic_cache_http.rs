@@ -8,7 +8,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chaski_gateway_ai::{EventDrivenSemanticCache, GroundedCacheEntry, KnowledgeChangeEvent};
+use chaski_gateway_ai::{
+    EventDrivenSemanticCache, GroundedCacheEntry, KnowledgeChangeEvent, LookupOptions,
+};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -17,15 +19,14 @@ struct SemanticCacheState {
 }
 
 /// Builds the `/v1/ai/cache/*` router.
-pub fn build_semantic_cache_router() -> Router {
-    let state = SemanticCacheState {
-        cache: Arc::new(EventDrivenSemanticCache::default()),
-    };
+pub fn build_semantic_cache_router(cache: Arc<EventDrivenSemanticCache>) -> Router {
+    let state = SemanticCacheState { cache };
 
     Router::new()
         .route("/v1/ai/cache/entries", post(insert_entry))
         .route("/v1/ai/cache/lookup", post(lookup_entry))
         .route("/v1/ai/cache/events", post(on_knowledge_event))
+        .route("/v1/ai/cache/feedback", post(report_feedback))
         .route("/v1/ai/cache/stats", get(get_stats))
         .route("/v1/ai/cache/decisions", get(get_decisions))
         .with_state(state)
@@ -70,6 +71,8 @@ struct LookupRequest {
     namespace: String,
     query: String,
     query_embedding: Vec<f32>,
+    #[serde(flatten)]
+    options: LookupOptions,
 }
 
 fn default_namespace() -> String {
@@ -82,7 +85,12 @@ async fn lookup_entry(
 ) -> impl IntoResponse {
     match state
         .cache
-        .lookup(&req.namespace, &req.query, &req.query_embedding)
+        .lookup_with_options(
+            &req.namespace,
+            &req.query,
+            &req.query_embedding,
+            &req.options,
+        )
         .await
     {
         Some((entry, similarity)) => Json(serde_json::json!({
@@ -96,6 +104,21 @@ async fn lookup_entry(
             "entry": serde_json::Value::Null,
         })),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedbackRequest {
+    hit_was_correct: bool,
+}
+
+async fn report_feedback(
+    State(state): State<SemanticCacheState>,
+    Json(req): Json<FeedbackRequest>,
+) -> impl IntoResponse {
+    let threshold = state.cache.report_feedback(req.hit_was_correct).await;
+    Json(serde_json::json!({
+        "current_similarity_threshold": threshold,
+    }))
 }
 
 async fn on_knowledge_event(

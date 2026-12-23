@@ -6,9 +6,8 @@
 
 use std::path::Path;
 
-use aes_gcm::aead::rand_core::RngCore as _;
 use aes_gcm::aead::{Aead as _, KeyInit as _, OsRng, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::{AeadCore as _, Aes256Gcm, Nonce};
 use chaski_core::RegistryStore;
 
 use crate::privacy::configured_kek;
@@ -96,11 +95,10 @@ impl RegistryStore for SealedStore {
         let Some(cipher) = &self.cipher else {
             return self.store.write(key, value);
         };
-        let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        let nonce = Aes256Gcm::generate_nonce(OsRng);
         let sealed = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                &nonce,
                 Payload {
                     msg: value,
                     aad: key.as_bytes(),
@@ -108,7 +106,7 @@ impl RegistryStore for SealedStore {
             )
             .map_err(|e| e.to_string())?;
         self.store
-            .write(key, &[SEALED_PREFIX, &nonce, &sealed].concat())
+            .write(key, &[SEALED_PREFIX, nonce.as_slice(), &sealed].concat())
     }
 }
 
@@ -117,12 +115,13 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::privacy::random_key;
 
     #[test]
     fn values_are_sealed_bound_to_their_key_and_refused_without_the_right_kek() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.redb");
-        let (kek, other) = ([7u8; 32], [8u8; 32]);
+        let (kek, other) = (random_key(), random_key());
 
         let open = SealedStore::with_kek(&path, None).unwrap();
         open.write("webhooks", b"signing-secret").unwrap();
