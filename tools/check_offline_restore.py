@@ -9,10 +9,10 @@ from check_closed_broker import BIN, Broker, disposable, kek
 EVENTS = "/v1/namespaces/default/streams/orders/events"
 
 
-def grant(broker, stream_id, role, admin):
+def grant(broker, stream_id, role, admin, name="orders"):
     status, result = broker.call(
         "POST",
-        "/admin/v1/streams/default/orders/access",
+        f"/admin/v1/streams/default/{name}/access",
         {
             "stream_id": stream_id,
             "principal": "drill",

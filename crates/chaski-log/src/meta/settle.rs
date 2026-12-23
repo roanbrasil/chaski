@@ -18,6 +18,8 @@ pub(super) const SETTLED: TableDefinition<'_, &str, u64> = TableDefinition::new(
 /// A receipt whose event is stored but maybe not synced.
 #[derive(Debug, Clone)]
 pub struct Unsettled {
+    /// Stream incarnation that owns this note. Never persisted in the note key.
+    pub stream_id: String,
     /// Partition of the event, as [`partition_key`] writes it.
     pub partition: String,
     /// Sequence of the event.
@@ -47,7 +49,37 @@ pub struct Recovery {
 
 /// Settled sequences that wait for an earlier one, per partition. Publications finish out of
 /// order, so a batch often misses a sequence that the next one brings.
-pub(super) type Ahead = BTreeMap<String, BTreeSet<u64>>;
+pub(super) type Ahead = BTreeMap<String, (String, BTreeSet<u64>)>;
+
+/// Read each stream identity once per transaction, including when old and
+/// new receipts for the same partition happen to share a batch.
+#[derive(Default)]
+pub(super) struct Generations(BTreeMap<String, String>);
+
+#[derive(serde::Deserialize)]
+struct Identity {
+    stream_id: String,
+}
+
+impl Generations {
+    pub(super) fn matches(&mut self, tx: &WriteTransaction, item: &Unsettled) -> LogResult<bool> {
+        let Some((name, _)) = item.partition.rsplit_once('/') else {
+            return Ok(false);
+        };
+        if let Some(id) = self.0.get(name) {
+            return Ok(id == &item.stream_id);
+        }
+        let streams = tx.open_table(STREAMS_TABLE).map_err(meta_error)?;
+        let Some(raw) = streams.get(name).map_err(meta_error)? else {
+            return Ok(false);
+        };
+        let id = serde_json::from_str::<Identity>(raw.value())?.stream_id;
+        let matches = id == item.stream_id;
+        self.0.insert(name.to_owned(), id);
+        Ok(matches)
+    }
+}
+
 /// More than this in one partition means that the missing receipt will not come. A restart then
 /// reads the log from there.
 const MAX_AHEAD: usize = 100_000;
@@ -59,8 +91,12 @@ pub(super) fn settle(
 ) -> LogResult<()> {
     let mut rows = tx.open_table(UNSETTLED).map_err(meta_error)?;
     let mut touched = BTreeSet::new();
+    let mut generations = Generations::default();
     for item in items {
-        // Without a note, the stream was deleted meanwhile.
+        // Check before removing a row. A replacement can reuse the same sequence.
+        if !generations.matches(tx, item)? {
+            continue;
+        }
         if rows
             .remove(item.row().as_str())
             .map_err(meta_error)?
@@ -69,21 +105,27 @@ pub(super) fn settle(
             continue;
         }
         touched.insert(item.partition.as_str());
-        ahead
-            .entry(item.partition.clone())
-            .or_default()
-            .insert(item.sequence);
+        let (generation, sequences) = ahead.entry(item.partition.clone()).or_default();
+        if *generation != item.stream_id {
+            generation.clone_from(&item.stream_id);
+            sequences.clear();
+        }
+        sequences.insert(item.sequence);
     }
     let mut settled = tx.open_table(SETTLED).map_err(meta_error)?;
     for partition in touched {
-        let Some(sequences) = ahead.get_mut(partition) else {
+        let Some((_, sequences)) = ahead.get_mut(partition) else {
             continue;
         };
         let mut end = settled
             .get(partition)
             .map_err(meta_error)?
             .map_or(0, |v| v.value());
-        while let Some(sequence) = sequences.first().copied().filter(|s| *s <= end + 1) {
+        while let Some(sequence) = sequences
+            .first()
+            .copied()
+            .filter(|s| *s <= end.saturating_add(1))
+        {
             sequences.pop_first();
             end = end.max(sequence);
         }
@@ -275,6 +317,9 @@ mod tests {
     fn gaps_and_late_batches_never_advance_or_regress_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let store = MetaStore::open(&dir.path().join("meta.redb")).unwrap();
+        let stream = store
+            .create_stream(StreamConfig::new("default", "orders"), 0)
+            .unwrap();
         let key = "default/orders/0";
         let mut ahead = Ahead::new();
         let mut commit = |seqs: &[u64]| {
@@ -282,6 +327,7 @@ mod tests {
             let items: Vec<_> = seqs
                 .iter()
                 .map(|&sequence| Unsettled {
+                    stream_id: stream.stream_id.clone(),
                     partition: key.into(),
                     sequence,
                 })

@@ -25,7 +25,7 @@ pub use semantic_cache::{
 pub use semantic_invalidation::{
     DecisionEvidenceRecord, EventDrivenSemanticCache, GeoBoundingBox, GeoRadiusScope,
     GroundedCacheEntry, InvalidationReport, KnowledgeChangeEvent, KnowledgeChangeKind,
-    SemanticInvalidationStats,
+    LookupOptions, SemanticInvalidationStats,
 };
 pub use types::{
     CallContext, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,

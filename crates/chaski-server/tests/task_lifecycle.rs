@@ -391,6 +391,17 @@ async fn only_the_assigned_agent_reports_on_a_task() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{stream}: {body}");
     }
 
+    // Agents read their own work only.
+    let work = "/v1/namespaces/default/streams/agent.worker.tasks/events";
+    for (token, expected) in [
+        (&worker, StatusCode::OK),
+        (&peer, StatusCode::FORBIDDEN),
+        (&tenant, StatusCode::OK),
+    ] {
+        let (status, body) = node.call(Method::GET, work, Some(token), json!({})).await;
+        assert_eq!(status, expected, "{body}");
+    }
+
     assert_eq!(finish(Some(&worker)).await, StatusCode::OK);
     assert_eq!(node.slots().await, 0);
     node.stop().await;

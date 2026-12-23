@@ -1,6 +1,7 @@
 //! Confluent Schema Registry v7-compatible REST API + Chaski contract metadata endpoints.
 
 use crate::schema_governance::{Policy, begin};
+use crate::schema_replication::{SchemaWriter, WriteError};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -18,13 +19,17 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 struct SchemaState {
     registry: Arc<SchemaRegistry>,
+    writer: Arc<SchemaWriter>,
     cdc: Arc<CdcRegistry>,
 }
 
 /// Builds the Confluent-compatible Schema Registry router.
-pub fn build_schema_router(registry: Arc<SchemaRegistry>) -> Router {
+///
+/// Reads go to the registry; writes go through `writer`, which replicates them in a cluster.
+pub fn build_schema_router(writer: Arc<SchemaWriter>) -> Router {
     let state = SchemaState {
-        registry,
+        registry: Arc::clone(writer.registry()),
+        writer,
         cdc: Arc::new(CdcRegistry::new()),
     };
 
@@ -140,7 +145,7 @@ async fn register_schema(
         None
     };
     let reg = state
-        .registry
+        .writer
         .register(
             &subject,
             schema_type,
@@ -148,7 +153,8 @@ async fn register_schema(
             body.references,
             body.metadata,
         )
-        .map_err(schema_error)?;
+        .await
+        .map_err(write_error)?;
     Ok(Json(RegisterSchemaResponse {
         id: reg.id,
         governance,
@@ -198,9 +204,10 @@ async fn delete_version(
             .map_err(schema_error)?
     };
     let deleted = state
-        .registry
+        .writer
         .delete_version(&subject, v, q.permanent)
-        .map_err(schema_error)?;
+        .await
+        .map_err(write_error)?;
     Ok(Json(deleted))
 }
 
@@ -212,9 +219,10 @@ async fn delete_subject(
 ) -> Result<Json<Vec<u32>>, Response> {
     let _guard = begin(&policy, Some(&subject))?;
     let deleted = state
-        .registry
+        .writer
         .delete_subject(&subject, q.permanent)
-        .map_err(schema_error)?;
+        .await
+        .map_err(write_error)?;
     Ok(Json(deleted))
 }
 
@@ -246,7 +254,7 @@ async fn put_global_config(
     State(state): State<SchemaState>,
     Json(body): Json<ConfigBody>,
 ) -> Result<Json<ConfigBody>, SchemaHttpError> {
-    state.registry.set_global_config(body.compatibility)?;
+    state.writer.set_global_config(body.compatibility).await?;
     Ok(Json(body))
 }
 
@@ -264,8 +272,9 @@ async fn put_subject_config(
     Json(body): Json<ConfigBody>,
 ) -> Result<Json<ConfigBody>, SchemaHttpError> {
     state
-        .registry
-        .set_subject_config(&subject, body.compatibility)?;
+        .writer
+        .set_subject_config(&subject, body.compatibility)
+        .await?;
     Ok(Json(body))
 }
 
@@ -326,15 +335,38 @@ async fn put_metadata(
         .await?;
     }
     let updated = state
-        .registry
+        .writer
         .update_metadata(&subject, metadata)
-        .map_err(schema_error)?;
+        .await
+        .map_err(write_error)?;
     Ok(Json(updated.metadata))
 }
 
-struct SchemaHttpError(SchemaError);
+enum SchemaHttpError {
+    Schema(SchemaError),
+    /// A follower or a leader without a majority: retryable, not a fault.
+    Unavailable(String),
+}
+
 fn schema_error(error: SchemaError) -> Response {
-    SchemaHttpError(error).into_response()
+    SchemaHttpError::Schema(error).into_response()
+}
+
+fn write_error(error: WriteError) -> Response {
+    SchemaHttpError::from(error).into_response()
+}
+
+impl From<WriteError> for SchemaHttpError {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Schema(e) => Self::Schema(e),
+            WriteError::Cluster(chaski_core::BrokerError::Log(
+                e
+                @ (chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. }),
+            )) => Self::Unavailable(e.to_string()),
+            WriteError::Cluster(e) => Self::Schema(SchemaError::Store(e.to_string())),
+        }
+    }
 }
 
 async fn list_consumers(
@@ -437,14 +469,24 @@ async fn register_tool(
 
 impl From<SchemaError> for SchemaHttpError {
     fn from(err: SchemaError) -> Self {
-        Self(err)
+        Self::Schema(err)
     }
 }
 
 impl IntoResponse for SchemaHttpError {
     fn into_response(self) -> Response {
         // Confluent-compatible HTTP status codes + error_code numbers.
-        let (status, error_code) = match self.0 {
+        let error = match self {
+            Self::Schema(error) => error,
+            Self::Unavailable(message) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({ "error_code": 50003, "message": message })),
+                )
+                    .into_response();
+            }
+        };
+        let (status, error_code) = match error {
             SchemaError::SubjectNotFound(_) => (StatusCode::NOT_FOUND, 40401),
             SchemaError::VersionNotFound { .. } => (StatusCode::NOT_FOUND, 40402),
             SchemaError::SchemaNotFound(_) => (StatusCode::NOT_FOUND, 40403),
@@ -460,7 +502,7 @@ impl IntoResponse for SchemaHttpError {
             status,
             Json(serde_json::json!({
                 "error_code": error_code,
-                "message": self.0.to_string(),
+                "message": error.to_string(),
             })),
         )
             .into_response()

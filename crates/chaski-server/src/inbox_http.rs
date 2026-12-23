@@ -103,6 +103,8 @@ struct OutboxFlushResponse {
     results: Vec<OutboxFlushItemResult>,
 }
 
+const MAX_OUTBOX_BATCH: usize = 10_000;
+
 async fn outbox_flush(
     caller: Option<axum::Extension<Caller>>,
     State(state): State<InboxState>,
@@ -115,6 +117,18 @@ async fn outbox_flush(
     );
     let principal = caller.principal();
     let total = body.events.len();
+    if total > MAX_OUTBOX_BATCH {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(OutboxFlushResponse {
+                total,
+                published: 0,
+                deduplicated: 0,
+                failed: total,
+                results: Vec::new(),
+            }),
+        );
+    }
     let mut published = 0usize;
     let mut deduplicated = 0usize;
     let mut failed = 0usize;

@@ -638,3 +638,46 @@ async fn a_checkpoint_keeps_dedup_keys_context_and_control_entries_across_a_rest
     assert_eq!((again.first_sequence, repeated), (2, true));
     assert_eq!(count(&node, &stream).await, 2);
 }
+
+fn rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap()
+}
+
+/// Measurement, not a gate: `cargo test -- --ignored --nocapture memory_of_the_log`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement"]
+async fn memory_of_the_log_grows_with_the_entries_it_keeps() {
+    let c = cluster(false, HashMap::new(), RaftTiming::default()).await;
+    let stream = StreamId::new("default", "mem");
+    assert!(c.nodes[0].start_election().await);
+    let payload = "x".repeat(1024);
+    let before = rss_kib();
+    let mut written = 0u64;
+    for step in 1..=5u64 {
+        for _ in 0..4000 {
+            c.nodes[0]
+                .propose_append(
+                    stream.clone(),
+                    0,
+                    FsyncPolicy::default(),
+                    vec![record(&payload)],
+                )
+                .await
+                .unwrap();
+            written += 1;
+        }
+        let status = c.nodes[0].status().await;
+        println!(
+            "entries={written} log_len={} rss_delta_mib={} (payload so far {} MiB, 3 nodes in process)",
+            status.log_len,
+            (rss_kib() - before) / 1024,
+            written * 1024 / (1024 * 1024),
+        );
+        assert!(step > 0);
+    }
+}

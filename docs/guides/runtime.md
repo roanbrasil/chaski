@@ -308,6 +308,20 @@ python3 tools/check_partial_write.py
 cargo test --locked -p chaski-log
 ```
 
+A power cut can be simulated on x86-64 Linux with QEMU, `mke2fs` and `busybox`:
+
+```sh
+CHASKI_BIN=target/release/chaski-server CHASKI_KERNEL=/path/to/vmlinuz \
+  python3 tools/check_power_loss.py 8
+```
+
+The broker runs in a virtual machine whose disk forgets a random half of the
+writes that were not flushed. After each cut, every confirmed event of a
+`sync_on_publish` stream must be there. The last cut uses a disk that confirms
+flushes without doing them, and the check fails unless it notices that loss. The
+simulation covers the broker, ext4 and the kernel. It cannot tell whether your
+physical disk keeps what it says it flushed.
+
 The process file-size test forces a short write after admission. It limits
 only its disposable broker child. The Docker test fills a bounded mount and
 can be rejected before any segment bytes are written. Exercise both paths.

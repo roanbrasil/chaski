@@ -40,6 +40,7 @@ pub mod saga_http;
 pub mod scheduler_http;
 mod schema_governance;
 pub mod schema_http;
+pub mod schema_replication;
 mod security_profile;
 pub mod semantic_cache_http;
 mod semantic_delivery;
@@ -63,7 +64,7 @@ use chaski_agents::{
     ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::{SealedStore, SecurityManager};
-use chaski_core::actions::ActionLedger;
+use chaski_core::actions::{ACTIONS_KIND, ActionLedger, ApprovalRules};
 use chaski_core::{
     Broker, CoalescingWindowEngine, Durable, DurableInbox, EventPipeEngine, EventScheduler,
     MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
@@ -234,6 +235,36 @@ where
     let credential = security_profile::credential(&config)?;
     let raft_secret = cluster.secret();
     let metadata = std::env::var_os("CHASKI_METADATA_DIR").map(std::path::PathBuf::from);
+    // In a cluster the registry exists before the broker: its handler must be registered before
+    // the node recovers, so that entries replayed at startup reach it. Elsewhere it opens after
+    // the broker, because split storage requires the directories to be empty until then.
+    let early_schemas = if replicate {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        Some((registry, control))
+    } else {
+        None
+    };
+    // The same holds for permissions.
+    let cluster_security = if replicate {
+        Some(SecurityManager::replicated_store(
+            &config.data_dir.join("security.redb"),
+        )?)
+    } else {
+        None
+    };
+    let cluster_grants = if replicate && credential.is_some() {
+        Some(stream_access::replicated(&config.data_dir)?)
+    } else {
+        None
+    };
+    let open_actions = || {
+        let rules = std::env::var("CHASKI_ACTION_APPROVALS").unwrap_or_default();
+        let ledger = ActionLedger::open(&config.data_dir.join("actions.redb"))?;
+        anyhow::Ok(Arc::new(ledger.with_rules(ApprovalRules::parse(&rules)?)))
+    };
+    let cluster_actions = replicate.then(open_actions).transpose()?;
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -243,11 +274,30 @@ where
             cluster.peers.clone(),
             raft_secret.clone(),
         ));
-        let (broker, node) = Broker::open_quorum(
+        let (broker, node) = Broker::open_quorum_with(
             &config.data_dir,
             cluster.node_id,
             cluster.peers.keys().copied().collect(),
             transport.clone(),
+            early_schemas
+                .iter()
+                .map(|(_, control)| (schema_replication::PREFIX.to_owned(), control.clone() as _))
+                .chain(
+                    cluster_security
+                        .iter()
+                        .map(|s| (chaski_auth::SECURITY_KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_grants
+                        .iter()
+                        .map(|s| (stream_access::KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_actions
+                        .iter()
+                        .map(|a| (ACTIONS_KIND.to_owned(), a.clone() as _)),
+                )
+                .collect(),
         )
         .await?;
         (broker, Some((node, Some(transport))))
@@ -258,18 +308,39 @@ where
         )
     };
     configure_ingress(&broker, replicate)?;
+    let (schema_registry, schema_control) = if let Some(pair) = early_schemas {
+        pair
+    } else {
+        let registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
+        let control = schema_replication::SchemaControl::new(Arc::clone(&registry));
+        (registry, control)
+    };
+    let schema_writer =
+        schema_replication::SchemaWriter::new(Arc::clone(&schema_registry), schema_control);
+    if replicate {
+        schema_writer.attach(Arc::clone(&broker));
+    }
     let governance = schema_governance::Governance::load(&broker)?;
-    let schema_registry = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access =
-        stream_access::Access::load(&config.data_dir, &broker, &schema_registry, credential)?;
+    let access = stream_access::Access::load(
+        &config.data_dir,
+        &broker,
+        &schema_registry,
+        credential,
+        cluster_grants.as_ref(),
+    )
+    .await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schema_registry.clone();
     broker.set_schema_validator(validator).await;
 
-    let security = Arc::new(SecurityManager::open(
-        Arc::clone(&broker),
-        access.is_some(),
-        &config.data_dir.join("security.redb"),
-    )?);
+    let security = if let Some(cluster) = &cluster_security {
+        SecurityManager::open_replicated(Arc::clone(&broker), access.is_some(), cluster).await?
+    } else {
+        Arc::new(SecurityManager::open(
+            Arc::clone(&broker),
+            access.is_some(),
+            &config.data_dir.join("security.redb"),
+        )?)
+    };
     security_profile::check_exposure(&config, security.is_enforcing())?;
     security.require_audit(security_profile::audit_required()?);
     cluster_http::check_exposure(&cluster, security.is_enforcing(), config.http_addr)?;
@@ -311,7 +382,12 @@ where
     let _ = sagas.rebuild_from_log("default").await;
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
-    let actions = Arc::new(ActionLedger::open(&config.data_dir.join("actions.redb"))?);
+    let actions = if let Some(actions) = cluster_actions {
+        actions.attach(&broker);
+        actions
+    } else {
+        open_actions()?
+    };
     let mcp_gateway = Arc::new(
         McpGateway::new(
             Arc::clone(&broker),
@@ -431,6 +507,7 @@ where
 
     let broker_for_task = Arc::clone(&broker);
     let schema_for_task = Arc::clone(&schema_registry);
+    let schema_writer_for_task = Arc::clone(&schema_writer);
     let agents_for_task = Arc::clone(&agent_registry);
     let tasks_for_task = Arc::clone(&task_manager);
     let ai_for_task = Arc::clone(&ai_gateway);
@@ -512,7 +589,7 @@ where
             sagas_for_task,
         ))
         .merge(schema_http::build_schema_router(Arc::clone(
-            &schema_for_task,
+            &schema_writer_for_task,
         )))
         .merge(agents_http::build_agents_router(
             Arc::clone(&agents_for_task),
@@ -543,10 +620,14 @@ where
         let drift_detector = Arc::new(chaski_schema::SemanticDriftDetector::default());
         let idempotency_engine = Arc::new(chaski_agents::SemanticIdempotencyEngine::default());
         let storm_guard = Arc::new(chaski_agents::EventStormGuard::default());
+        let semantic_cache = Arc::new(chaski_gateway_ai::EventDrivenSemanticCache::default());
         let router = router
             .merge(commerce_http::build_commerce_router(Arc::clone(
                 &sec_for_task,
             )))
+            .merge(semantic_cache_http::build_semantic_cache_router(
+                Arc::clone(&semantic_cache),
+            ))
             .merge(semantic_drift_http::build_semantic_drift_router(
                 Arc::clone(&drift_detector),
             ))
@@ -559,13 +640,13 @@ where
             .merge(storm_guard_http::build_storm_guard_router(Arc::clone(
                 &storm_guard,
             )))
-            .merge(semantic_cache_http::build_semantic_cache_router())
             .merge(agentic_publish_http::build_agentic_publish_router(
                 Arc::clone(&broker_for_task),
                 Arc::clone(&sec_for_task),
                 storm_guard,
                 idempotency_engine,
                 drift_detector,
+                semantic_cache,
             ))
             .merge(auth_http::build_auth_router(sec_for_task))
             .merge(cluster_http::build_cluster_router(
@@ -807,7 +888,8 @@ where
     let broker = Broker::open_profile(&config.data_dir, true, metadata.as_deref())?;
     configure_ingress(&broker, false)?;
     let schemas = Arc::new(SchemaRegistry::open(&config.data_dir.join("schemas.redb"))?);
-    let access = stream_access::Access::load(&config.data_dir, &broker, &schemas, credential)?;
+    let access =
+        stream_access::Access::load(&config.data_dir, &broker, &schemas, credential, None).await?;
     let validator: Arc<dyn chaski_core::SchemaValidator> = schemas.clone();
     broker.set_schema_validator(validator).await;
     let security = Arc::new(SecurityManager::open(
@@ -819,7 +901,12 @@ where
     security.require_audit(security_profile::audit_required()?);
     let boundary = boundary::Boundary::new(access, Arc::clone(&security), None)?;
     let mut router = http::lightweight(broker.clone(), schemas.clone(), Arc::clone(&security))
-        .merge(schema_http::build_schema_router(schemas));
+        .merge(schema_http::build_schema_router(
+            schema_replication::SchemaWriter::new(
+                schemas.clone(),
+                schema_replication::SchemaControl::new(schemas),
+            ),
+        ));
     if let Some(policy) = schema_governance::Governance::load(&broker)? {
         router = router.layer(axum::Extension(policy));
     }

@@ -36,7 +36,11 @@ export class ChaskiClient {
   private readonly namespace: string;
 
   constructor(opts: ChaskiClientOptions = {}) {
-    this.baseUrl = (opts.baseUrl ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+    let base = opts.baseUrl ?? "http://127.0.0.1:8080";
+    while (base.endsWith("/")) {
+      base = base.slice(0, -1);
+    }
+    this.baseUrl = base;
     this.apiKey = opts.apiKey;
     this.agentId = opts.agentId ?? "";
     this.namespace = opts.namespace ?? "default";

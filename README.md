@@ -235,7 +235,7 @@ crates/
 ├── chaski-agents       # Agent registry, Task FSM, HITL, Sagas, DAGs, Budget Guard, Semantic Idempotency, Min Context, Storm Guard
 ├── chaski-gateway-ai   # OpenAI-compatible AI Gateway + Event-Driven Semantic Cache (GeoRadiusScope) + Guardrails
 ├── chaski-gateway-a2a  # Native A2A v1.0 gateway (server & client)
-├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (24 built-in tools + proxy)
+├── chaski-gateway-mcp  # Native MCP 2026-07-28 gateway (25 built-in tools + proxy)
 ├── chaski-auth         # mTLS/JWT/API-key RBAC, Audit Chain, SSRF, Guardrails, Ed25519 Provenance & Commerce Mandates, PII AES-256-GCM & Tool Sandbox
 ├── chaski-db           # Embedded redb Hybrid Vector (HNSW v2 SQ8 + MMR) + BM25 + Temporal Knowledge Graph + HippoRAG PPR
 ├── chaski-server       # Single-binary daemon + Chaski Connect + OpenAPI/AsyncAPI/LLMAPI + embedded Web Console v8

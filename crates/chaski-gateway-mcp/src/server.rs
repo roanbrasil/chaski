@@ -14,7 +14,7 @@ use chaski_auth::{
     ToolEvaluationRequest,
 };
 use chaski_core::actions::{
-    ACTIONS_RESOURCE, ActionError, ActionLedger, BeginAction, RESOLVED_EVENT,
+    ACTIONS_RESOURCE, ActionError, ActionLedger, BeginAction, RESOLVED_EVENT, VOTE_EVENT,
 };
 use chaski_core::{
     Broker, CreatePipeRequest, CreateScheduleRequest, Durable, EVALS_AUDIT_STREAM,
@@ -520,7 +520,7 @@ impl McpGateway {
             ),
             make_tool(
                 "chaski_action_begin",
-                "Ask before running an action with external effects, such as a payment or an e-mail. Follow 'decision': execute (run it, then call chaski_action_finish with the token), wait, use_result (it already happened), or check (its outcome is unknown: look in the external system and call chaski_action_resolve; do not run it).",
+                "Ask before running an action with external effects, such as a payment or an e-mail. Follow 'decision': execute (run it, then call chaski_action_finish with the token), wait, use_result (it already happened), or check (its outcome is unknown: look in the external system and call chaski_action_resolve; do not run it), await_votes (others must approve first, ask again later), or rejected (do not run it).",
                 json!({
                     "type": "object",
                     "required": ["action_id", "tool"],
@@ -530,7 +530,8 @@ impl McpGateway {
                         "tool": { "type": "string", "description": "Operation, e.g. payments.refund" },
                         "arguments": { "type": "object" },
                         "lease_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 60 },
-                        "idempotent": { "type": "boolean", "default": false, "description": "Only true if the external system itself ignores a repeated action_id" }
+                        "idempotent": { "type": "boolean", "default": false, "description": "Only true if the external system itself ignores a repeated action_id" },
+                        "approvals": { "type": "integer", "minimum": 0, "maximum": 16, "default": 0, "description": "Approvals by others needed first. The operator can demand more" }
                     }
                 }),
                 false,
@@ -562,6 +563,21 @@ impl McpGateway {
                         "action_id": { "type": "string" },
                         "happened": { "type": "boolean" },
                         "result": { "description": "What the check found" }
+                    }
+                }),
+                false,
+            ),
+            make_tool(
+                "chaski_action_vote",
+                "Vote on an action that waits for approval. Read its tool and arguments first. One vote against it rejects it. You cannot vote on your own request.",
+                json!({
+                    "type": "object",
+                    "required": ["action_id", "approve"],
+                    "properties": {
+                        "namespace": { "type": "string", "default": "default" },
+                        "action_id": { "type": "string" },
+                        "approve": { "type": "boolean" },
+                        "reason": { "type": "string" }
                     }
                 }),
                 false,
@@ -1027,6 +1043,7 @@ impl McpGateway {
             "chaski_action_begin" => self.tool_action_begin(ctx, &args).await,
             "chaski_action_finish" => self.tool_action_finish(ctx, &args).await,
             "chaski_action_resolve" => self.tool_action_resolve(ctx, &args).await,
+            "chaski_action_vote" => self.tool_action_vote(ctx, &args).await,
             "chaski_saga_start" => self.tool_saga_start(ctx, &args).await,
             "chaski_saga_get" => self.tool_saga_get(ctx, &args).await,
             "chaski_schedule_create" => self.tool_schedule_create(ctx, &args).await,
@@ -1394,28 +1411,10 @@ impl McpGateway {
             .map_err(|e| McpError::Forbidden(e.to_string()))
     }
 
-    /// Runs a synced ledger operation off the async threads.
-    async fn on_ledger<T: serde::Serialize + Send + 'static>(
-        &self,
-        work: impl FnOnce(&ActionLedger) -> Result<T, ActionError> + Send + 'static,
-    ) -> McpResult<ToolCallResult> {
-        let ledger = self
-            .actions
-            .clone()
-            .ok_or_else(|| McpError::NotFound("action ledger".to_owned()))?;
-        let done = tokio::task::spawn_blocking(move || work(&ledger))
-            .await
-            .unwrap_or_else(|e| Err(ActionError::Storage(e.to_string())))
-            .map_err(|e| match e {
-                ActionError::NotFound(_) => McpError::NotFound(e.to_string()),
-                ActionError::Storage(reason) => {
-                    chaski_core::BrokerError::ControlPlane(reason).into()
-                }
-                ActionError::Invalid(_) | ActionError::Conflict(_) => {
-                    McpError::InvalidParams(e.to_string())
-                }
-            })?;
-        Ok(ToolCallResult::ok_json(serde_json::to_value(done)?))
+    fn ledger(&self) -> McpResult<&Arc<ActionLedger>> {
+        self.actions
+            .as_ref()
+            .ok_or_else(|| McpError::NotFound("action ledger".to_owned()))
     }
 
     async fn tool_action_begin(
@@ -1433,8 +1432,7 @@ impl McpGateway {
         self.authorize_event(ctx, &ns, ACTIONS_RESOURCE, &request.tool)
             .await?;
         let executor = subject(ctx);
-        self.on_ledger(move |ledger| ledger.begin(&ns, &executor, &request))
-            .await
+        action_answer(self.ledger()?.begin(&ns, &executor, &request).await)
     }
 
     async fn tool_action_finish(
@@ -1448,8 +1446,8 @@ impl McpGateway {
         let (happened, result) = outcome(args)?;
         self.authorize(ctx, Action::Publish, &ns, ACTIONS_RESOURCE)
             .await?;
-        self.on_ledger(move |ledger| ledger.finish(&ns, &id, &token, happened, result))
-            .await
+        let ledger = self.ledger()?;
+        action_answer(ledger.finish(&ns, &id, &token, happened, result).await)
     }
 
     async fn tool_action_resolve(
@@ -1463,8 +1461,29 @@ impl McpGateway {
         self.authorize_event(ctx, &ns, ACTIONS_RESOURCE, RESOLVED_EVENT)
             .await?;
         let resolver = subject(ctx);
-        self.on_ledger(move |ledger| ledger.resolve(&ns, &id, &resolver, happened, result))
-            .await
+        let ledger = self.ledger()?;
+        action_answer(ledger.resolve(&ns, &id, &resolver, happened, result).await)
+    }
+
+    async fn tool_action_vote(
+        &self,
+        ctx: &RequestContext,
+        args: &Value,
+    ) -> McpResult<ToolCallResult> {
+        let ns = namespace_arg(ctx, args);
+        let id = required_arg(args, "action_id")?;
+        let approve = args
+            .get("approve")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| McpError::InvalidParams("'approve' must be true or false".to_owned()))?;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        self.authorize_event(ctx, &ns, ACTIONS_RESOURCE, VOTE_EVENT)
+            .await?;
+        let voter = subject(ctx);
+        action_answer(self.ledger()?.vote(&ns, id, &voter, approve, reason).await)
     }
 
     async fn tool_saga_start(
@@ -1905,6 +1924,17 @@ fn subject(ctx: &RequestContext) -> String {
     ctx.principal
         .as_ref()
         .map_or_else(|| "anonymous".to_owned(), |p| p.subject.clone())
+}
+
+fn action_answer<T: serde::Serialize>(done: Result<T, ActionError>) -> McpResult<ToolCallResult> {
+    let done = done.map_err(|e| match e {
+        ActionError::NotFound(_) => McpError::NotFound(e.to_string()),
+        ActionError::Storage(reason) => chaski_core::BrokerError::ControlPlane(reason).into(),
+        ActionError::Invalid(_) | ActionError::Conflict(_) => {
+            McpError::InvalidParams(e.to_string())
+        }
+    })?;
+    Ok(ToolCallResult::ok_json(serde_json::to_value(done)?))
 }
 
 fn outcome(args: &Value) -> McpResult<(bool, Value)> {

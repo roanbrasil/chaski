@@ -15,6 +15,13 @@ class WriteSlo(unittest.TestCase):
             "dispatch_lag_ms": 0,
         }
 
+    def test_streams_have_independent_sequences(self):
+        rows = [self.row, {**self.row, "stream": "second", "arrival": 1}]
+        self.assertTrue(score(rows, 2, 10, 1)["pass"])
+        rows[1]["sequence"] = 2
+        with self.assertRaises(ValueError):
+            score(rows, 2, 10, 1)
+
     def test_deadline_and_errors(self):
         rows = [
             self.row,

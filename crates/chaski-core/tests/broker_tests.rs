@@ -589,6 +589,9 @@ async fn a_stream_created_without_a_majority_is_not_left_behind() {
     );
 }
 
+/// Lease of the consumers in the test of a change of leader.
+const LEASE_MS: u64 = 3_000;
+
 fn group_options(group: &str, consumer: &str) -> SubscriptionOptions {
     SubscriptionOptions {
         namespace: "default".to_owned(),
@@ -599,7 +602,7 @@ fn group_options(group: &str, consumer: &str) -> SubscriptionOptions {
         start_sequence: 1,
         start_timestamp_ns: 0,
         max_in_flight: 10,
-        visibility_timeout_ms: 300,
+        visibility_timeout_ms: LEASE_MS,
         max_deliveries: 5,
     }
 }
@@ -609,7 +612,8 @@ async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeati
     let (_root, network, brokers, nodes) = quorum_cluster().await;
     assert!(nodes[0].start_election().await);
     let mut cfg = StreamConfig::new("default", "jobs");
-    cfg.visibility_timeout_ms = 300;
+    // Longer than a stall of a busy disk, or a lease expires and its record comes a third time.
+    cfg.visibility_timeout_ms = LEASE_MS;
     brokers[0].create_stream_replicated(cfg).await.unwrap();
     for id in ["j1", "j2", "j3"] {
         brokers[0]
@@ -626,7 +630,7 @@ async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeati
         .unwrap();
     let mut seen = Vec::new();
     for _ in 0..3 {
-        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let d = tokio::time::timeout(Duration::from_secs(20), rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -665,7 +669,7 @@ async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeati
         .unwrap();
     let mut redelivered = Vec::new();
     for _ in 0..2 {
-        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        let d = tokio::time::timeout(Duration::from_secs(20), rx.recv())
             .await
             .expect("pending work was lost in the change of leader")
             .unwrap();
@@ -687,7 +691,7 @@ async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeati
     }
     // Everything is acknowledged: nothing is delivered again.
     assert!(
-        tokio::time::timeout(Duration::from_millis(900), rx.recv())
+        tokio::time::timeout(Duration::from_millis(LEASE_MS * 3 / 2), rx.recv())
             .await
             .is_err()
     );

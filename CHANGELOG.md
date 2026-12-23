@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
 - Recreate webhooks, schedules and AI Gateway keys registered with an earlier unreleased build of `main`. They were kept in other files.
 - A2A treats `messageId` as unique within a namespace. Repeating a message returns the task it created, and reusing the ID for different content is refused. A `taskId` must name an existing task.
-- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can create, write or delete them.
+- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can create, write or delete them, and an agent key can read its own task stream but not that of another agent.
 - A2A `SendMessage` and `message:send` answer with `{"task": …}`, and streams with `task` and `statusUpdate` items, as A2A 1.0 defines. The method names of earlier versions (`message/send`, `message/stream`) keep the old format. Update the Chaski SDKs together with the broker.
 - HTTP errors of `/a2a/v1/*` are objects with `code`, `status`, `message` and `details`, not strings.
 - MCP `server/discover` lists `supportedVersions` instead of `protocolVersions`. Notifications get 202 without a body.
@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The Helm chart limits the `meta.redb` cache to 256 MiB, and to 64 MiB in the lightweight profile. That cache could outgrow the 512 MiB memory limit of the lightweight profile.
 - The Helm chart has a startup probe. Kubernetes used to restart a broker that needed more than about 30 seconds to start, for example with much data or a slow disk.
+- A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
 - With `sync_on_publish`, an event needs one disk sync instead of two, and consecutive syncs are faster because the space is written ahead. Versions before this one treat that space as a damaged end after a crash, and cut it off.
@@ -92,13 +93,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Control-plane replication hook.** `Broker::open_quorum_with` registers a `ControlHandler` per kind prefix before recovery, and `Broker::replicate_control` returns after a majority committed the change and this node applied it. Permissions and schemas plug into it instead of writing locally.
 
+- **Replicated schema registry.** In quorum mode every registry write (register, delete version/subject, compatibility config, metadata) is a Raft entry applied in order on every member, so a new leader holds the same schemas, IDs and compatibility history. A refused schema is answered as a client error; only a storage failure faults a node. A follower or a leader without a majority answers HTTP 503 (`error_code` 50003).
+
+- **Replicated permissions.** In a cluster, API keys, ACL rules, stream grants, enforcement, egress, guardrail, sandbox, provenance and audit policies are Raft entries. A change made on one member holds on all of them and after a change of leader. Two simultaneous changes cannot overwrite each other. Members other than the leader answer 503 to a change.
+- **Votes before an action.** `CHASKI_ACTION_APPROVALS='payments.*=2'` makes the action ledger wait until others approve. One vote against rejects. New route `/admin/v1/actions/{ns}/{action_id}/vote` and MCP tool `chaski_action_vote`.
+- The action ledger is replicated in a cluster.
+- `tools/check_power_loss.py` cuts the power of a virtual machine and checks that confirmed synced events survive.
+
 ### Changed
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- Permissions, schemas and audit-writer state; snapshots are not transferable between nodes.
+- PII data keys, webhooks, schedules, pipes and AI gateway keys stay on the node that created them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 
