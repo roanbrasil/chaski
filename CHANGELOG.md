@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
+- A stop signal no longer waits for connected consumers to leave. The broker gives open streams 5 seconds, then writes its final state and exits. It used to run until it was killed.
 - The Helm chart limits the `meta.redb` cache to 256 MiB, and to 64 MiB in the lightweight profile. That cache could outgrow the 512 MiB memory limit of the lightweight profile.
 - The Helm chart has a startup probe. Kubernetes used to restart a broker that needed more than about 30 seconds to start, for example with much data or a slow disk.
 - A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.

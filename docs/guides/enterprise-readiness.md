@@ -118,6 +118,8 @@ Use a private maintainer channel for security reports. If GitHub private vulnera
 
 **Schedules.** A run is counted after its event is stored. After a crash the broker publishes the same event ID again and drops the duplicate while the ID is in the deduplication window. Consumers still need their own durable idempotency. Missed ticks are merged into one.
 
+**Stopping.** After SIGTERM the broker accepts no new connections and gives open requests and subscriptions 5 seconds to end. It then writes the remaining audit entries and log data and exits. Give the process at least 10 seconds before it is killed, longer on slow disks. Consumers reconnect and receive again what they had not acknowledged.
+
 **Disk failures.** A publish that fails because the volume is full leaves no trace, and publishing works again once space returns. After a failed sync, the affected partition stays readable but refuses writes: check the disk, then restart the broker. Alert on free space well before the volume fills. tools/check_full_disk.py exercises a full volume and restarts on it.
 
 **Registrations at rest.** Webhooks, schedules, pipes, inbound sources, MCP triggers and AI Gateway keys live in control-plane.redb, sealed with the external master key when one is configured. Back up that file with the rest of the stopped broker. During a restore, isolate the instance until you have checked its webhooks and schedules, because they start working at once. Registered webhooks survive a restart, but deliveries in progress do not.

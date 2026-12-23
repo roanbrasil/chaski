@@ -596,3 +596,45 @@ async fn a_killed_cancellation_can_be_repeated_without_a_second_outcome() {
         assert!(agents.to_string().contains("\"in_flight\":0"), "{agents}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_signal_does_not_wait_for_consumers_to_leave() {
+    tokio::join!(
+        stop_with_consumers("default"),
+        stop_with_consumers("lightweight")
+    );
+}
+
+#[cfg(unix)]
+async fn stop_with_consumers(version: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, base, mut client) =
+        start_with(dir.path(), &[("CHASKI_VERSION", version)]).await;
+    let http = reqwest::Client::new();
+    seed(&http, &base).await;
+    let mut grpc = client
+        .subscribe("default", "orders", "grpc", StartPosition::Earliest)
+        .await
+        .unwrap();
+    let received = timeout(Duration::from_secs(10), grpc.message()).await;
+    assert!(received.unwrap().unwrap().is_some());
+    let url = format!("{base}/v1/namespaces/default/streams/orders/subscribe?group=sse");
+    let sse = http.get(url).send().await.unwrap();
+    assert_eq!(sse.status(), 200);
+
+    let stopped = Command::new("kill").arg(server.0.id().to_string()).status();
+    assert!(stopped.unwrap().success());
+    let exit = timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                return status;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("still running with open streams");
+    assert!(exit.success(), "{version}: {exit}");
+    drop((grpc, sse));
+}
