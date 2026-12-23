@@ -23,7 +23,7 @@ const VERSION_PREFIX: &str = "cluster.version.";
 /// One replicated change of a section.
 #[derive(Debug, Serialize, Deserialize)]
 struct Change {
-    change_id: String,
+    id: String,
     key: String,
     /// Version of the section that this change replaces.
     base: u64,
@@ -35,7 +35,7 @@ struct Change {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Version {
     number: u64,
-    change_id: String,
+    id: String,
 }
 
 /// Reloads a section into memory after a replicated change.
@@ -121,9 +121,9 @@ impl ReplicatedStore {
             .get()
             .and_then(Weak::upgrade)
             .ok_or("the broker is shutting down")?;
-        let change_id = Uuid::now_v7().to_string();
+        let id = Uuid::now_v7().to_string();
         let body = serde_json::to_string(&Change {
-            change_id: change_id.clone(),
+            id: id.clone(),
             key: key.to_owned(),
             base,
             value,
@@ -133,7 +133,7 @@ impl ReplicatedStore {
             .replicate_control(&self.kind, body)
             .await
             .map_err(|e| e.to_string())?;
-        if self.version(key)?.change_id == change_id {
+        if self.version(key)?.id == id {
             Ok(())
         } else {
             Err("another change was applied first, try again".to_owned())
@@ -158,7 +158,7 @@ impl ControlHandler for ReplicatedStore {
         }
         let version = serde_json::to_vec(&Version {
             number: change.base + 1,
-            change_id: change.change_id,
+            id: change.id,
         })?;
         self.store
             .write_all(&[

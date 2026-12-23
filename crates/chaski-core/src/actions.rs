@@ -761,6 +761,28 @@ impl ActionLedger {
 
 type Decided<T> = Result<(Option<Row>, T), ActionError>;
 
+impl Begun {
+    const fn without_token(decision: Decision, action: ActionRecord) -> Self {
+        Self {
+            decision,
+            token: None,
+            action,
+        }
+    }
+}
+
+/// The answer when the known state of the action already forbids running it.
+fn settled(old: &ActionRecord, request: &BeginAction, now: i64) -> Option<Decision> {
+    match old.status {
+        ActionStatus::Running => Some(Decision::Wait),
+        ActionStatus::Completed => Some(Decision::UseResult),
+        // Both the earlier attempt and this one must allow a blind repetition.
+        ActionStatus::Uncertain if !(old.idempotent && request.idempotent) => Some(Decision::Check),
+        ActionStatus::Rejected if old.approval_until_ns > now => Some(Decision::Rejected),
+        _ => None,
+    }
+}
+
 fn begin(
     row: Option<Row>,
     now: i64,
@@ -778,26 +800,8 @@ fn begin(
                 request.action_id
             )));
         }
-        let decision = match old.status {
-            ActionStatus::Running => Some(Decision::Wait),
-            ActionStatus::Completed => Some(Decision::UseResult),
-            // Both the earlier attempt and this one must allow a blind repetition.
-            ActionStatus::Uncertain if !(old.idempotent && request.idempotent) => {
-                Some(Decision::Check)
-            }
-            ActionStatus::Rejected if old.approval_until_ns > now => Some(Decision::Rejected),
-            _ => None,
-        };
-        if let Some(decision) = decision {
-            let action = old.clone();
-            return Ok((
-                None,
-                Begun {
-                    decision,
-                    token: None,
-                    action,
-                },
-            ));
+        if let Some(decision) = settled(old, request, now) {
+            return Ok((None, Begun::without_token(decision, old.clone())));
         }
     }
     let approvals = known
@@ -847,14 +851,7 @@ fn begin(
         }
         if !open || record.approvals_for(executor) < approvals as usize {
             if let Some(action) = waiting {
-                return Ok((
-                    None,
-                    Begun {
-                        decision: Decision::AwaitVotes,
-                        token: None,
-                        action,
-                    },
-                ));
+                return Ok((None, Begun::without_token(Decision::AwaitVotes, action)));
             }
             record.status = ActionStatus::Pending;
             record.executor.clear();
@@ -864,14 +861,8 @@ fn begin(
                 record,
                 token: String::new(),
             };
-            return Ok((
-                Some(row),
-                Begun {
-                    decision: Decision::AwaitVotes,
-                    token: None,
-                    action,
-                },
-            ));
+            let begun = Begun::without_token(Decision::AwaitVotes, action);
+            return Ok((Some(row), begun));
         }
     }
     record.attempt = record.attempt.saturating_add(1);

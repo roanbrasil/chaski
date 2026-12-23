@@ -560,7 +560,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
 
     let agent_key_n1: Value = http
         .post(format!("{url1}/admin/v1/auth/keys"))
-        .header("Authorization", format!("Bearer {}", admin_token))
+        .header("Authorization", format!("Bearer {admin_token}"))
         .json(&json!({
             "subject": "agent:writer",
             "kind": "agent",
@@ -624,7 +624,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     // 3. Admin-authenticated election succeeds over authenticated HTTP Raft
     let elect1: Value = http
         .post(format!("{url1}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {}", admin_token))
+        .header("Authorization", format!("Bearer {admin_token}"))
         .send()
         .await
         .unwrap()
@@ -656,7 +656,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
 
     let elect2: Value = http
         .post(format!("{url2}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {}", admin_token))
+        .header("Authorization", format!("Bearer {admin_token}"))
         .send()
         .await
         .unwrap()

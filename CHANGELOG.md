@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Replicated permissions.** In a cluster, API keys, ACL rules, stream grants, enforcement, egress, guardrail, sandbox, provenance and audit policies are Raft entries. A change made on one member holds on all of them and after a change of leader. Two simultaneous changes cannot overwrite each other. Members other than the leader answer 503 to a change.
 - **Votes before an action.** `CHASKI_ACTION_APPROVALS='payments.*=2'` makes the action ledger wait until others approve. One vote against rejects. New route `/admin/v1/actions/{ns}/{action_id}/vote` and MCP tool `chaski_action_vote`.
 - The action ledger is replicated in a cluster.
+- `tools/check_power_loss.py` cuts the power of a virtual machine and checks that confirmed synced events survive.
 
 ### Changed
 - `Broker::reset_cursor` is now `async`.

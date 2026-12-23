@@ -235,8 +235,8 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
     let approve = json!({ "approve": true });
     let own = change(&http, &servers, token, Method::POST, &vote, &approve).await;
     assert_eq!(own.0, 409);
-    let voted = change(&http, &servers, voter, Method::POST, &vote, &approve).await;
-    assert_eq!(voted.1["status"], "approved", "{}", voted.1);
+    let approved = change(&http, &servers, voter, Method::POST, &vote, &approve).await;
+    assert_eq!(approved.1["status"], "approved", "{}", approved.1);
     let run = change(&http, &servers, token, Method::POST, actions, &guarded).await;
     assert_eq!(run.1["decision"], "execute", "{}", run.1);
     let (status, body) = change(
