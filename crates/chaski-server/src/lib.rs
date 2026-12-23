@@ -394,7 +394,10 @@ where
     .await?;
     let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
 
-    let memory_store = Arc::new(VectorMemoryStore::new());
+    let memories = SealedStore::open(&config.data_dir.join("memory.redb"))
+        .map_err(|e| anyhow::anyhow!("cannot open agent memory: {e}"))?;
+    let memory_store = Arc::new(VectorMemoryStore::open(Arc::new(memories))?);
+    spawn_memory_expiry(&memory_store);
     let scheduler =
         Arc::new(EventScheduler::new(Arc::clone(&broker)).with_durable(durable("schedules"))?);
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
@@ -768,6 +771,24 @@ fn spawn_windows_flush_loop(windows: &Arc<CoalescingWindowEngine>) {
                 break;
             };
             let _ = w.tick_flush(now_ns()).await;
+        }
+    });
+}
+
+/// Erases expired agent memories, which are hidden from the moment they expire.
+fn spawn_memory_expiry(memory: &Arc<VectorMemoryStore>) {
+    let weak = Arc::downgrade(memory);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(memory) = weak.upgrade() else {
+                break;
+            };
+            if let Err(err) = memory.prune_expired(now_ns()).await {
+                tracing::error!(%err, "cannot erase expired agent memories");
+            }
         }
     });
 }

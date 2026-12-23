@@ -633,7 +633,7 @@ async fn get_object(
     Ok(data)
 }
 
-struct AgentHttpError(AgentError);
+pub(crate) struct AgentHttpError(AgentError);
 
 impl From<AgentError> for AgentHttpError {
     fn from(err: AgentError) -> Self {

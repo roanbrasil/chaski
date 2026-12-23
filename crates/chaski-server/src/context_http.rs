@@ -148,21 +148,18 @@ async fn compile_context(
     let mut memories = Vec::new();
     let mut dropped_memories = 0usize;
     if let Some(q) = req.memory_query.as_deref().filter(|s| !s.trim().is_empty()) {
-        let hits = state
-            .memory
-            .search(
-                &MemorySearchQuery {
-                    namespace: ns.clone(),
-                    agent_id: req.agent_id.clone(),
-                    session_id: None,
-                    query: q.to_owned(),
-                    required_tags: Vec::new(),
-                    top_k: req.memory_top_k.max(1),
-                    min_similarity: 0.01,
-                },
-                now_ns(),
-            )
-            .await;
+        let hits = state.memory.search(
+            &MemorySearchQuery {
+                namespace: ns.clone(),
+                agent_id: req.agent_id.clone(),
+                session_id: None,
+                query: q.to_owned(),
+                required_tags: Vec::new(),
+                top_k: req.memory_top_k.max(1),
+                min_similarity: 0.01,
+            },
+            now_ns(),
+        );
         for h in hits {
             let item = json!({
                 "id": h.entry.id,

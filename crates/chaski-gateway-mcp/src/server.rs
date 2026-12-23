@@ -1283,7 +1283,7 @@ impl McpGateway {
             return Err(McpError::InvalidParams("missing 'content'".to_owned()));
         }
         self.authorize_agents(ctx, &req.namespace).await?;
-        let entry = self.memory_store.upsert(req).await;
+        let entry = self.memory_store.upsert(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(entry)?))
     }
 
@@ -1298,7 +1298,7 @@ impl McpGateway {
             query.namespace = normalize_namespace(&ctx.namespace);
         }
         self.authorize_agents(ctx, &query.namespace).await?;
-        let hits = self.memory_store.search(&query, now_ns()).await;
+        let hits = self.memory_store.search(&query, now_ns());
         Ok(ToolCallResult::ok_json(json!({
             "query": query.query,
             "count": hits.len(),
