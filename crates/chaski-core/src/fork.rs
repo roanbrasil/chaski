@@ -333,7 +333,7 @@ impl Broker {
                 payload_sha256: sha256_hex(&record.payload),
             };
             self.commits
-                .publish(&source_id, &event_id, &receipt, false)
+                .publish_for(&source_id, &event_id, &receipt, Some(&source.stream_id))
                 .await?;
         }
         drop(guards);

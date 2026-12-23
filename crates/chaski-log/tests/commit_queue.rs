@@ -105,3 +105,64 @@ async fn ack_receipt_is_atomic_scoped_and_survives_reopen() {
     assert!(db.ack_receipt(&id, "g", 0, 42).unwrap().is_none());
     assert_eq!(db.list_in_flight(&stream, "g").unwrap(), vec![]);
 }
+
+#[tokio::test]
+async fn recreated_stream_cannot_inherit_pending_receipts() {
+    use chaski_log::{IdempotencyRecord, StreamConfig, meta::settle::partition_key};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(MetaStore::open(&dir.path().join("meta.redb")).unwrap());
+    let queue = CommitQueue::start(&db).unwrap();
+    let config = StreamConfig::new("default", "reuse");
+    let stream = config.id();
+    let key = partition_key(&stream, 0);
+    let publish = |seq| {
+        let queue = &queue;
+        let stream = &stream;
+        async move {
+            queue
+                .publish(
+                    stream,
+                    "item",
+                    &IdempotencyRecord {
+                        partition: 0,
+                        sequence: seq,
+                        timestamp_ns: 1,
+                        payload_sha256: String::new(),
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+    };
+    db.create_stream(config.clone(), 1).unwrap();
+    publish(2).await;
+    queue.settle(queue.take_unsettled()).await.unwrap();
+    assert_eq!(db.settled(&key).unwrap(), Some(0));
+    db.delete_stream(&stream).unwrap();
+    db.create_stream(config.clone(), 2).unwrap();
+    publish(1).await;
+    queue.settle(queue.take_unsettled()).await.unwrap();
+    assert_eq!(db.settled(&key).unwrap(), Some(1));
+
+    publish(2).await;
+    let old = queue.take_unsettled();
+    db.delete_stream(&stream).unwrap();
+    db.create_stream(config, 3).unwrap();
+    publish(2).await;
+    let stale = IdempotencyRecord {
+        partition: 0,
+        sequence: 2,
+        timestamp_ns: 2,
+        payload_sha256: String::new(),
+    };
+    assert!(
+        queue
+            .publish_for(&stream, "stale", &stale, Some(&old[0].stream_id))
+            .await
+            .is_err()
+    );
+    assert!(db.get_idempotency(&stream, "stale").unwrap().is_none());
+    queue.settle(old).await.unwrap();
+    assert_eq!(db.unsettled_partitions().unwrap(), vec![key]);
+}

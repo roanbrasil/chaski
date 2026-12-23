@@ -97,6 +97,7 @@ fn commit(
         let mut cursors = None;
         let mut leases = None;
         let mut notes = None;
+        let mut generations = settle::Generations::default();
         for (op, _, _) in requests {
             macro_rules! table {
                 ($slot:ident, $definition:ident) => {
@@ -115,6 +116,10 @@ fn commit(
                 }
                 Change::Publish(key, value, note) => {
                     if let Some(note) = note {
+                        if !generations.matches(&tx, note)? {
+                            results.push(false);
+                            continue;
+                        }
                         table!(notes, UNSETTLED)
                             .insert(note.row().as_str(), key.as_str())
                             .map_err(meta_error)?;
@@ -174,6 +179,7 @@ fn commit(
 /// Bounded, single-writer metadata queue. Extra collection time is disabled by default.
 #[derive(Debug)]
 pub struct CommitQueue {
+    store: std::sync::Weak<MetaStore>,
     sender: mpsc::Sender<Pending>,
     feedback: Arc<Feedback>,
     unsettled: Mutex<Vec<Unsettled>>,
@@ -191,7 +197,8 @@ impl CommitQueue {
     /// # Errors
     /// Returns an I/O error if the writer cannot be started.
     pub fn start(store: &Arc<MetaStore>) -> LogResult<Self> {
-        let store = Arc::downgrade(store);
+        let lookup = Arc::downgrade(store);
+        let store = lookup.clone();
         let (sender, mut receiver) = mpsc::channel::<Pending>(1024);
         let feedback = Arc::new(Feedback::default());
         let stats = Arc::clone(&feedback);
@@ -225,6 +232,10 @@ impl CommitQueue {
                         stats.observe(start.duration_since(*at), matches!(op, Change::Publish(..)));
                     }
                     let result = commit(&db, &batch, &mut ahead);
+                    if result.is_err() {
+                        // A rolled-back transaction must not advance a later checkpoint.
+                        ahead.clear();
+                    }
                     last = start.elapsed();
                     grouped = batch.len() > 1 && result.is_ok();
                     drop(db);
@@ -234,6 +245,7 @@ impl CommitQueue {
                 }
             })?;
         Ok(Self {
+            store: lookup,
             sender,
             feedback,
             unsettled: Mutex::default(),
@@ -262,16 +274,52 @@ impl CommitQueue {
         receipt: &IdempotencyRecord,
         synced: bool,
     ) -> LogResult<()> {
-        let note = (!synced).then(|| Unsettled {
+        let generation = if synced {
+            None
+        } else {
+            let db = self
+                .store
+                .upgrade()
+                .ok_or_else(|| LogError::Meta("metadata store closed".into()))?;
+            Some(
+                db.get_stream(stream)?
+                    .ok_or_else(|| LogError::Meta("missing stream".into()))?
+                    .stream_id,
+            )
+        };
+        self.publish_for(stream, id, receipt, generation.as_deref())
+            .await
+    }
+
+    /// Bind deferred settlement to the stream identity observed before append.
+    /// Pass None for an immediately durable receipt.
+    ///
+    /// # Errors
+    /// Returns an error when the stream changed or the transaction failed.
+    pub async fn publish_for(
+        &self,
+        stream: &StreamId,
+        id: &str,
+        receipt: &IdempotencyRecord,
+        generation: Option<&str>,
+    ) -> LogResult<()> {
+        let note = generation.map(|stream_id| Unsettled {
+            stream_id: stream_id.to_owned(),
             partition: settle::partition_key(stream, receipt.partition),
             sequence: receipt.sequence,
         });
-        self.submit(Change::Publish(
-            format!("{}/{id}", stream.key()),
-            serde_json::to_string(receipt)?,
-            note.clone(),
-        ))
-        .await?;
+        let applied = self
+            .submit(Change::Publish(
+                format!("{}/{id}", stream.key()),
+                serde_json::to_string(receipt)?,
+                note.clone(),
+            ))
+            .await?;
+        if !applied {
+            return Err(LogError::Meta(
+                "stream changed before receipt commit".into(),
+            ));
+        }
         if let Some(note) = note {
             self.unsettled().push(note);
         }
