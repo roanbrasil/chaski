@@ -16,7 +16,7 @@ pub(super) fn err(e: impl std::fmt::Display) -> LogError {
 
 /// Runs a blocking journal write without stalling the other tasks of a
 /// multi-thread runtime. A current-thread runtime writes inline.
-fn blocking<T>(work: impl FnOnce() -> T) -> T {
+pub(super) fn blocking<T>(work: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
         _ => work(),
@@ -78,9 +78,13 @@ impl RaftNode {
         let db = redb::Database::create(journal).map_err(err)?;
         let tx = db.begin_write().map_err(err)?;
         {
-            let snapshot = super::snapshot::restore(&tx)?;
+            let (base, base_term, prefix) = super::compact::load(&tx)?;
+            let snapshot = super::snapshot::restore(&tx, base)?;
             let t = tx.open_table(TABLE).map_err(err)?;
             let st = self.state.get_mut();
+            st.base = base;
+            st.base_term = base_term;
+            st.prefix = prefix;
             if let Some(header) = t.get(0).map_err(err)? {
                 let (id, peers, term, vote, commit): (u64, Vec<u64>, u64, Option<u64>, u64) =
                     serde_json::from_str(header.value()).map_err(err)?;
@@ -95,7 +99,7 @@ impl RaftNode {
                 }
                 // The commit index is persisted lazily. A checkpointed entry was applied,
                 // and an entry is applied only after it commits.
-                st.commit_index = commit.max(snapshot.len() as u64);
+                st.commit_index = commit.max(base + snapshot.len() as u64);
                 st.log = snapshot.into_iter().map(Arc::new).collect();
                 for row in t.range(1..).map_err(err)? {
                     let (key, value) = row.map_err(err)?;
@@ -112,7 +116,7 @@ impl RaftNode {
                     return Err(err("invalid commit index"));
                 }
                 st.durable_index = st.last_log_index();
-            } else if populated || !snapshot.is_empty() {
+            } else if populated || !snapshot.is_empty() || base > 0 {
                 return Err(err("missing consensus journal"));
             }
         }
@@ -142,11 +146,16 @@ impl RaftNode {
         };
 
         let mut ends: HashMap<(StreamId, u32), u64> = HashMap::new();
-        let mut cursors: HashMap<(StreamId, u32), u64> = HashMap::new();
+        let mut cursors: HashMap<(StreamId, u32), u64> = st.prefix.cursors.clone();
         let mut plan = Vec::with_capacity(st.log.len());
         let mut applied_upto = st.commit_index;
         // Same rule as the live apply path: the first entry with a key stores, later ones repeat.
-        let mut seen: HashMap<(StreamId, String), (u64, AppendReceipt, String)> = HashMap::new();
+        let mut seen: HashMap<(StreamId, String), (u64, AppendReceipt, String)> = st
+            .prefix
+            .dedup
+            .iter()
+            .map(|(key, (receipt, digest))| (key.clone(), (st.base, *receipt, digest.clone())))
+            .collect();
         for entry in &st.log {
             let RaftCommand::AppendBatch {
                 stream,

@@ -7,7 +7,7 @@ use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 
-const PAGES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("raft_snapshot_v1");
+pub(super) const PAGES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("raft_snapshot_v1");
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -131,13 +131,13 @@ fn decode(data: &[u8]) -> LogResult<RaftEntry> {
     })
 }
 
-pub(super) fn restore(tx: &redb::WriteTransaction) -> LogResult<Vec<RaftEntry>> {
+pub(super) fn restore(tx: &redb::WriteTransaction, base: u64) -> LogResult<Vec<RaftEntry>> {
     let table = tx.open_table(PAGES).map_err(err)?;
     let mut log = Vec::new();
     for row in table.iter().map_err(err)? {
         let (key, value) = row.map_err(err)?;
         let entry = decode(value.value())?;
-        if entry.index != key.value() || entry.index != log.len() as u64 + 1 {
+        if entry.index != key.value() || entry.index != base + log.len() as u64 + 1 {
             return Err(err("snapshot index mismatch"));
         }
         log.push(entry);
@@ -164,7 +164,11 @@ impl RaftNode {
         let last = {
             let mut table = tx.open_table(TABLE).map_err(err)?;
             let mut pages = tx.open_table(PAGES).map_err(err)?;
-            let prev = pages.last().map_err(err)?.map_or(0, |(k, _)| k.value());
+            let prev = pages
+                .last()
+                .map_err(err)?
+                .map_or(0, |(k, _)| k.value())
+                .max(st.base);
             let last = st
                 .last_applied
                 .min(st.commit_index)
@@ -174,8 +178,8 @@ impl RaftNode {
             }
             for index in prev + 1..=last {
                 let entry = st
-                    .log
-                    .get(usize::try_from(index - 1).map_err(err)?)
+                    .pos(index)
+                    .and_then(|pos| st.log.get(pos))
                     .ok_or_else(|| err("missing applied entry"))?;
                 let bytes = encode(entry)?;
                 pages.insert(index, bytes.as_slice()).map_err(err)?;

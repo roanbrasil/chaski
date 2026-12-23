@@ -639,6 +639,138 @@ async fn a_checkpoint_keeps_dedup_keys_context_and_control_entries_across_a_rest
     assert_eq!(count(&node, &stream).await, 2);
 }
 
+/// Entries dropped from the front of the log must not change what a restart rebuilds.
+async fn compaction_across_a_restart(checkpoint_first: bool) {
+    let dir = tempdir().unwrap();
+    let stream = StreamId::new("default", "compact");
+    let open = || {
+        RaftNode::new(
+            1,
+            vec![],
+            Arc::new(EmbeddedLogStore::open(dir.path()).unwrap()),
+            Arc::new(chaski_log::SingleNodeTransport),
+        )
+        .recover(dir.path())
+    };
+    let key = |id: &str| DedupKey {
+        key: id.to_owned(),
+        digest: "a".to_owned(),
+    };
+    let append = |node: &Arc<RaftNode>, id: &str| {
+        let node = Arc::clone(node);
+        let stream = stream.clone();
+        let id = id.to_owned();
+        async move {
+            node.propose_append_outcome(
+                stream,
+                0,
+                FsyncPolicy::Always,
+                vec![record(&id)],
+                None,
+                Some(key(&id)),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let node = Arc::new(open().await.unwrap());
+    assert!(node.start_election().await);
+    // A single node has nothing to inherit, so evt-1..evt-6 are indexes 1..=6.
+    for id in ["evt-1", "evt-2", "evt-3", "evt-4", "evt-5", "evt-6"] {
+        append(&node, id).await;
+    }
+    if checkpoint_first {
+        node.checkpoint().await.unwrap();
+    }
+    assert_eq!(node.compact_through(5).await.unwrap(), 5);
+    let status = node.status().await;
+    assert_eq!((status.log_base, status.log_len), (5, 1));
+    // Asking for less than what is already gone, or for more than is applied, is harmless.
+    assert_eq!(node.compact_through(3).await.unwrap(), 5);
+    assert_eq!(node.compact_through(99).await.unwrap(), 6);
+    assert_eq!(node.status().await.log_len, 0);
+    drop(node);
+
+    let node = Arc::new(open().await.unwrap());
+    let status = node.status().await;
+    assert_eq!(
+        (status.log_base, status.log_len, status.last_applied),
+        (6, 0, 6)
+    );
+    assert_eq!(count(&node, &stream).await, 6);
+    assert!(node.start_election().await);
+    // A key whose entry was dropped still repeats instead of being stored again.
+    let (again, repeated) = append(&node, "evt-2").await;
+    assert_eq!((again.first_sequence, repeated), (2, true));
+    // A new key continues the partition's sequence instead of restarting it.
+    let (fresh, repeated) = append(&node, "evt-7").await;
+    assert_eq!((fresh.first_sequence, repeated), (7, false));
+    assert_eq!(count(&node, &stream).await, 7);
+    drop(node);
+
+    // The new entries and the base survive a second restart.
+    let node = Arc::new(open().await.unwrap());
+    assert_eq!(node.status().await.log_base, 6);
+    assert_eq!(count(&node, &stream).await, 7);
+    assert!(node.start_election().await);
+    let (again, repeated) = append(&node, "evt-7").await;
+    assert_eq!((again.first_sequence, repeated), (7, true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_log_keeps_dedup_keys_and_sequences_across_a_restart() {
+    compaction_across_a_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_log_keeps_dedup_keys_and_sequences_when_a_checkpoint_came_first() {
+    compaction_across_a_restart(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_refuses_to_drop_entries_a_member_has_not_matched() {
+    let c = cluster(true, HashMap::new(), RaftTiming::default()).await;
+    let stream = StreamId::new("default", "held");
+    assert!(c.nodes[0].start_election().await);
+    c.network.isolate(3).await;
+    for i in 0..5 {
+        c.nodes[0]
+            .propose_append(
+                stream.clone(),
+                0,
+                FsyncPolicy::Always,
+                vec![record(&format!("m{i}"))],
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        c.nodes[0].compact_through(3).await.is_err(),
+        "node 3 has not matched these entries"
+    );
+    assert_eq!(c.nodes[0].status().await.log_base, 0);
+
+    // Once it catches up, the same request goes through and the cluster keeps committing.
+    c.network.heal(3).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while c.nodes[2].status().await.last_applied < 5 {
+        let _ = c.nodes[0].heartbeat().await;
+        assert!(Instant::now() < deadline, "node 3 never caught up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(c.nodes[0].compact_through(3).await.unwrap(), 3);
+    let receipt = c.nodes[0]
+        .propose_append(
+            stream.clone(),
+            0,
+            FsyncPolicy::Always,
+            vec![record("after")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.first_sequence, 6);
+}
+
 fn rss_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .unwrap()
