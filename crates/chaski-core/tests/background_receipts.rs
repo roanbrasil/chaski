@@ -108,3 +108,37 @@ async fn lose_newest_event(root: &Path) -> bool {
     assert_eq!(lost.sequence, 2);
     true
 }
+
+#[tokio::test]
+async fn unreadable_stream_refuses_even_known_ids_then_retries_after_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let crashed = dir.path().join("crashed");
+    let original = Broker::open(&live).unwrap();
+    stream(&original);
+    let mut other = StreamConfig::new("default", "other");
+    other.schemaless = true;
+    original.create_stream(other).unwrap();
+    original
+        .publish("", "orders", event("known"))
+        .await
+        .unwrap();
+    original.flush().await.unwrap();
+    copy(&live, &crashed);
+    let partition = crashed.join("streams/default/orders/p0000");
+    let saved = dir.path().join("saved");
+    std::fs::rename(&partition, &saved).unwrap();
+    std::fs::write(&partition, b"unavailable").unwrap();
+    let broker = Broker::open(&crashed).unwrap();
+    assert!(broker.publish("", "orders", event("known")).await.is_err());
+    assert!(broker.publish("", "other", event("ok")).await.is_ok());
+    std::fs::remove_file(&partition).unwrap();
+    std::fs::rename(saved, partition).unwrap();
+    assert!(
+        broker
+            .publish("", "orders", event("known"))
+            .await
+            .unwrap()
+            .deduplicated
+    );
+}

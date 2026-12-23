@@ -1,16 +1,12 @@
 //! Keeps deduplication receipts and the log in agreement when a stream syncs in the background.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashMap;
 
 use chaski_log::meta::settle::{Recovery, partition_key};
-use chaski_log::{FsyncPolicy, IdempotencyRecord, LogStore, StreamId};
+use chaski_log::{IdempotencyRecord, LogStore, StreamId};
 
 use crate::broker::{Broker, MAX_READ_BYTES, SECURITY_AUDIT_STREAM, sha256_hex};
 use crate::envelope::stored_record_to_envelope;
 use crate::error::BrokerResult;
-
-/// Records checked before the last settled one. A publish holds one of 128 locks from the append
-/// to the receipt, so only that many events can be waiting for a receipt.
-const IN_FLIGHT_MARGIN: u64 = 256;
 
 impl Broker {
     /// Syncs the log, then makes the receipts of the synced events durable.
@@ -36,42 +32,59 @@ impl Broker {
         Ok(())
     }
 
-    async fn recover_receipts(&self) -> BrokerResult<()> {
-        let noted: HashSet<String> = self.meta.unsettled_partitions()?.into_iter().collect();
-        let mut found = Recovery {
-            receipts: Vec::new(),
-            ends: BTreeMap::new(),
-        };
-        for stream in self.meta.list_streams("")? {
-            let config = &stream.config;
-            let id = StreamId::new(&config.namespace, &config.name);
-            // Audit entries carry no receipts.
-            if config.name == SECURITY_AUDIT_STREAM {
-                continue;
-            }
-            for partition in 0..config.partitions {
-                let key = partition_key(&id, partition);
-                if matches!(config.fsync_policy, FsyncPolicy::Always) && !noted.contains(&key) {
-                    continue;
-                }
-                // One damaged partition must not stop publishing to the others.
-                match self
-                    .compare_partition(&id, partition, &key, &mut found)
-                    .await
-                {
-                    Ok(end) => {
-                        found.ends.insert(key, end);
-                    }
-                    Err(error) => {
-                        tracing::error!(partition = %key, %error, "receipts cannot be checked");
-                    }
-                }
-            }
-        }
-        if !found.ends.is_empty() {
-            self.meta.recover_receipts(&found)?;
+    pub(crate) async fn ensure_receipts(&self, id: &StreamId) -> BrokerResult<()> {
+        self.check_receipts().await?;
+        if let Some(retry) = self.receipts_checked.get().and_then(|map| map.get(id)) {
+            retry
+                .get_or_try_init(|| async {
+                    let found = self.scan_stream(id).await?;
+                    self.meta.recover_receipts(&found)?;
+                    Ok::<(), crate::error::BrokerError>(())
+                })
+                .await?;
         }
         Ok(())
+    }
+
+    async fn recover_receipts(&self) -> BrokerResult<HashMap<StreamId, tokio::sync::OnceCell<()>>> {
+        let mut failed = HashMap::new();
+        let mut checked = Recovery::default();
+        for stream in self.meta.list_streams("")? {
+            if stream.config.name == SECURITY_AUDIT_STREAM {
+                continue;
+            }
+            let id = stream.config.id();
+            match self.scan_stream(&id).await {
+                Ok(found) => {
+                    checked.ends.extend(found.ends);
+                    checked.receipts.extend(found.receipts);
+                }
+                Err(error) => {
+                    tracing::error!(stream = %id.key(), %error, "receipt recovery failed, blocking this stream until retry");
+                    failed.insert(id, tokio::sync::OnceCell::new());
+                }
+            }
+        }
+        if !checked.ends.is_empty() {
+            self.meta.recover_receipts(&checked)?;
+        }
+        Ok(failed)
+    }
+
+    // IDs are scoped to a stream. Never commit a partial partition scan.
+    async fn scan_stream(&self, id: &StreamId) -> BrokerResult<Recovery> {
+        let Some(stream) = self.meta.get_stream(id)? else {
+            return Ok(Recovery::default());
+        };
+        let mut found = Recovery::default();
+        for partition in 0..stream.config.partitions {
+            let key = partition_key(id, partition);
+            let end = self
+                .compare_partition(id, partition, &key, &mut found)
+                .await?;
+            found.ends.insert(key, end);
+        }
+        Ok(found)
     }
 
     /// Collects the receipts missing for the newest events, and returns the last sequence.
@@ -84,21 +97,23 @@ impl Broker {
     ) -> BrokerResult<u64> {
         let stats = self.log.partition_stats(id, partition).await?;
         let end = stats.next_sequence.saturating_sub(1);
-        // Earlier versions kept no settled position, because each receipt was synced at once.
-        let settled = self.meta.settled(key)?.unwrap_or(end).min(end);
-        let checked = settled.saturating_sub(IN_FLIGHT_MARGIN);
+        // Only v2 positions certify a contiguous prefix. Scan legacy logs once.
+        let checked = self.meta.settled(key)?.unwrap_or(0).min(end);
         let mut next = checked + 1;
         while next <= end {
             let page = self
                 .log
                 .read(id, partition, next, 500, MAX_READ_BYTES)
                 .await?;
-            let Some(last) = page.last() else { break };
+            let Some(last) = page.last() else {
+                return Err(chaski_log::LogError::Corruption(format!(
+                    "missing tail in {key} at {next}"
+                ))
+                .into());
+            };
             next = last.sequence + 1;
             for record in &page {
-                let Ok(event) = stored_record_to_envelope(record) else {
-                    continue;
-                };
+                let event = stored_record_to_envelope(record)?;
                 if event.id.is_empty() || self.meta.get_idempotency(id, &event.id)?.is_some() {
                     continue;
                 }

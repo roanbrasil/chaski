@@ -108,3 +108,17 @@ Os testes cobrem colisões de agendamento, publicações concorrentes, ACK fora 
 - [Kafka e compactação](https://kafka.apache.org/design/) e [estratégias de atribuição de partições](https://kafka.apache.org/36/configuration/consumer-configs/).
 - [JetStream e consumidores duráveis](https://docs.nats.io/nats-concepts/jetstream/consumers).
 - [RabbitMQ e a separação entre recibos de publicação e ACKs de consumo](https://www.rabbitmq.com/docs/confirms).
+
+## Recuperar recibos após reiniciar um nó independente
+
+Na primeira abertura após a atualização, reserve tempo para ler os segmentos retidos. O broker sincroniza os arquivos recuperados antes de confirmar os recibos no banco de metadados. A posição antiga em `settled_v1` podia avançar sobre lacunas. Por isso o broker inicia uma nova referência em `settled_v2`. Lotes atrasados não fazem essa posição recuar. Se uma sequência faltar, o avanço para nessa lacuna até uma conferência posterior. Uma recuperação que confirme o truncamento do log pode reduzir a posição.
+
+Cada partição aberta mantém um descritor adicional para sincronização em segundo plano. Confira o limite de arquivos abertos do processo antes de ampliar o número de partições. Cancelar a espera por um flush em andamento permite que a tarefa de sincronização termine enquanto o runtime estiver ativo.
+
+Se o log registrar `receipt recovery failed`, procure o nome do stream e o erro de armazenamento. A publicação nesse stream exige que todas as suas partições passem na conferência, pois o ID de uma mensagem vale para o stream inteiro. Os demais streams podem continuar publicando.
+
+1. Suspenda os produtores afetados e confira o volume montado, o espaço livre e as permissões do diretório. Preserve os arquivos antes de qualquer restauração.
+2. Para restaurar arquivos, pare o broker e restaure segmentos e metadados de uma mesma cópia consistente. Evite trocar arquivos abertos pelo processo.
+3. Após resolver o erro, repita uma publicação com o mesmo ID e conteúdo. O broker tenta conferir novamente o stream antes de consultar o recibo. Verifique o resultado e a sequência no histórico antes de retomar a carga.
+
+A sincronização em segundo plano ainda admite perda de escritas recentes diante de uma queda de energia. Use `sync_on_publish` quando a confirmação precisar aguardar o disco local. O procedimento acima não certifica replicação nem recuperação por quórum.

@@ -13,7 +13,7 @@ use super::{
 use crate::{IdempotencyRecord, InFlightRecord, LogResult, StreamId};
 
 pub(super) const UNSETTLED: TableDefinition<'_, &str, &str> = TableDefinition::new("unsettled_v1");
-pub(super) const SETTLED: TableDefinition<'_, &str, u64> = TableDefinition::new("settled_v1");
+pub(super) const SETTLED: TableDefinition<'_, &str, u64> = TableDefinition::new("settled_v2");
 
 /// A receipt whose event is stored but maybe not synced.
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub struct Recovery {
 
 pub(super) fn settle(tx: &WriteTransaction, items: &[Unsettled]) -> LogResult<()> {
     let mut rows = tx.open_table(UNSETTLED).map_err(meta_error)?;
-    let mut ends = BTreeMap::new();
+    let mut ends = BTreeMap::<_, Vec<u64>>::new();
     for item in items {
         // Without a note, the stream was deleted meanwhile.
         if rows
@@ -57,11 +57,22 @@ pub(super) fn settle(tx: &WriteTransaction, items: &[Unsettled]) -> LogResult<()
         {
             continue;
         }
-        let end = ends.entry(item.partition.as_str()).or_insert(0);
-        *end = item.sequence.max(*end);
+        ends.entry(item.partition.as_str())
+            .or_default()
+            .push(item.sequence);
     }
     let mut settled = tx.open_table(SETTLED).map_err(meta_error)?;
-    for (partition, end) in ends {
+    for (partition, mut sequences) in ends {
+        let mut end = settled
+            .get(partition)
+            .map_err(meta_error)?
+            .map_or(0, |v| v.value());
+        sequences.sort_unstable();
+        for sequence in sequences {
+            if sequence == end.saturating_add(1) {
+                end = sequence;
+            }
+        }
         settled.insert(partition, end).map_err(meta_error)?;
     }
     Ok(())
@@ -242,6 +253,41 @@ impl MetaStore {
 mod tests {
     use super::*;
     use crate::StreamConfig;
+
+    #[test]
+    fn gaps_and_late_batches_never_advance_or_regress_the_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MetaStore::open(&dir.path().join("meta.redb")).unwrap();
+        let key = "default/orders/0";
+        let commit = |seqs: &[u64]| {
+            let tx = store.db.begin_write().unwrap();
+            let items: Vec<_> = seqs
+                .iter()
+                .map(|&sequence| Unsettled {
+                    partition: key.into(),
+                    sequence,
+                })
+                .collect();
+            {
+                let mut notes = tx.open_table(UNSETTLED).unwrap();
+                for item in &items {
+                    notes.insert(item.row().as_str(), "test").unwrap();
+                }
+            }
+            settle(&tx, &items).unwrap();
+            tx.commit().unwrap();
+            store.settled(key).unwrap()
+        };
+        assert_eq!(commit(&[1000, 2, 1]), Some(2));
+        assert_eq!(commit(&[1]), Some(2));
+        assert_eq!(commit(&[4, 3]), Some(4));
+        let found = Recovery {
+            ends: BTreeMap::from([(key.into(), 1)]),
+            ..Recovery::default()
+        };
+        store.recover_receipts(&found).unwrap();
+        assert_eq!(store.settled(key).unwrap(), Some(1));
+    }
 
     #[test]
     fn groups_ahead_of_the_log_move_back() {

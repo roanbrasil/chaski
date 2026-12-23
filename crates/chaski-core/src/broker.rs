@@ -150,7 +150,8 @@ pub struct Broker {
     pub(crate) meta: Arc<MetaStore>,
     publish_locks: [tokio::sync::Mutex<()>; 128],
     /// Set once receipts and log agree again after a restart.
-    pub(crate) receipts_checked: tokio::sync::OnceCell<()>,
+    pub(crate) receipts_checked:
+        tokio::sync::OnceCell<HashMap<StreamId, tokio::sync::OnceCell<()>>>,
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
@@ -436,8 +437,12 @@ impl Broker {
     }
 
     /// Serializes publications of one event ID, once receipts and log are known to agree.
-    async fn lock_message(&self, id: &str) -> BrokerResult<tokio::sync::MutexGuard<'_, ()>> {
-        self.check_receipts().await?;
+    async fn lock_message(
+        &self,
+        stream: &StreamId,
+        id: &str,
+    ) -> BrokerResult<tokio::sync::MutexGuard<'_, ()>> {
+        self.ensure_receipts(stream).await?;
         let slot = usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128;
         Ok(self.publish_locks[slot].lock().await)
     }
@@ -774,7 +779,7 @@ impl Broker {
         }
 
         // Idempotent publish check with payload SHA-256 conflict guard.
-        let _guard = self.lock_message(&message_id).await?;
+        let _guard = self.lock_message(&id, &message_id).await?;
         let payload_sha256 = sha256_hex(&event.payload);
         if let Some(existing) = self.meta.get_idempotency(&id, &message_id)? {
             if !existing.payload_sha256.is_empty() && existing.payload_sha256 != payload_sha256 {
@@ -961,8 +966,8 @@ impl Broker {
     async fn promote_due_delayed(&self) -> BrokerResult<()> {
         let due = self.meta.due_delayed(now_ns(), 128)?;
         for (key, item) in due {
-            let _guard = self.lock_message(&item.id).await?;
             let id = StreamId::new(&item.namespace, &item.stream);
+            let _guard = self.lock_message(&id, &item.id).await?;
             let Some(meta) = self.meta.get_stream(&id)? else {
                 self.meta.finish_delayed(&key)?;
                 continue;
