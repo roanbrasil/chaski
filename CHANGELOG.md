@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 - Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
 - Recreate webhooks, schedules and AI Gateway keys registered with an unreleased build of `main` after 1.3.0. They were kept in other files.
+- A2A treats `messageId` as unique within a namespace. Repeating a message returns the task it created, and reusing the ID for different content is refused. A `taskId` must name an existing task.
+- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can write to them.
 
 ### Security
 - HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
@@ -36,6 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A replayed inbound webhook is deduplicated.
 - `/v1/events/guarded-publish` checks the caller's permission and applies the same guardrail, provenance and PII checks as every other publish. A failed publish no longer makes the retry count as a duplicate.
 - The semantic cache, storm guard and semantic idempotency routes are limited to the caller's namespaces. Drift contracts, counters and decision logs need an administrator.
+- An agent key can report progress on the tasks assigned to that agent, and on no others. Before, only a global administrator could.
+- A task that waits for an approval continues only through the decision, not through a direct transition.
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
@@ -47,12 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed disk sync, the partition refuses writes until the broker restarts.
 - A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
+- A task that ends frees its agent's slot and sends one final A2A event, whether it completes, fails, is refused, is canceled or misses its deadline.
 
 ### Added
 - [Action ledger](docs/guides/action-ledger.md): an agent asks before an action with external effects. If it disappears without reporting, the action is marked uncertain and is not repeated until someone has checked. Available over HTTP, in the Python client and as the MCP tools `chaski_action_begin`, `chaski_action_finish` and `chaski_action_resolve`.
 - [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
+- [Tasks](docs/guides/tasks.md) are delivered to the assigned agent on a stream, can be refused after they started, and survive restarts together with their approvals.
 - The web console has a sign-in page.
 - Experimental cluster settings from the environment: `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS`, `CHASKI_CLUSTER_QUORUM`.
 - Index files of the active segment stay open between writes, and `CHASKI_COMMIT_LINGER_US` also applies to append lanes.

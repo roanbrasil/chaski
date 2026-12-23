@@ -75,10 +75,21 @@ async fn check(caller: &Caller, ns: &str) -> Result<(), Response> {
 
 /// Authorizes a message and drops the private-network opt-in unless an operator asked for it.
 async fn prepare_message(
+    state: &A2aState,
     caller: &Caller,
     mut params: SendMessageParams,
 ) -> Result<SendMessageParams, Response> {
-    check(caller, &params.target_namespace()).await?;
+    let namespace = match &params.message.task_id {
+        Some(id) => state.gateway.task_namespace(id).await,
+        None => None,
+    };
+    if namespace.is_some() {
+        // The message continues a task, so the owner of that task decides.
+        let id = params.message.task_id.as_deref().unwrap_or_default();
+        state.check_task(caller, id).await.map_err(a2a_error)?;
+    } else {
+        check(caller, &params.target_namespace()).await?;
+    }
     if let Some(push) = &mut params.push_notification_config {
         push.allow_private_urls &= caller.is_operator();
     }
@@ -163,7 +174,7 @@ async fn handle_rpc(
                         });
                     }
                 };
-            let params = prepare_message(&caller, params).await?;
+            let params = prepare_message(&state, &caller, params).await?;
             let sent = state.gateway.send_message(params).await;
             Ok(match sent {
                 Ok(task) if streaming => task_sse_response(task),
@@ -294,7 +305,7 @@ async fn rest_send_message(
     State(state): State<A2aState>,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Json<Value>, Response> {
-    let params = prepare_message(&state.caller(caller), params).await?;
+    let params = prepare_message(&state, &state.caller(caller), params).await?;
     let task = state
         .gateway
         .send_message(params)
@@ -308,7 +319,7 @@ async fn rest_stream_message(
     State(state): State<A2aState>,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Response, Response> {
-    let params = prepare_message(&state.caller(caller), params).await?;
+    let params = prepare_message(&state, &state.caller(caller), params).await?;
     let task = state
         .gateway
         .send_message(params)
@@ -415,7 +426,6 @@ async fn rest_get_push_config(
     let saved = state
         .gateway
         .get_push_notification_config(&id)
-        .await
         .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
 }

@@ -270,7 +270,8 @@ where
     agent_registry
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
         .await;
-    let task_manager = Arc::new(TaskManager::new());
+    let task_manager =
+        Arc::new(TaskManager::open(Arc::clone(&broker), Arc::clone(&agent_registry)).await?);
     let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 

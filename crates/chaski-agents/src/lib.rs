@@ -17,6 +17,7 @@ pub mod semantic_effect;
 pub mod semantic_idempotency;
 pub mod state;
 pub mod storm_guard;
+mod task_log;
 pub mod tasks;
 
 pub use budget::{
@@ -66,7 +67,8 @@ pub use storm_guard::{
     CausalEventStep, EventStormGuard, StormGuardConfig, StormGuardStats, StormVerdict,
     StormViolationKind,
 };
+pub use task_log::{TASKS_STREAM, agent_stream};
 pub use tasks::{
-    ApprovalRequest, ApprovalStatus, SteeringSignal, TaskArtifact, TaskManager, TaskRecord,
-    TaskState, hash_json_args,
+    ApprovalRequest, ApprovalStatus, NewTask, SteeringSignal, TaskArtifact, TaskManager,
+    TaskRecord, TaskState, hash_json_args,
 };

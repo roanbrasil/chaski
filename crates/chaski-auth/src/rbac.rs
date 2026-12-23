@@ -308,6 +308,16 @@ impl RbacEngine {
             });
         }
 
+        if matches!(req.action, Action::Publish | Action::DeleteStream)
+            && is_task_stream(req.stream)
+            && !principal.is_global_admin()
+        {
+            return Err(AuthError::Forbidden(format!(
+                "only the broker writes to '{}'",
+                req.stream
+            )));
+        }
+
         let rules = self.rules.read().await;
         let mut allowed = principal.kind == PrincipalKind::Admin;
 
@@ -337,6 +347,15 @@ impl RbacEngine {
             )))
         }
     }
+}
+
+/// Task history, and the streams that hand work to agents. An event forged there would be taken
+/// for a task, so no rule can open them.
+fn is_task_stream(stream: &str) -> bool {
+    stream == "_sys.tasks"
+        || stream
+            .strip_prefix("agent.")
+            .is_some_and(|rest| rest.strip_suffix(".tasks").is_some())
 }
 
 fn rule_matches(rule: &AclRule, principal: &Principal, req: &AuthzRequest<'_>) -> bool {

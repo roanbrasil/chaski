@@ -91,7 +91,8 @@ async fn mcp_discover_compat_builtin_tools_and_resources() {
             json!({"id": "ord-1"}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
 
     let ctx = RequestContext::for_agent("claude-agent", "default");
 

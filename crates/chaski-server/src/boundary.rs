@@ -485,7 +485,13 @@ fn is_checked_by_handler(method: &Method, path: &str) -> bool {
                 | "/a2a"
                 | "/admin/v1/cluster/forward/streams/{ns}/{stream}/events"
         )
-        || (method == Method::POST && path == "/admin/v1/approvals/{approval_id}/resolve")
+        || (method == Method::GET && path == "/admin/v1/tasks/{task_id}")
+        || (method == Method::POST
+            && matches!(
+                path,
+                "/admin/v1/approvals/{approval_id}/resolve"
+                    | "/admin/v1/tasks/{task_id}/transition"
+            ))
 }
 
 /// Routes that compute an answer from their input alone. Any verified caller may use them.

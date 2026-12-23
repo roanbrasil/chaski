@@ -126,7 +126,8 @@ async fn task_fsm_cascading_cancel_hitl_timeout_and_steering() {
             json!({"case": "c1"}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
     let child = tm
         .submit_task(
             "default",
@@ -136,7 +137,8 @@ async fn task_fsm_cascading_cancel_hitl_timeout_and_steering() {
             json!({"inv": "INV-1"}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
     tm.transition(&parent.task_id, TaskState::Working, None, None)
         .await
         .unwrap();
@@ -171,7 +173,8 @@ async fn task_fsm_cascading_cancel_hitl_timeout_and_steering() {
     // Action-bound HITL approval + args hash guard + timeout watcher + late decision
     let refund_task = tm
         .submit_task("default", "refund", None, None, json!({"amount": 480}), 0)
-        .await;
+        .await
+        .unwrap();
     tm.transition(&refund_task.task_id, TaskState::Working, None, None)
         .await
         .unwrap();

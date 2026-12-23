@@ -1,11 +1,13 @@
 //! Unified A2A `v1.0` Server & Client Federation Gateway.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chaski_agents::{AgentRegistry, RoutingStrategy, TaskManager, TaskState};
+use chaski_agents::{
+    AgentError, AgentRegistry, NewTask, RoutingStrategy, TaskManager, TaskRecord, TaskState,
+};
 use chaski_auth::outbound_client;
 use chaski_core::{Broker, now_ns};
 use chaski_log::StreamConfig;
@@ -40,6 +42,17 @@ pub struct A2aGatewayStats {
     pub federated_agents: usize,
 }
 
+/// Kind of the steering signal that carries a message sent to an existing task.
+const MESSAGE_SIGNAL: &str = "a2a.message";
+
+/// Tells SSE subscribers and push webhooks about every state change, whoever caused it.
+#[derive(Debug)]
+struct Notifier {
+    events: broadcast::Sender<A2aStreamEvent>,
+    push_configs: Mutex<HashMap<String, PushNotificationConfig>>,
+    push_notifications_sent: AtomicU64,
+}
+
 /// Native A2A `v1.0` Server & Client Federation Gateway wired to Chaski's core subsystems.
 #[derive(Debug)]
 pub struct A2aGateway {
@@ -47,13 +60,13 @@ pub struct A2aGateway {
     agent_registry: Arc<AgentRegistry>,
     task_manager: Arc<TaskManager>,
     client: Arc<A2aClient>,
-    push_configs: RwLock<HashMap<String, PushNotificationConfig>>,
-    events: broadcast::Sender<A2aStreamEvent>,
+    notifier: Arc<Notifier>,
+    /// Held while a message is added to a task, so that a copy of it sees the first one.
+    continuing: tokio::sync::Mutex<()>,
     signing_secret: RwLock<Option<(String, Vec<u8>)>>,
     messages_received: AtomicU64,
     remote_delegations: AtomicU64,
     tasks_canceled: AtomicU64,
-    push_notifications_sent: AtomicU64,
 }
 
 impl A2aGateway {
@@ -65,19 +78,24 @@ impl A2aGateway {
         task_manager: Arc<TaskManager>,
     ) -> Self {
         let client = Arc::new(A2aClient::new(Arc::clone(&agent_registry)));
-        let (events, _) = broadcast::channel(512);
+        let notifier = Arc::new(Notifier {
+            events: broadcast::channel(512).0,
+            push_configs: Mutex::default(),
+            push_notifications_sent: AtomicU64::new(0),
+        });
+        let observer = Arc::clone(&notifier);
+        task_manager.observe(move |task| observer.state_changed(task));
         Self {
             broker,
             agent_registry,
             task_manager,
             client,
-            push_configs: RwLock::new(HashMap::new()),
-            events,
+            notifier,
+            continuing: tokio::sync::Mutex::default(),
             signing_secret: RwLock::new(None),
             messages_received: AtomicU64::new(0),
             remote_delegations: AtomicU64::new(0),
             tasks_canceled: AtomicU64::new(0),
-            push_notifications_sent: AtomicU64::new(0),
         }
     }
 
@@ -95,7 +113,7 @@ impl A2aGateway {
     /// Subscribes to live A2A task status & artifact events for SSE streaming.
     #[must_use]
     pub fn subscribe_events(&self) -> broadcast::Receiver<A2aStreamEvent> {
-        self.events.subscribe()
+        self.notifier.events.subscribe()
     }
 
     /// Dynamically builds the A2A `v1.0` Agent Card from live `AgentRegistry` capabilities.
@@ -161,7 +179,7 @@ impl A2aGateway {
                 self.rpc_set_push_config(req.params).await
             }
             "tasks/pushNotificationConfig/get" | "GetTaskPushNotificationConfig" => {
-                self.rpc_get_push_config(req.params).await
+                self.rpc_get_push_config(req.params.as_ref())
             }
             other => Err(A2aError::MethodNotFound(other.to_owned())),
         };
@@ -176,11 +194,12 @@ impl A2aGateway {
     ///
     /// Routes the requested skill via [`AgentRegistry`]. If routed to a federated remote A2A
     /// agent (`a2a-remote:<name>`), delegates to that remote agent; otherwise creates a local
-    /// task in [`TaskManager`], broadcasts an SSE event, audits to `_sys.audit.a2a`, and fires
-    /// any attached push notification webhook.
+    /// task in [`TaskManager`], which delivers it to the agent, and audits to `_sys.audit.a2a`.
+    /// A repeated `messageId` returns the task it created, and a `taskId` continues that task.
     ///
     /// # Errors
-    /// Returns [`A2aError`] on SSRF-blocked push URL or remote delegation failure.
+    /// Returns [`A2aError`] on SSRF-blocked push URL, a `messageId` reused for different work, an
+    /// unknown or finished `taskId`, or remote delegation failure.
     pub async fn send_message(&self, params: SendMessageParams) -> A2aResult<A2aTask> {
         self.messages_received.fetch_add(1, Ordering::Relaxed);
 
@@ -189,6 +208,13 @@ impl A2aGateway {
         }
 
         let ns = params.target_namespace();
+        let continued = match &params.message.task_id {
+            Some(id) => self.task_manager.get_task(id).await,
+            None => None,
+        };
+        if let Some(task) = continued {
+            return self.continue_task(task, params).await;
+        }
 
         let skill = params
             .skill
@@ -215,42 +241,122 @@ impl A2aGateway {
             && let Some(remote_name) = card.agent_id.strip_prefix("a2a-remote:")
         {
             self.remote_delegations.fetch_add(1, Ordering::Relaxed);
-            let remote_task = self.client.send_to_remote(remote_name, params).await?;
+            let sent = self.client.send_to_remote(remote_name, params).await;
+            // The other broker tracks the task from here on.
+            self.agent_registry.release_slot(&ns, &card.agent_id).await;
+            let remote_task = sent?;
             self.emit_audit("remote_send_message", &remote_task.id, &skill, &ns)
                 .await;
             return Ok(remote_task);
         }
 
         let assigned_agent = routed.map(|c| c.agent_id);
-        let input = serde_json::to_value(&params.message)?;
-        let mut record = self
+        if let Some(unknown) = params.message.task_id {
+            if let Some(agent_id) = &assigned_agent {
+                self.agent_registry.release_slot(&ns, agent_id).await;
+            }
+            return Err(A2aError::TaskNotFound(unknown));
+        }
+        let task_id = Uuid::now_v7().to_string();
+        // Set before the task exists, so that its first event is pushed too.
+        if let Some(push) = params.push_notification_config.clone() {
+            self.notifier.configs().insert(task_id.clone(), push);
+        }
+        let submitted = self
             .task_manager
-            .submit_task(&ns, &skill, assigned_agent.clone(), None, input, 0)
+            .submit(NewTask {
+                task_id: Some(task_id.clone()),
+                namespace: ns.clone(),
+                capability: skill.clone(),
+                holds_slot: assigned_agent.is_some(),
+                assigned_agent_id: assigned_agent,
+                message_id: params.message.message_id.clone(),
+                input: serde_json::to_value(&params.message)?,
+                ..NewTask::default()
+            })
             .await;
+        let mut record = match submitted {
+            Ok(record) if record.task_id == task_id => record,
+            other => {
+                self.notifier.configs().remove(&task_id);
+                let known = other.map_err(refused)?;
+                self.attach_push(&known, params.push_notification_config);
+                return Ok(A2aTask::from(&known));
+            }
+        };
 
-        // If an agent was matched immediately, transition SUBMITTED -> WORKING.
-        if assigned_agent.is_some()
-            && let Ok(working) = self
+        // The agent may already have reported a later state, which is then the one to return.
+        if record.assigned_agent_id.is_some() {
+            record = match self
                 .task_manager
-                .transition(&record.task_id, TaskState::Working, None, None)
+                .transition(&task_id, TaskState::Working, None, None)
                 .await
+            {
+                Ok(working) => working,
+                Err(AgentError::InvalidTransition { .. }) => {
+                    self.task_manager.get_task(&task_id).await.unwrap_or(record)
+                }
+                Err(err) => return Err(err.into()),
+            };
+        }
+        self.emit_audit("send_message", &task_id, &skill, &ns).await;
+        Ok(A2aTask::from(&record))
+    }
+
+    /// Hands a further message to the agent of an unfinished task.
+    async fn continue_task(
+        &self,
+        task: TaskRecord,
+        params: SendMessageParams,
+    ) -> A2aResult<A2aTask> {
+        let named = params.namespace.is_some() || params.message.context_id.is_some();
+        if named && params.target_namespace() != task.namespace {
+            return Err(A2aError::TaskNotFound(task.task_id));
+        }
+        let message = serde_json::to_value(&params.message)?;
+        let _turn = self.continuing.lock().await;
+        let task = self
+            .task_manager
+            .get_task(&task.task_id)
+            .await
+            .ok_or(A2aError::TaskNotFound(task.task_id))?;
+        let repeated = params.message.message_id.is_some()
+            && task.steering_signals.iter().any(|s| {
+                s.kind == MESSAGE_SIGNAL && s.payload["messageId"] == message["messageId"]
+            });
+        if repeated {
+            return Ok(A2aTask::from(&task));
+        }
+        self.task_manager
+            .steer_task(&task.task_id, MESSAGE_SIGNAL, message, "a2a")
+            .await
+            .map_err(refused)?;
+        self.attach_push(&task, params.push_notification_config);
+        // The message is the input the task waited for, unless a person has to approve first.
+        if task.state == TaskState::InputRequired
+            && !self.task_manager.awaits_approval(&task.task_id).await
         {
-            record = working;
-        }
-
-        if let Some(push) = params.push_notification_config {
-            self.push_configs
-                .write()
+            self.task_manager
+                .transition(&task.task_id, TaskState::Working, None, None)
                 .await
-                .insert(record.task_id.clone(), push);
+                .map_err(refused)?;
         }
+        self.emit_audit(
+            "continue_task",
+            &task.task_id,
+            &task.capability,
+            &task.namespace,
+        )
+        .await;
+        self.get_task(&task.task_id).await
+    }
 
-        let task = A2aTask::from(&record);
-        self.broadcast_and_push(&task, "statusUpdate", record.state.is_terminal())
-            .await;
-        self.emit_audit("send_message", &task.id, &skill, &ns).await;
-
-        Ok(task)
+    fn attach_push(&self, task: &TaskRecord, push: Option<PushNotificationConfig>) {
+        if let Some(push) = push
+            && !task.state.is_terminal()
+        {
+            self.notifier.configs().insert(task.task_id.clone(), push);
+        }
     }
 
     /// Fetches a task by ID (`GetTask`).
@@ -289,27 +395,27 @@ impl A2aGateway {
     /// # Errors
     /// Returns [`A2aError::TaskNotFound`] if the task does not exist.
     pub async fn cancel_task(&self, task_id: &str, reason: &str) -> A2aResult<A2aTask> {
-        let _ = self
+        let canceled = self
             .task_manager
             .cancel_task(task_id, reason)
             .await
-            .map_err(|_| A2aError::TaskNotFound(task_id.to_owned()))?;
-        self.tasks_canceled.fetch_add(1, Ordering::Relaxed);
+            .map_err(refused)?;
         let record = self
             .task_manager
             .get_task(task_id)
             .await
             .ok_or_else(|| A2aError::TaskNotFound(task_id.to_owned()))?;
-        let task = A2aTask::from(&record);
-        self.broadcast_and_push(&task, "statusUpdate", true).await;
-        self.emit_audit(
-            "cancel_task",
-            &task.id,
-            &record.capability,
-            &record.namespace,
-        )
-        .await;
-        Ok(task)
+        if !canceled.is_empty() {
+            self.tasks_canceled.fetch_add(1, Ordering::Relaxed);
+            self.emit_audit(
+                "cancel_task",
+                task_id,
+                &record.capability,
+                &record.namespace,
+            )
+            .await;
+        }
+        Ok(A2aTask::from(&record))
     }
 
     /// Sets a push notification webhook for `task_id` after enforcing SSRF CIDR rules.
@@ -325,9 +431,8 @@ impl A2aGateway {
             return Err(A2aError::TaskNotFound(task_id.to_owned()));
         }
         validate_a2a_url(&config.url, config.allow_private_urls)?;
-        self.push_configs
-            .write()
-            .await
+        self.notifier
+            .configs()
             .insert(task_id.to_owned(), config.clone());
         Ok(config)
     }
@@ -336,13 +441,9 @@ impl A2aGateway {
     ///
     /// # Errors
     /// Returns [`A2aError::TaskNotFound`] if the task or config does not exist.
-    pub async fn get_push_notification_config(
-        &self,
-        task_id: &str,
-    ) -> A2aResult<PushNotificationConfig> {
-        self.push_configs
-            .read()
-            .await
+    pub fn get_push_notification_config(&self, task_id: &str) -> A2aResult<PushNotificationConfig> {
+        self.notifier
+            .configs()
             .get(task_id)
             .cloned()
             .ok_or_else(|| A2aError::TaskNotFound(format!("push config for task '{task_id}'")))
@@ -387,7 +488,10 @@ impl A2aGateway {
             messages_received: self.messages_received.load(Ordering::Relaxed),
             remote_delegations: self.remote_delegations.load(Ordering::Relaxed),
             tasks_canceled: self.tasks_canceled.load(Ordering::Relaxed),
-            push_notifications_sent: self.push_notifications_sent.load(Ordering::Relaxed),
+            push_notifications_sent: self
+                .notifier
+                .push_notifications_sent
+                .load(Ordering::Relaxed),
             federated_agents: self.client.count().await,
         }
     }
@@ -453,50 +557,13 @@ impl A2aGateway {
         Ok(serde_json::to_value(saved)?)
     }
 
-    async fn rpc_get_push_config(&self, params: Option<Value>) -> A2aResult<Value> {
+    fn rpc_get_push_config(&self, params: Option<&Value>) -> A2aResult<Value> {
         let task_id = params
-            .as_ref()
             .and_then(|p| p.get("id").or_else(|| p.get("taskId")))
             .and_then(Value::as_str)
             .ok_or_else(|| A2aError::InvalidParams("missing 'id'".to_owned()))?;
-        let saved = self.get_push_notification_config(task_id).await?;
+        let saved = self.get_push_notification_config(task_id)?;
         Ok(serde_json::to_value(saved)?)
-    }
-
-    async fn broadcast_and_push(&self, task: &A2aTask, kind: &str, is_final: bool) {
-        let event = A2aStreamEvent {
-            task_id: task.id.clone(),
-            kind: kind.to_owned(),
-            task: task.clone(),
-            r#final: is_final,
-        };
-        let _ = self.events.send(event.clone());
-
-        let push = if is_final {
-            // Nothing follows the final update, so its configuration is no longer needed.
-            self.push_configs.write().await.remove(&task.id)
-        } else {
-            self.push_configs.read().await.get(&task.id).cloned()
-        };
-        if let Some(cfg) = push {
-            self.push_notifications_sent.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                let client = match outbound_client(Duration::from_secs(5), cfg.allow_private_urls) {
-                    Ok(client) => client,
-                    Err(err) => {
-                        warn!(error = %err, "A2A push notification client unavailable");
-                        return;
-                    }
-                };
-                let mut req = client.post(&cfg.url).json(&event);
-                if let Some(token) = cfg.token {
-                    req = req.header("X-A2A-Notification-Token", token);
-                }
-                if let Err(err) = req.send().await {
-                    warn!(url = %cfg.url, error = %err, "A2A push notification delivery failed");
-                }
-            });
-        }
     }
 
     async fn emit_audit(&self, action: &str, task_id: &str, skill: &str, namespace: &str) {
@@ -527,6 +594,63 @@ impl A2aGateway {
         };
         if let Err(err) = self.broker.publish("default", A2A_AUDIT_STREAM, env).await {
             warn!(error = %err, "failed to emit _sys.audit.a2a event");
+        }
+    }
+}
+
+/// Errors of the task registry in A2A terms.
+fn refused(err: AgentError) -> A2aError {
+    match err {
+        AgentError::TaskNotFound(id) => A2aError::TaskNotFound(id),
+        AgentError::InvalidArgument(reason) => A2aError::InvalidParams(reason),
+        AgentError::InvalidTransition { from, .. } => {
+            A2aError::UnsupportedOperation(format!("the task is {from}"))
+        }
+        other => other.into(),
+    }
+}
+
+impl Notifier {
+    fn configs(&self) -> MutexGuard<'_, HashMap<String, PushNotificationConfig>> {
+        self.push_configs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn state_changed(&self, task: &TaskRecord) {
+        let is_final = task.state.is_terminal();
+        let event = A2aStreamEvent {
+            task_id: task.task_id.clone(),
+            kind: "statusUpdate".to_owned(),
+            task: A2aTask::from(task),
+            r#final: is_final,
+        };
+        let _ = self.events.send(event.clone());
+
+        let push = if is_final {
+            // Nothing follows the final update, so its configuration is no longer needed.
+            self.configs().remove(&task.task_id)
+        } else {
+            self.configs().get(&task.task_id).cloned()
+        };
+        if let Some(cfg) = push {
+            self.push_notifications_sent.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let client = match outbound_client(Duration::from_secs(5), cfg.allow_private_urls) {
+                    Ok(client) => client,
+                    Err(err) => {
+                        warn!(error = %err, "A2A push notification client unavailable");
+                        return;
+                    }
+                };
+                let mut req = client.post(&cfg.url).json(&event);
+                if let Some(token) = cfg.token {
+                    req = req.header("X-A2A-Notification-Token", token);
+                }
+                if let Err(err) = req.send().await {
+                    warn!(url = %cfg.url, error = %err, "A2A push notification delivery failed");
+                }
+            });
         }
     }
 }

@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             json!({"case_id": "c3", "invoice": "INV-3003", "amount": 480.0}),
             0,
         )
-        .await;
+        .await?;
     println!(
         "Routed case c3 -> task={} agent={}",
         task.task_id, agent.agent_id

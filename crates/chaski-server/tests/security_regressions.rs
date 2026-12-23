@@ -412,7 +412,8 @@ async fn mcp_side_effects_and_listings_follow_the_callers_permissions() {
     let tasks = &node.running.task_manager;
     let foreign = tasks
         .submit_task("blue", "work", None, None, json!({}), i64::MAX)
-        .await;
+        .await
+        .unwrap();
     let (status, body) = node
         .post(
             "/admin/v1/auth/sandbox/policies",

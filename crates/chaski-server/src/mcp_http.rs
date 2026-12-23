@@ -222,11 +222,18 @@ async fn handle_mcp_post(
                             deadline,
                         )
                         .await;
-                    let _ = state
-                        .tasks
-                        .transition(&created.task_id, TaskState::Working, None, None)
-                        .await;
-                    created.task_id
+                    match created {
+                        Ok(task) => {
+                            let _ = state
+                                .tasks
+                                .transition(&task.task_id, TaskState::Working, None, None)
+                                .await;
+                            task.task_id
+                        }
+                        Err(err) => {
+                            return McpHttpError(McpError::Agent(err)).into_response();
+                        }
+                    }
                 };
                 let approval_id = state
                     .tasks
