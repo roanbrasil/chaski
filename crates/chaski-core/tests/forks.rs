@@ -40,6 +40,22 @@ async fn promote(broker: &Broker, name: &str) -> Result<Promotion, BrokerError> 
     broker.promote_fork("", name, changes).await
 }
 
+/// Opens the same data again. A background task can hold the dropped broker for a moment.
+async fn reopen(dir: &std::path::Path) -> Arc<Broker> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match Broker::open(dir) {
+            Err(error)
+                if error.to_string().contains("already open")
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            opened => return opened.unwrap(),
+        }
+    }
+}
+
 async fn with_source(dir: &std::path::Path) -> Arc<Broker> {
     let broker = Broker::open(dir).unwrap();
     broker
@@ -69,7 +85,7 @@ async fn a_fork_is_isolated_and_survives_a_restart() {
     broker.flush().await.unwrap();
     drop(broker);
 
-    let broker = Broker::open(dir.path()).unwrap();
+    let broker = reopen(dir.path()).await;
     assert_eq!(ids(&broker, "main").await, ["a", "b", "c", "e"]);
     assert_eq!(ids(&broker, "try").await, ["a", "b", "c"]);
     assert_eq!(ids(&broker, "nested").await, ["a", "b", "c", "d"]);
@@ -191,7 +207,7 @@ async fn an_interrupted_fork_is_completed() {
     std::fs::rename(&placed, pending.join(&id)).unwrap();
     std::fs::create_dir(pending.join("never-registered")).unwrap();
 
-    let broker = Broker::open(dir.path()).unwrap();
+    let broker = reopen(dir.path()).await;
     assert_eq!(ids(&broker, "try").await, ["a", "b", "c"]);
     assert_eq!(std::fs::read_dir(pending).unwrap().count(), 0);
 }
