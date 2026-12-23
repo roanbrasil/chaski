@@ -822,7 +822,7 @@ async fn grouped_segment_receipts_match_data_after_reopen() {
         let (seq, id) = task.unwrap();
         assert!(receipts.insert(seq, id).is_none());
     }
-    drop(broker);
+    broker.close(Duration::from_secs(30)).await.unwrap();
     let reopened = Broker::open(root.path()).unwrap();
     for msg in reopened
         .read_events("default", "batch", 1, 256)

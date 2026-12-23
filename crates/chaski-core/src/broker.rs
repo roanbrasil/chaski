@@ -26,6 +26,7 @@ use crate::envelope::{
 use crate::error::{BrokerError, BrokerResult};
 use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
 
+mod close;
 mod consumer;
 mod replication;
 pub use replication::ControlHandler;

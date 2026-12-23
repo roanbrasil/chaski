@@ -154,7 +154,10 @@ async fn ghsa_ghjw_49jf_g3wc_enforce_admin_read_and_mtls_spoof() {
     );
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -270,7 +273,10 @@ async fn ghsa_f3f6_x7cm_78vq_policy_and_audit_chain_survive_restart() {
         );
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
         (admin_token, agent_token)
     };
 
@@ -357,7 +363,10 @@ async fn ghsa_f3f6_x7cm_78vq_policy_and_audit_chain_survive_restart() {
         assert!(verify["entries_checked"].as_u64().unwrap() >= 3);
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 }
 
@@ -552,7 +561,10 @@ async fn ghsa_x6xw_95pq_r77w_grpc_security_parity() {
     );
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -608,7 +620,10 @@ async fn ghsa_6966_wvfp_63vr_mcp_sandbox_enforced_without_agent_header() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

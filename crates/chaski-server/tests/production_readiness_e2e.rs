@@ -107,7 +107,10 @@ async fn webhooks_schedules_and_ai_keys_survive_full_restart() {
         assert!(virtual_key.starts_with("chk_"));
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
         (webhook_id, schedule_id, virtual_key)
     };
 
@@ -186,7 +189,10 @@ async fn webhooks_schedules_and_ai_keys_survive_full_restart() {
         assert_eq!(chat_resp.status(), StatusCode::OK);
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 }
 
@@ -245,7 +251,10 @@ async fn ai_gateway_does_not_impersonate_gpt4o_mini_by_default() {
     );
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -433,7 +442,10 @@ async fn a2a_delegation_identity_and_mcp_ai_auth_enforced() {
     }
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -513,5 +525,8 @@ async fn lgpd_crypto_shredding_surfaces_storage_write_failure() {
     assert_eq!(ok_shred.status(), StatusCode::OK);
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }

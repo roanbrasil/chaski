@@ -154,7 +154,10 @@ async fn enforce_mode_protects_admin_reads_and_rejects_untrusted_mtls_header() {
     );
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -270,7 +273,10 @@ async fn enforce_mode_api_keys_rbac_and_audit_chain_survive_restart() {
         );
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
         (admin_token, agent_token)
     };
 
@@ -357,7 +363,10 @@ async fn enforce_mode_api_keys_rbac_and_audit_chain_survive_restart() {
         assert!(verify["entries_checked"].as_u64().unwrap() >= 3);
 
         let _ = tx.send(());
-        running.handle.await.unwrap().unwrap();
+        running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 }
 
@@ -552,7 +561,10 @@ async fn grpc_enforces_auth_guardrails_and_pii_encryption_parity() {
     );
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -608,7 +620,10 @@ async fn mcp_tool_sandbox_enforced_when_agent_header_omitted() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
     let _ = tx.send(());
-    running.handle.await.unwrap().unwrap();
+    running
+        .stopped(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

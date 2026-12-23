@@ -134,6 +134,26 @@ pub struct RunningServer {
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
+impl RunningServer {
+    /// Waits for a server that was told to stop, then closes its broker. After this, another
+    /// server can start on the same directory in this process.
+    ///
+    /// # Errors
+    /// Returns the error the server ended with, a storage error, or an error if something still
+    /// uses the broker after `wait`.
+    pub async fn stopped(self, wait: std::time::Duration) -> anyhow::Result<()> {
+        let (broker, handle) = self.into_broker();
+        handle.await??;
+        broker.close(wait).await?;
+        Ok(())
+    }
+
+    /// Drops every other part of the server.
+    fn into_broker(self) -> (Arc<Broker>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        (self.broker, self.handle)
+    }
+}
+
 /// Runs both gRPC and HTTP/SSE/WS servers until `shutdown` resolves, then flushes the log.
 ///
 /// # Errors

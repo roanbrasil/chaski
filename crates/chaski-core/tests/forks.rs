@@ -66,8 +66,10 @@ async fn a_fork_is_isolated_and_survives_a_restart() {
     assert_eq!(publish(&broker, "nested", "a").await, (1, true));
     publish(&broker, "nested", "d").await;
     publish(&broker, "main", "e").await;
-    broker.flush().await.unwrap();
-    drop(broker);
+    broker
+        .close(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
 
     let broker = Broker::open(dir.path()).unwrap();
     assert_eq!(ids(&broker, "main").await, ["a", "b", "c", "e"]);
@@ -184,8 +186,10 @@ async fn an_interrupted_fork_is_completed() {
     let broker = with_source(dir.path()).await;
     fork(&broker, "main", "try", None).await;
     let id = broker.stream_metadata("", "try").unwrap().stream_id;
-    broker.flush().await.unwrap();
-    drop(broker);
+    broker
+        .close(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
     let pending = dir.path().join("pending-forks");
     let placed = dir.path().join("streams/default/try");
     std::fs::rename(&placed, pending.join(&id)).unwrap();

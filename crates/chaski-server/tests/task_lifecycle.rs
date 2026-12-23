@@ -42,7 +42,10 @@ impl Node {
 
     async fn stop(self) {
         let _ = self.stop.send(());
-        self.running.handle.await.unwrap().unwrap();
+        self.running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 
     async fn call(
