@@ -10,6 +10,7 @@ pub mod commerce_http;
 pub mod config;
 pub mod connect_http;
 pub mod context_http;
+pub mod context_selector_http;
 pub mod dag_http;
 pub mod db_http;
 pub mod discovery_http;
@@ -496,6 +497,9 @@ where
         .merge(
             semantic_idempotency_http::build_semantic_idempotency_router(Arc::clone(&sec_for_task)),
         )
+        .merge(context_selector_http::build_context_selector_router(
+            Arc::clone(&sec_for_task),
+        ))
         .merge(cluster_http::build_cluster_router(
             raft_for_task,
             raft_transport_for_task,

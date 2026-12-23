@@ -3,6 +3,7 @@
 
 pub mod backpressure;
 pub mod budget;
+pub mod context_selector;
 pub mod dag;
 pub mod error;
 pub mod gather;
@@ -20,6 +21,10 @@ pub mod tasks;
 pub use budget::{
     BUDGETS_AUDIT_STREAM, BudgetGuard, BudgetReservation, BudgetSnapshot, CreateBudgetRequest,
     ReserveBudgetRequest, SettleBudgetRequest,
+};
+pub use context_selector::{
+    ContextChunk, ContextSelectionRequest, ContextSelectionResult, ContextSelectorStats,
+    MinimumContextSelector, SelectedContextChunk,
 };
 pub use dag::{
     DAGS_STREAM, DagNodeSpec, DagNodeState, DagNodeStatus, DagOrchestrator, DagRecord, DagStatus,
