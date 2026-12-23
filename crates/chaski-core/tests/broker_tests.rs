@@ -589,6 +589,127 @@ async fn a_stream_created_without_a_majority_is_not_left_behind() {
     );
 }
 
+fn group_options(group: &str, consumer: &str) -> SubscriptionOptions {
+    SubscriptionOptions {
+        namespace: "default".to_owned(),
+        stream: "jobs".to_owned(),
+        consumer_group: group.to_owned(),
+        consumer_id: consumer.to_owned(),
+        start_position: StartPosition::Earliest,
+        start_sequence: 1,
+        start_timestamp_ns: 0,
+        max_in_flight: 10,
+        visibility_timeout_ms: 300,
+        max_deliveries: 5,
+    }
+}
+
+#[tokio::test]
+async fn consumer_progress_survives_a_change_of_leader_without_losing_or_repeating_acked_work() {
+    let (_root, network, brokers, nodes) = quorum_cluster().await;
+    assert!(nodes[0].start_election().await);
+    let mut cfg = StreamConfig::new("default", "jobs");
+    cfg.visibility_timeout_ms = 300;
+    brokers[0].create_stream_replicated(cfg).await.unwrap();
+    for id in ["j1", "j2", "j3"] {
+        brokers[0]
+            .publish("default", "jobs", make_event(id, "k", id))
+            .await
+            .unwrap();
+    }
+    // A follower never hands out records.
+    assert!(brokers[1].subscribe(group_options("w", "c")).await.is_err());
+
+    let mut rx = brokers[0]
+        .subscribe(group_options("w", "c1"))
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        seen.push(d);
+    }
+    assert_eq!(
+        seen.iter().map(|d| d.sequence).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    // Acknowledge only the first record.
+    assert!(
+        brokers[0]
+            .ack_async("default", "jobs", "w", &seen[0].delivery_id)
+            .await
+            .unwrap()
+    );
+    drop(rx);
+    nodes[0].heartbeat().await.unwrap();
+
+    // Every member holds the same progress: cursor at 3 and two leases still pending.
+    for broker in &brokers {
+        let mut in_flight = broker.list_group_in_flight("default", "jobs", "w").unwrap();
+        in_flight.sort_by_key(|l| l.sequence);
+        assert_eq!(
+            in_flight.iter().map(|l| l.sequence).collect::<Vec<_>>(),
+            [2, 3]
+        );
+    }
+
+    // The leader fails. The new leader redelivers 2 and 3 once, and never 1.
+    network.isolate(1).await;
+    assert!(nodes[1].start_election().await);
+    let mut rx = brokers[1]
+        .subscribe(group_options("w", "c2"))
+        .await
+        .unwrap();
+    let mut redelivered = Vec::new();
+    for _ in 0..2 {
+        let d = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("pending work was lost in the change of leader")
+            .unwrap();
+        assert_eq!(d.delivery_attempt, 2);
+        redelivered.push(d);
+    }
+    redelivered.sort_by_key(|d| d.sequence);
+    assert_eq!(
+        redelivered.iter().map(|d| d.sequence).collect::<Vec<_>>(),
+        [2, 3]
+    );
+    for d in &redelivered {
+        assert!(
+            brokers[1]
+                .ack_async("default", "jobs", "w", &d.delivery_id)
+                .await
+                .unwrap()
+        );
+    }
+    // Everything is acknowledged: nothing is delivered again.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(900), rx.recv())
+            .await
+            .is_err()
+    );
+
+    // The old leader rejoins and converges on the same empty set of leases.
+    network.heal(1).await;
+    nodes[1].heartbeat().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !brokers[0]
+        .list_group_in_flight("default", "jobs", "w")
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "old leader never converged"
+        );
+        nodes[1].heartbeat().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn grouped_segment_receipts_match_data_after_reopen() {
     let root = tempdir().unwrap();

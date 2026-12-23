@@ -447,6 +447,8 @@ struct RaftState {
     log: Vec<Arc<RaftEntry>>,
     commit_index: u64,
     last_applied: u64,
+    /// Last log index when this node won its election. A leader serves only once it applied it.
+    barrier: u64,
     /// Highest index written to the consensus journal.
     durable_index: u64,
     /// Bumped on every truncation so a stale leader flush cannot move `durable_index`.
@@ -507,6 +509,7 @@ pub struct RaftNode {
     current_term_atomic: AtomicU64,
     leader_atomic: AtomicU64,
     is_leader_atomic: AtomicBool,
+    serving_atomic: AtomicBool,
     progress: watch::Sender<u64>,
     hook: Option<Arc<dyn ApplyHook>>,
     timing: RaftTiming,
@@ -542,6 +545,7 @@ impl RaftNode {
                 log: Vec::new(),
                 commit_index: 0,
                 last_applied: 0,
+                barrier: 0,
                 durable_index: 0,
                 log_epoch: 0,
                 next_index: HashMap::new(),
@@ -561,6 +565,7 @@ impl RaftNode {
             current_term_atomic: AtomicU64::new(0),
             leader_atomic: AtomicU64::new(0),
             is_leader_atomic: false.into(),
+            serving_atomic: false.into(),
             progress: watch::channel(0).0,
             hook: None,
             timing: RaftTiming::default(),
@@ -605,6 +610,15 @@ impl RaftNode {
         self.is_leader_atomic.load(Ordering::Acquire)
     }
 
+    /// Whether this node is leader and has applied everything committed before its term began.
+    ///
+    /// A new leader holds acknowledged entries it has not applied yet. Serving requests before
+    /// then would answer from a state that misses them (an unknown stream, a repeated receipt).
+    #[must_use]
+    pub fn is_serving(&self) -> bool {
+        self.serving_atomic.load(Ordering::Acquire)
+    }
+
     /// Returns the last known leader, if any (lock-free).
     #[must_use]
     pub fn leader_hint(&self) -> Option<NodeId> {
@@ -626,6 +640,10 @@ impl RaftNode {
             .store(st.leader_id.unwrap_or(0), Ordering::Release);
         self.is_leader_atomic
             .store(st.role == RaftRole::Leader, Ordering::Release);
+        self.serving_atomic.store(
+            st.role == RaftRole::Leader && st.last_applied >= st.barrier,
+            Ordering::Release,
+        );
     }
 
     fn bump(&self) {
@@ -757,6 +775,7 @@ impl RaftNode {
             }));
             index
         });
+        st.barrier = st.last_log_index();
         self.publish_role(&st);
         self.kick_locked(&mut st);
         if let Some(index) = noop {
@@ -1314,6 +1333,10 @@ impl RaftNode {
         if st.applied_receipts.len() > 16_384 {
             let floor = st.last_applied.saturating_sub(8_192);
             st.applied_receipts.retain(|index, _| *index > floor);
+        }
+        if advanced {
+            // A new leader starts serving once it applied what was committed before its term.
+            self.publish_role(st);
         }
         if advanced || result.is_err() {
             self.bump();

@@ -9,6 +9,7 @@
 //! Consumer cursors, leases and delayed messages stay local to each node.
 
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use chaski_log::{
     AppendReceipt, ApplyHook, DedupKey, EmbeddedLogStore, FsyncPolicy, IdempotencyRecord, LogError,
@@ -19,8 +20,11 @@ use tracing::warn;
 use twox_hash::XxHash3_64;
 
 use super::Broker;
+use super::consumer::{CONSUMER_OP, ConsumerOp};
 use crate::error::{BrokerError, BrokerResult};
 
+/// How long a request waits for a freshly elected leader to apply its inherited entries.
+const READY_WAIT: Duration = Duration::from_secs(2);
 const ENSURE_STREAM: &str = "stream.ensure";
 const MARKER_ID: &str = "applied";
 
@@ -38,6 +42,8 @@ pub(super) struct Replication {
     recent: std::sync::Mutex<std::collections::HashMap<(StreamId, String), IdempotencyRecord>>,
     /// Stream definitions already proposed, keyed to the term and definition hash.
     announced: std::sync::Mutex<std::collections::HashMap<StreamId, (u64, u64)>>,
+    /// Results of applied consumer entries, collected by the proposing leader.
+    pub(super) outcomes: super::consumer::Outcomes,
 }
 
 #[derive(Debug)]
@@ -99,6 +105,14 @@ impl ApplyHook for BrokerHook {
             (RaftCommand::Control { kind, body }, _) if kind == ENSURE_STREAM => {
                 let adopted: StreamMetadata = serde_json::from_str(body)?;
                 broker.meta.adopt_stream(&adopted)?;
+                None
+            }
+            (RaftCommand::Control { kind, body }, _) if kind == CONSUMER_OP => {
+                let op: ConsumerOp = serde_json::from_str(body)?;
+                let took_effect = op.apply(&broker.meta)?;
+                if broker.raft().is_some_and(|node| node.is_leader()) {
+                    broker.replication.outcomes.record(index, took_effect);
+                }
                 None
             }
             (RaftCommand::Control { .. }, _) => None,
@@ -214,17 +228,37 @@ impl Broker {
     /// Whether this member may publish: always on a standalone broker, only the leader in a cluster.
     #[must_use]
     pub fn accepts_writes(&self) -> bool {
-        self.raft().is_none_or(|node| node.is_leader())
+        self.raft().is_none_or(|node| node.is_serving())
     }
 
     /// Fails fast on a node that cannot accept writes.
     pub(super) fn require_leader(&self) -> BrokerResult<()> {
         match self.raft() {
-            Some(node) if !node.is_leader() => Err(BrokerError::Log(LogError::NotLeader {
-                leader_id: node.leader_hint(),
+            // A leader that has not applied its inherited entries answers as if no leader is known:
+            // the condition is temporary and the caller retries.
+            Some(node) if !node.is_serving() => Err(BrokerError::Log(LogError::NotLeader {
+                leader_id: node.leader_hint().filter(|_| !node.is_leader()),
             })),
             _ => Ok(()),
         }
+    }
+
+    /// Like [`Broker::require_leader`], but waits briefly for a leader that has just been elected.
+    ///
+    /// A new leader first applies what was acknowledged before its term. The wait is short; a
+    /// node that is not the leader, or that stays unready, answers a retryable `NotLeader`.
+    pub(super) async fn ready_leader(&self) -> BrokerResult<()> {
+        let Some(node) = self.raft() else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + READY_WAIT;
+        while !node.is_serving() {
+            if !node.is_leader() || tokio::time::Instant::now() >= deadline {
+                return self.require_leader();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        Ok(())
     }
 
     /// Receipt applied by Raft whose metadata commit is still in flight.
@@ -281,7 +315,7 @@ impl Broker {
         let Some(node) = self.raft() else {
             return self.create_stream(config);
         };
-        self.require_leader()?;
+        self.ready_leader().await?;
         let summary = self.create_stream(config)?;
         let id = summary.meta.config.id();
         if let Err(e) = self
