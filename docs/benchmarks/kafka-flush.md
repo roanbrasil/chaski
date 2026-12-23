@@ -31,25 +31,35 @@ cause of a specific stall on this host.
 
 Both products at the same durability, with replication factor one for Kafka and
 the [durability levels](../guides/runtime.md#durability-levels) of commit
-c25145e for Chaski. One partition, 1 KiB payloads, 16 clients, both logs on
-the same Samsung 970 EVO Plus. Each cell is one trial of 10 seconds, and all
-trials accepted every event. The host was shared, with a load average above 25.
+bd7dde2 for Chaski. One partition, 1 KiB payloads, 16 clients, both logs on
+the same Samsung 970 EVO Plus. Each value is one trial of 10 seconds, and all
+trials accepted every event. The host was shared, so its load varied.
 
 | Load | Guarantee | Chaski p50 ms | Chaski p99 ms | Kafka p50 ms | Kafka p99 ms |
 |---|---|---|---|---|---|
-| 120/s | Background sync (default of both) | 0.9, 0.9, 1.0, 1.7 | 13.5, 13.3, 12.9, 17.9 | 0.9, 0.5, 0.7, 0.6 | 4.8, 3.1, 3.4, 8.5 |
-| 120/s | Every event synced | 36.6, 37.5, 37.9, 38.1 | 74.3, 76.1, 71.5, 81.5 | 69.1, 68.2, 69.1, 65.9 | 140.1, 122.9, 133.6, 123.6 |
-| 120/s | Restricted profile, event and audit synced | 77.9, 76.1 | 123.1, 126.1 | none | none |
-| 480/s | Background sync (default of both) | 0.7, 2.4, 3.3, 3.5 | 19.2, 33.4, 23.6, 22.0 | 1.8, 1.4 | 14.0, 11.3 |
-| 480/s | Every event synced | above 2,000 | above 3,700 | 43.4, 43.2 | 183.7, 171.0 |
+| 120/s | Background sync (default of both) | 0.9, 1.0, 0.9, 0.9 | 5.7, 4.9, 4.1, 5.1 | 0.7, 0.5, 0.8, 0.5 | 5.1, 4.2, 3.7, 3.5 |
+| 120/s | Every event synced | 1.8, 1.9, 1.7, 2.0 | 8.2, 8.0, 8.0, 7.8 | 3.4, 3.4, 3.4, 3.4 | 7.9, 12.1, 7.9, 10.0 |
+| 120/s | Restricted profile, event and audit synced | 2.6, 2.4 | 9.6, 9.7 | none | none |
+| 480/s | Background sync (default of both) | 0.8, 0.9, 0.8, 0.7 | 5.4, 7.3, 6.2, 7.9 | 0.4, 0.2, 0.4, 0.2 | 6.2, 3.1, 7.2, 3.0 |
+| 480/s | Every event synced | 2.0, 1.9, 1.8, 1.8 | 9.7, 13.5, 8.9, 9.3 | 14.6, 13.6, 13.9, 13.5 | 31.9, 118.6, 30.4, 34.9 |
+| 480/s | Restricted profile, event and audit synced | 2.6, 2.4 | 14.5, 13.6 | none | none |
 
-- At the default, both answer in about 1 ms in the median at 120/s. Kafka has
-  the shorter tail. Every Chaski event arrived within 100 ms.
-- With every event synced, Chaski was faster at 120/s but cannot keep up with
-  480/s on one partition: requests pile up. Kafka groups events in one sync.
+- With every event synced, Chaski had the shorter median in every trial. At
+  480/s it was about seven times shorter, and the tail was shorter too.
+- At the default, Kafka had the shorter median, by 0.1 to 0.7 ms. The tails
+  overlap.
 - Kafka ran without authentication or audit, and through a persistent client.
   Chaski checked a stream grant, wrote an audit entry and served one new HTTP
   connection per event.
+- Commit c25145e could not keep up with 480 synced events per second during an
+  earlier session on this disk. It synced twice per event, and the disk was
+  also slower then. Do not compare numbers between sessions.
+- Kafka used its default log settings. `log.preallocate`, which also reserves
+  file space, was not tested.
+
+These trials say nothing about maximum throughput, large consumer fleets or
+replication. Kafka has the longer record there, and Chaski's cluster mode is
+experimental.
 
 Reproduce it with `tools/paired_ssd.py`, on a disk that no other process uses.
 
