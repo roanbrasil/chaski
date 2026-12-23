@@ -109,6 +109,7 @@ pub fn build_agents_router(
         .route("/admin/v1/objects", post(put_object))
         .route("/admin/v1/objects/{hash}", get(get_object))
         .with_state(state)
+        .layer(axum::middleware::from_fn(crate::boundary::finish_request))
 }
 
 #[derive(Debug, Deserialize)]

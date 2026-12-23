@@ -69,6 +69,6 @@ pub use storm_guard::{
 };
 pub use task_log::{TASKS_STREAM, agent_stream};
 pub use tasks::{
-    ApprovalRequest, ApprovalStatus, NewTask, SteeringSignal, TaskArtifact, TaskManager,
-    TaskRecord, TaskState, hash_json_args,
+    ApprovalRequest, ApprovalStatus, NewTask, Permission, ProposedAction, SteeringSignal,
+    TaskArtifact, TaskManager, TaskRecord, TaskState, hash_json_args,
 };

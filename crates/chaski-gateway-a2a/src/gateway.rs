@@ -5,9 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chaski_agents::{
-    AgentError, AgentRegistry, NewTask, RoutingStrategy, TaskManager, TaskRecord, TaskState,
-};
+use chaski_agents::{AgentError, AgentRegistry, NewTask, RoutingStrategy, TaskManager, TaskRecord};
 use chaski_auth::outbound_client;
 use chaski_core::{Broker, now_ns};
 use chaski_log::StreamConfig;
@@ -171,7 +169,11 @@ impl A2aGateway {
     pub async fn handle_rpc(&self, req: A2aRpcRequest) -> A2aRpcResponse {
         let id = req.id.clone();
         let res = match req.method.as_str() {
-            "message/send" | "SendMessage" => self.rpc_send_message(req.params).await,
+            "message/send" => self.rpc_send_message(req.params).await,
+            "SendMessage" => self
+                .rpc_send_message(req.params)
+                .await
+                .map(|task| json!({ "task": task })),
             "tasks/get" | "GetTask" => self.rpc_get_task(req.params).await,
             "tasks/list" | "ListTasks" => self.rpc_list_tasks(req.params).await,
             "tasks/cancel" | "CancelTask" => self.rpc_cancel_task(req.params).await,
@@ -287,17 +289,7 @@ impl A2aGateway {
 
         // The agent may already have reported a later state, which is then the one to return.
         if record.assigned_agent_id.is_some() {
-            record = match self
-                .task_manager
-                .transition(&task_id, TaskState::Working, None, None)
-                .await
-            {
-                Ok(working) => working,
-                Err(AgentError::InvalidTransition { .. }) => {
-                    self.task_manager.get_task(&task_id).await.unwrap_or(record)
-                }
-                Err(err) => return Err(err.into()),
-            };
+            record = self.task_manager.start(&task_id).await?;
         }
         self.emit_audit("send_message", &task_id, &skill, &ns).await;
         Ok(A2aTask::from(&record))
@@ -327,20 +319,12 @@ impl A2aGateway {
         if repeated {
             return Ok(A2aTask::from(&task));
         }
+        // The message is the input the task waited for, unless a person has to approve first.
         self.task_manager
-            .steer_task(&task.task_id, MESSAGE_SIGNAL, message, "a2a")
+            .answer_task(&task.task_id, MESSAGE_SIGNAL, message, "a2a")
             .await
             .map_err(refused)?;
         self.attach_push(&task, params.push_notification_config);
-        // The message is the input the task waited for, unless a person has to approve first.
-        if task.state == TaskState::InputRequired
-            && !self.task_manager.awaits_approval(&task.task_id).await
-        {
-            self.task_manager
-                .transition(&task.task_id, TaskState::Working, None, None)
-                .await
-                .map_err(refused)?;
-        }
         self.emit_audit(
             "continue_task",
             &task.task_id,

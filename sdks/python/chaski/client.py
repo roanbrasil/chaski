@@ -311,15 +311,18 @@ class ChaskiClient:
         return self._request("GET", "/.well-known/agent-card.json")
 
     def a2a_send_message(self, skill: str, text: str) -> dict[str, Any]:
-        return self._request(
+        """Send a message to an agent and return the task."""
+        sent = self._request(
             "POST",
             "/a2a/v1/message:send",
             {
                 "skill": skill,
                 "namespace": self.namespace,
-                "message": {"role": "user", "parts": [{"text": text}]},
+                "message": {"role": "ROLE_USER", "parts": [{"text": text}]},
             },
         )
+        # Brokers before A2A 1.0 return the task alone.
+        return sent.get("task", sent)
 
     # --- Security & Observability ---
 
@@ -938,7 +941,7 @@ class ChaskiClient:
         cap = urllib.parse.quote(capability, safe="")
         return self._request("DELETE", f"/admin/v1/agents/canary/{ns}/{cap}")
 
-    # --- DAG Workflow Orchestrator (v1.3.0) ---
+    # --- DAG Workflow Orchestrator ---
 
     def start_dag(
         self,
@@ -991,7 +994,7 @@ class ChaskiClient:
             "POST", f"/admin/v1/dags/{did}/nodes/{nid}/fail", {"reason": reason}
         )
 
-    # --- Versioned Agent Prompt Registry (v1.3.0) ---
+    # --- Versioned Agent Prompt Registry ---
 
     def register_prompt(
         self,
@@ -1060,7 +1063,7 @@ class ChaskiClient:
             },
         )
 
-    # --- AsyncAPI 3.0 & LLMAPI Discovery (v1.3.0) ---
+    # --- AsyncAPI 3.0 & LLMAPI Discovery ---
 
     def export_asyncapi(
         self, *, namespace: str | None = None, include_system: bool = False
@@ -1087,7 +1090,7 @@ class ChaskiClient:
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read().decode("utf-8")
 
-    # --- SSRF Egress Firewall & Data-Plane Guardrails (v1.3.0) ---
+    # --- SSRF Egress Firewall & Data-Plane Guardrails ---
 
     def get_egress_policy(self) -> dict[str, Any]:
         return self._request("GET", "/admin/v1/auth/egress")

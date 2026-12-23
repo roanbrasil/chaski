@@ -206,7 +206,7 @@ async fn a_task_of_another_tenant_looks_like_a_missing_task() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{task}");
-    let id = task["id"].as_str().unwrap();
+    let id = task["task"]["id"].as_str().unwrap();
     assert_eq!(
         node.get(&format!("/a2a/v1/tasks/{id}"), Some(&owner))
             .await

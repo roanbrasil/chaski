@@ -109,6 +109,7 @@ async fn a2a_http_agent_card_rest_jsonrpc_sse_and_live_federation_e2e() {
         .json()
         .await
         .unwrap();
+    let created = &created["task"];
     let task_id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["status"]["state"], "TASK_STATE_SUBMITTED");
 
@@ -146,7 +147,9 @@ async fn a2a_http_agent_card_rest_jsonrpc_sse_and_live_federation_e2e() {
         .unwrap();
     assert_eq!(sse_resp.status(), 200);
     let sse_body = sse_resp.text().await.unwrap();
-    assert!(sse_body.contains("statusUpdate"));
+    // No agent has this skill, so the stream ends with the task as it is.
+    assert!(sse_body.contains("event: task"), "{sse_body}");
+    assert!(sse_body.contains("TASK_STATE_SUBMITTED"), "{sse_body}");
 
     // 4. Live A2A Client Federation against a second HTTP A2A server
     let remote_addr = spawn_remote_a2a_server().await;

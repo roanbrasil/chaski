@@ -21,6 +21,7 @@ use chaski_gateway_ai::AiGateway;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tonic::Status;
+use tracing::Instrument as _;
 
 use crate::stream_access::{Access, Permit};
 
@@ -689,4 +690,12 @@ pub(crate) fn auth_error_status(err: &AuthError) -> Status {
         }
         _ => Status::internal(err.to_string()),
     }
+}
+
+/// Runs a request to its end even if the client disconnects, so that a slot reserved for a task,
+/// or a change made of several steps, is never left halfway.
+pub(crate) async fn finish_request(request: Request, next: Next) -> Response {
+    tokio::spawn(next.run(request).in_current_span())
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

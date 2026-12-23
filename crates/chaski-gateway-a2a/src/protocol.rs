@@ -213,8 +213,13 @@ pub struct A2aPart {
     /// Optional structured JSON data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Value>,
-    /// Optional MIME type.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional MIME type. Versions before 1.0 call it `mimeType`.
+    #[serde(
+        default,
+        rename = "mediaType",
+        alias = "mimeType",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mime_type: Option<String>,
 }
 
@@ -244,7 +249,7 @@ impl A2aPart {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct A2aMessage {
-    /// `"user"` or `"agent"`.
+    /// `"ROLE_USER"` or `"ROLE_AGENT"` (`"user"` or `"agent"` before version 1.0).
     #[serde(default = "default_role")]
     pub role: String,
     /// Message parts.
@@ -277,7 +282,8 @@ pub struct A2aTaskStatus {
     /// Optional status message or error description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<A2aMessage>,
-    /// Update timestamp in nanoseconds since Unix epoch.
+    /// Update timestamp in nanoseconds since Unix epoch. Other servers may leave it out.
+    #[serde(default)]
     pub timestamp_ns: i64,
 }
 
@@ -288,6 +294,7 @@ pub struct A2aArtifact {
     /// Artifact ID.
     pub artifact_id: String,
     /// Artifact name.
+    #[serde(default)]
     pub name: String,
     /// Artifact parts.
     pub parts: Vec<A2aPart>,
@@ -314,6 +321,7 @@ pub struct A2aTask {
     /// Task ID.
     pub id: String,
     /// Context / namespace identifier.
+    #[serde(default)]
     pub context_id: String,
     /// Current status.
     pub status: A2aTaskStatus,
@@ -336,9 +344,9 @@ impl From<&TaskRecord> for A2aTask {
             metadata.insert("result".to_owned(), res.clone());
         }
         let status_msg = t.error.as_ref().map(|err| A2aMessage {
-            role: "agent".to_owned(),
+            role: "ROLE_AGENT".to_owned(),
             parts: vec![A2aPart::text(err.clone())],
-            message_id: None,
+            message_id: Some(format!("{}:status", t.task_id)),
             task_id: Some(t.task_id.clone()),
             context_id: Some(t.namespace.clone()),
             metadata: BTreeMap::new(),
@@ -413,6 +421,31 @@ pub struct A2aStreamEvent {
     pub task: A2aTask,
     /// True if the task reached a terminal state.
     pub r#final: bool,
+}
+
+impl A2aStreamEvent {
+    /// Whether nothing follows until somebody acts: the task is over, or it waits for input.
+    #[must_use]
+    pub const fn ends_stream(&self) -> bool {
+        self.r#final
+            || matches!(
+                self.task.status.state,
+                A2aTaskState::InputRequired | A2aTaskState::AuthRequired
+            )
+    }
+
+    /// The event as an A2A `v1.0` `StreamResponse`.
+    #[must_use]
+    pub fn stream_response(&self) -> Value {
+        serde_json::json!({
+            "statusUpdate": {
+                "taskId": self.task_id,
+                "contextId": self.task.context_id,
+                "status": self.task.status,
+                "metadata": self.task.metadata,
+            }
+        })
+    }
 }
 
 /// JSON-RPC 2.0 request envelope for `POST /a2a`.

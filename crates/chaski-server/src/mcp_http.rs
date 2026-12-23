@@ -10,16 +10,18 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use chaski_agents::{TaskManager, TaskState};
+use chaski_agents::{ApprovalRequest, Permission, ProposedAction, TaskManager, TaskState};
 use chaski_auth::{Action, SecurityManager, ToolDecision};
 use chaski_core::{normalize_namespace, now_ns};
 use chaski_gateway_mcp::{
-    JsonRpcRequest, McpError, McpGateway, RequestContext, UpstreamServerConfig,
-    WebhookTriggerConfig,
+    HEADER_MISMATCH, JsonRpcRequest, McpError, McpGateway, RequestContext,
+    SUPPORTED_PROTOCOL_VERSIONS, UNSUPPORTED_PROTOCOL_VERSION, UpstreamServerConfig,
+    WebhookTriggerConfig, requested_version,
 };
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
+use tracing::warn;
 
 use crate::boundary::Caller;
 
@@ -62,6 +64,129 @@ pub fn build_mcp_router(
         .with_state(state)
 }
 
+const VERSION_HEADER: &str = "mcp-protocol-version";
+
+/// Refuses a request in a version this server does not speak. `initialize` negotiates it instead.
+fn check_version(headers: &HeaderMap, req: &JsonRpcRequest) -> Result<(), Response> {
+    if req.method == "initialize" {
+        return Ok(());
+    }
+    let refuse = |code: i32, message: &str, data: Value| {
+        let body = json!({ "jsonrpc": "2.0", "id": req.id,
+            "error": { "code": code, "message": message, "data": data } });
+        Err((StatusCode::BAD_REQUEST, Json(body)).into_response())
+    };
+    let header = headers
+        .get(VERSION_HEADER)
+        .map(|v| v.to_str().unwrap_or("unreadable"));
+    let meta = requested_version(req.params.as_ref());
+    if let (Some(header), Some(meta)) = (header, meta)
+        && header != meta
+    {
+        return refuse(
+            HEADER_MISMATCH,
+            "the MCP-Protocol-Version header and _meta name different versions",
+            json!({ "header": header, "body": meta }),
+        );
+    }
+    match meta.or(header) {
+        Some(version) if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => refuse(
+            UNSUPPORTED_PROTOCOL_VERSION,
+            "unsupported protocol version",
+            json!({ "supported": SUPPORTED_PROTOCOL_VERSIONS, "requested": version }),
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// `subscriptions/listen`: confirms the subscription, then sends the changes that the client
+/// asked for. The only ones this server has are changes to the tool list.
+fn listen(state: &McpState, caller: Caller, req: &JsonRpcRequest) -> Response {
+    let changes = state.gateway.subscribe_notifications();
+    let wanted = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("notifications"))
+        .is_none_or(|n| n["toolsListChanged"] == true);
+    let meta = json!({ "io.modelcontextprotocol/subscriptionId": req.id });
+    let honored = if wanted {
+        json!({ "toolsListChanged": true })
+    } else {
+        json!({})
+    };
+    let confirmed = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/subscriptions/acknowledged",
+        "params": { "_meta": meta, "notifications": honored }
+    });
+    let send = |message: &Value| {
+        Ok::<_, Infallible>(
+            SseEvent::default()
+                .event("message")
+                .data(message.to_string()),
+        )
+    };
+    let first = futures::stream::iter([send(&confirmed)]);
+    let changes = BroadcastStream::new(changes).filter_map(move |item| {
+        let change = item.ok().filter(|_| wanted)?;
+        let mut change = serde_json::to_value(change).ok()?;
+        let params = &mut change["params"];
+        if !params.is_object() {
+            *params = json!({});
+        }
+        params["_meta"] = meta.clone();
+        Some(send(&change))
+    });
+    let changes = futures::StreamExt::take_while(changes, move |_| {
+        let caller = caller.clone();
+        async move { caller.is_active().await }
+    });
+    Sse::new(futures::StreamExt::chain(first, changes))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// Runs an approved call to its end, even if the client disconnects, and closes the task that
+/// existed only to ask for the approval.
+async fn run_approved(
+    state: McpState,
+    mut ctx: RequestContext,
+    req: JsonRpcRequest,
+    approval: ApprovalRequest,
+) -> Response {
+    ctx.task_id.clone_from(&approval.task_id);
+    let run = tokio::spawn(async move {
+        let response = state.gateway.handle_rpc(ctx, req).await;
+        let task = state.tasks.get_task(&approval.task_id).await;
+        if task.is_some_and(|t| t.capability == format!("mcp.{}", approval.action)) {
+            let failure = match (&response.error, &response.result) {
+                (Some(error), _) => Some(error.message.clone()),
+                (None, Some(result)) if result["isError"] == true => {
+                    Some("the tool reported an error".to_owned())
+                }
+                _ => None,
+            };
+            let outcome = if failure.is_some() {
+                TaskState::Failed
+            } else {
+                TaskState::Completed
+            };
+            if let Err(err) = state
+                .tasks
+                .transition(&approval.task_id, outcome, None, failure)
+                .await
+            {
+                warn!(task_id = %approval.task_id, error = %err, "could not close an approved call");
+            }
+        }
+        response
+    });
+    match run.await {
+        Ok(response) => Json(response).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 fn extract_context(headers: &HeaderMap) -> RequestContext {
     let agent_id = headers
         .get("x-chaski-agent-id")
@@ -99,7 +224,11 @@ fn extract_context(headers: &HeaderMap) -> RequestContext {
         traceparent,
         mcp_method,
         mcp_name,
-        protocol_version: String::new(),
+        protocol_version: headers
+            .get(VERSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned(),
         principal: None,
     }
 }
@@ -115,25 +244,15 @@ async fn handle_mcp_post(
         || Caller::unverified(Arc::clone(&state.security)),
         |Extension(caller)| caller,
     );
-    // MCP 2026-07-28 `subscriptions/listen`: long-lived POST response SSE stream.
+    if let Err(refused) = check_version(&headers, &req) {
+        return refused;
+    }
+    if req.id.is_none() && req.method.starts_with("notifications/") {
+        // Nothing to do for any of them, and a notification gets no answer.
+        return StatusCode::ACCEPTED.into_response();
+    }
     if req.method == "subscriptions/listen" {
-        let rx = state.gateway.subscribe_notifications();
-        let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-            Ok(notification) => {
-                let data = serde_json::to_string(&notification).unwrap_or_default();
-                Some(Ok::<SseEvent, Infallible>(
-                    SseEvent::default().event("message").data(data),
-                ))
-            }
-            Err(_) => None,
-        });
-        let stream = futures::StreamExt::take_while(stream, move |_| {
-            let caller = caller.clone();
-            async move { caller.is_active().await }
-        });
-        return Sse::new(stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return listen(&state, caller, &req);
     }
 
     let mut ctx = extract_context(&headers);
@@ -202,62 +321,48 @@ async fn handle_mcp_post(
                     )
                         .into_response();
                 }
-                let own_task = state
-                    .tasks
-                    .get_task(&ctx.task_id)
-                    .await
-                    .filter(|task| normalize_namespace(&task.namespace) == ns);
-                let deadline = now_ns().saturating_add(300_000_000_000);
-                let task_id = if let Some(task) = own_task {
-                    task.task_id
-                } else {
-                    let created = state
-                        .tasks
-                        .submit_task(
-                            &ns,
-                            format!("mcp.{tool_name}"),
-                            Some(ctx.agent_id.clone()),
-                            None,
-                            arguments.clone(),
-                            deadline,
-                        )
-                        .await;
-                    match created {
-                        Ok(task) => {
-                            let _ = state
-                                .tasks
-                                .transition(&task.task_id, TaskState::Working, None, None)
-                                .await;
-                            task.task_id
-                        }
-                        Err(err) => {
-                            return McpHttpError(McpError::Agent(err)).into_response();
-                        }
-                    }
+                let proposed = ProposedAction {
+                    namespace: ns,
+                    agent_id: ctx.agent_id.clone(),
+                    task_id: Some(ctx.task_id.clone()).filter(|id| !id.is_empty()),
+                    action: tool_name.clone(),
+                    args: arguments,
+                    reason: reason.clone(),
+                    deadline_ns: now_ns().saturating_add(300_000_000_000),
                 };
-                let approval_id = state
-                    .tasks
-                    .request_approval(&task_id, &tool_name, arguments, &reason, deadline)
-                    .await
-                    .map(|a| a.approval_id)
-                    .unwrap_or_default();
-
-                return (
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": req.id,
-                        "result": {
-                            "status": "hitl_approval_required",
-                            "approval_id": approval_id,
-                            "task_id": task_id,
-                            "policy_id": policy_id,
-                            "risk_level": risk_level,
-                            "reason": reason
-                        }
-                    })),
-                )
-                    .into_response();
+                let approval = match state.tasks.ask_permission(proposed).await {
+                    Ok(Permission::Granted(approval)) => {
+                        return run_approved(state, ctx, req, approval).await;
+                    }
+                    Ok(Permission::Waiting(approval)) => approval,
+                    Err(err) => return McpHttpError(McpError::Agent(err)).into_response(),
+                };
+                let pending = json!({
+                    "status": "hitl_approval_required",
+                    "approval_id": approval.approval_id,
+                    "task_id": approval.task_id,
+                    "policy_id": policy_id,
+                    "risk_level": risk_level,
+                    "reason": reason
+                });
+                // Also a tool result, because MCP clients accept nothing else as an answer.
+                let mut result = pending.clone();
+                result["isError"] = json!(true);
+                result["resultType"] = json!("complete");
+                result["structuredContent"] = pending;
+                result["content"] = json!([{ "type": "text", "text": format!(
+                    "Not done yet: a person has to approve this call (approval {}). \
+                     Repeat it with the same arguments once it is approved.",
+                    approval.approval_id
+                )}]);
+                // MCP clients take 202 for "no answer follows".
+                let status = if headers.contains_key(VERSION_HEADER) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::ACCEPTED
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": req.id, "result": result });
+                return (status, Json(body)).into_response();
             }
         }
     }

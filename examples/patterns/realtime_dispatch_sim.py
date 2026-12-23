@@ -83,14 +83,14 @@ def run_simulation(base_url: str) -> None:
     graph = client.causation_graph(task_id=task_id)
     topo = client.topology()
 
-    assert mcp_disc["result"]["protocolVersions"][0] == "2026-07-28"
+    assert mcp_disc["result"]["supportedVersions"][0] == "2026-07-28"
     assert a2a_card["protocolVersion"] == "1.0"
     assert len(graph["nodes"]) >= 3
     assert graph["max_depth"] >= 3
     assert len(graph["orphan_ids"]) == 0
 
     print(
-        f"4. Verified end-to-end: MCP={mcp_disc['result']['protocolVersions'][0]} "
+        f"4. Verified end-to-end: MCP={mcp_disc['result']['supportedVersions'][0]} "
         f"A2A={a2a_card['protocolVersion']} "
         f"CausationDAG(nodes={len(graph['nodes'])}, depth={graph['max_depth']}, orphans=0) "
         f"Topology(nodes={len(topo['nodes'])})"

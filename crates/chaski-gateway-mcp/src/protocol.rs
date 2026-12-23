@@ -115,6 +115,50 @@ impl JsonRpcNotification {
     }
 }
 
+/// The JSON-RPC error for a protocol version this server does not speak.
+pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+/// The JSON-RPC error for headers that contradict the request body.
+pub const HEADER_MISMATCH: i32 = -32020;
+
+/// Protocol versions this server speaks, in preference order.
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] =
+    [MCP_PROTOCOL_VERSION, MCP_COMPAT_PROTOCOL_VERSION];
+
+/// Protocol version that a request names in `_meta`.
+#[must_use]
+pub fn requested_version(params: Option<&Value>) -> Option<&str> {
+    params?
+        .get("_meta")?
+        .get("io.modelcontextprotocol/protocolVersion")?
+        .as_str()
+}
+
+/// Adds what `2026-07-28` requires in every result. Earlier clients do not see these fields.
+pub(crate) fn complete_result(method: &str, result: &mut Value, server: &ServerInfo) {
+    let Some(fields) = result.as_object_mut() else {
+        return;
+    };
+    fields.insert("resultType".to_owned(), "complete".into());
+    if matches!(
+        method,
+        "server/discover" | "tools/list" | "resources/list" | "resources/read"
+    ) {
+        // The answer depends on the caller and can change at any time.
+        fields.insert("ttlMs".to_owned(), 0.into());
+        fields.insert("cacheScope".to_owned(), "private".into());
+    }
+    if let Some(meta) = fields
+        .entry("_meta")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+    {
+        meta.insert(
+            "io.modelcontextprotocol/serverInfo".to_owned(),
+            serde_json::json!(server),
+        );
+    }
+}
+
 /// Per-request caller & routing context extracted from HTTP headers and `_meta`.
 #[derive(Debug, Clone, Default)]
 pub struct RequestContext {
@@ -171,11 +215,7 @@ impl RequestContext {
 
     /// Merges `_meta` protocol version from a JSON-RPC request's `params`.
     pub fn apply_meta(&mut self, params: Option<&Value>) {
-        if let Some(version) = params
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
-            .and_then(Value::as_str)
-        {
+        if let Some(version) = requested_version(params) {
             version.clone_into(&mut self.protocol_version);
         } else if self.protocol_version.is_empty() {
             MCP_PROTOCOL_VERSION.clone_into(&mut self.protocol_version);
@@ -197,7 +237,7 @@ pub struct ServerInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ServerDiscoverResult {
     /// Supported protocol versions in preference order.
-    pub protocol_versions: Vec<String>,
+    pub supported_versions: Vec<String>,
     /// Server identity.
     pub server_info: ServerInfo,
     /// Supported MCP capabilities (`tools`, `resources`, `subscriptions`, `extensions`).

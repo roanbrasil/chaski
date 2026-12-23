@@ -4,12 +4,14 @@
 use std::path::Path;
 use std::time::Duration;
 
+use chaski_agents::TaskState;
 use chaski_core::now_ns;
 use chaski_gateway_a2a::A2aStreamEvent;
 use chaski_server::{RunningServer, ServerConfig, spawn_server};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{broadcast::Receiver, oneshot};
 
 struct Node {
@@ -75,13 +77,13 @@ impl Node {
         self.call(Method::GET, path, None, Value::Null).await
     }
 
-    /// Registers `agent_id` for the skill `work` with two slots.
+    /// Registers `agent_id` for the skill `work`.
     async fn agent(&self, agent_id: &str) {
         let (status, body) = self
             .post(
                 "/admin/v1/agents",
                 json!({ "agent_id": agent_id, "name": agent_id, "version": "1", "model": "m",
-                    "capabilities": [{ "name": "work" }], "max_concurrency": 2,
+                    "capabilities": [{ "name": "work" }], "max_concurrency": 200,
                     "heartbeat_ttl_ms": 600_000 }),
             )
             .await;
@@ -89,12 +91,17 @@ impl Node {
     }
 
     async fn send(&self, message_id: &str, text: &str) -> (StatusCode, Value) {
-        self.post(
-            "/a2a/v1/message:send",
-            json!({ "skill": "work", "message": {
-                "messageId": message_id, "parts": [{ "text": text }] } }),
-        )
-        .await
+        let (status, mut body) = self
+            .post(
+                "/a2a/v1/message:send",
+                json!({ "skill": "work", "message": {
+                    "messageId": message_id, "parts": [{ "text": text }] } }),
+            )
+            .await;
+        match body.get_mut("task") {
+            Some(task) => (status, task.take()),
+            None => (status, body),
+        }
     }
 
     async fn new_task(&self, message_id: &str) -> String {
@@ -110,6 +117,30 @@ impl Node {
             json!({ "state": state }),
         )
         .await
+    }
+
+    /// Waits until open tasks and taken slots agree and nothing changes any more.
+    async fn settle(&self) {
+        let (mut last, mut calm) = ((0, 0), 0);
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let tasks = self.running.task_manager.list_tasks("").await;
+            let open = tasks.iter().filter(|t| !t.state.is_terminal()).count();
+            let now = (tasks.len(), open);
+            calm = if now == last && open == self.slots().await as usize {
+                calm + 1
+            } else {
+                0
+            };
+            if calm == 5 {
+                return;
+            }
+            last = now;
+        }
+        panic!(
+            "open tasks and taken slots differ: {last:?}, {}",
+            self.slots().await
+        );
     }
 
     async fn slots(&self) -> u32 {
@@ -230,7 +261,7 @@ async fn a_repeated_message_does_not_repeat_the_work() {
     let (a, b, c, d) = tokio::join!(send(), send(), send(), send());
     for (status, body) in [a, b, c, d, send().await] {
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["id"], json!(first));
+        assert_eq!(body["task"]["id"], json!(first));
     }
     let (_, task) = node.get(&format!("/admin/v1/tasks/{first}")).await;
     assert_eq!(task["steering_signals"].as_array().unwrap().len(), 1);
@@ -334,6 +365,20 @@ async fn only_the_assigned_agent_reports_on_a_task() {
     assert_eq!(finish(Some(&foreign)).await, StatusCode::NOT_FOUND);
 
     // Nobody but the broker hands out work or writes task history.
+    let tenant = key("human:tenant", "default", "admin", Some(&admin)).await;
+    let source = json!({ "namespace": "default", "name": "x", "schemaless": true });
+    let post =
+        async |path: &str, body: Value| node.call(Method::POST, path, Some(&tenant), body).await.0;
+    assert_eq!(post("/admin/v1/streams", source).await, StatusCode::CREATED);
+    for name in ["agent.other.tasks", "_sys.tasks"] {
+        let stream = json!({ "namespace": "default", "name": name, "schemaless": true });
+        let created = post("/admin/v1/streams", stream).await;
+        let forked = post("/admin/v1/streams/default/x/forks", json!({ "name": name })).await;
+        assert_eq!(
+            (created, forked),
+            (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN)
+        );
+    }
     for stream in ["agent.worker.tasks", "_sys.tasks"] {
         let (status, body) = node
             .call(
@@ -348,5 +393,115 @@ async fn only_the_assigned_agent_reports_on_a_task() {
 
     assert_eq!(finish(Some(&worker)).await, StatusCode::OK);
     assert_eq!(node.slots().await, 0);
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_that_disconnect_leave_no_task_halfway() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.agent("worker").await;
+    let address = node.running.http_addr;
+    // Sends a request and closes the connection a little later, at a different moment each time.
+    let abandon = async |path: String, body: Value, after: u64| {
+        let body = body.to_string();
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_micros(after)).await;
+    };
+    for i in 0..150_u64 {
+        let message = json!({ "skill": "work", "message": { "messageId": format!("m{i}"),
+            "parts": [{ "text": "x" }] } });
+        abandon("/a2a/v1/message:send".into(), message, i * 20).await;
+    }
+    node.settle().await;
+    let tasks = node.running.task_manager.list_tasks("").await;
+    assert_ne!(tasks.len(), 0);
+    assert_eq!(node.slots().await as usize, tasks.len());
+    for (i, task) in (0_u64..).zip(&tasks) {
+        let path = format!("/admin/v1/tasks/{}/transition", task.task_id);
+        abandon(path, json!({ "state": "COMPLETED" }), i * 15).await;
+    }
+    node.settle().await;
+    let live = node.running.task_manager.list_tasks("").await;
+    let open = live.iter().filter(|t| !t.state.is_terminal()).count();
+    assert_eq!(node.slots().await as usize, open);
+    node.stop().await;
+    let node = Node::start(dir.path()).await;
+    for task in live {
+        let restored = node.running.task_manager.get_task(&task.task_id).await;
+        assert_eq!(restored.unwrap().state, task.state);
+    }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_can_answer_at_once() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.agent("worker").await;
+    let new = json!({ "capability": "work" });
+    let (_, task) = node.post("/admin/v1/tasks", new).await;
+    let (status, body) = node
+        .transition(task["task_id"].as_str().unwrap(), "COMPLETED")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let broker = node.running.broker.clone();
+    let tasks = node.running.task_manager.clone();
+    let agent = tokio::spawn(async move {
+        let (mut next, mut done) = (2, 0);
+        while done < 50 {
+            let work = broker.read_events("default", "agent.worker.tasks", next, 500);
+            for delivery in work.await.unwrap_or_default() {
+                next = delivery.sequence + 1;
+                let id = delivery.event.unwrap().task_id;
+                let report = tasks.transition(&id, TaskState::Completed, None, None);
+                report.await.unwrap();
+                done += 1;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    for i in 0..50 {
+        let (status, body) = node.send(&format!("m{i}"), "x").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    agent.await.unwrap();
+    assert_eq!(node.slots().await, 0);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_streamed_message_follows_the_task_to_its_end() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.agent("worker").await;
+    let send = json!({ "jsonrpc": "2.0", "id": 7, "method": "SendStreamingMessage", "params": {
+        "skill": "work", "message": { "messageId": "m1", "role": "ROLE_USER",
+            "parts": [{ "text": "x" }] } } });
+    let url = format!("http://{}/a2a", node.running.http_addr);
+    let response = node.http.post(url).json(&send).send().await.unwrap();
+    let id = node.running.task_manager.list_tasks("").await[0]
+        .task_id
+        .clone();
+    assert_eq!(node.transition(&id, "COMPLETED").await.0, StatusCode::OK);
+    let text = tokio::time::timeout(Duration::from_secs(10), response.text())
+        .await
+        .expect("the stream ends with the task")
+        .unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().all(|e| e["jsonrpc"] == "2.0" && e["id"] == 7));
+    assert_eq!(events[0]["result"]["task"]["id"], json!(id), "{text}");
+    let last = &events.last().unwrap()["result"]["statusUpdate"];
+    assert_eq!(last["status"]["state"], "TASK_STATE_COMPLETED", "{text}");
     node.stop().await;
 }

@@ -195,7 +195,11 @@ impl Remote {
                 "invalid RPC result"
             );
         }
-        let result = &data["result"];
+        let mut result = &data["result"];
+        if self.format == Format::A2a {
+            // Agents on A2A 1.0 wrap the task. Earlier ones return it alone.
+            result = result.get("task").unwrap_or(result);
+        }
         Ok(match self.format {
             Format::Webhook => serde_json::from_slice(&bytes)?,
             Format::OpenAi => serde_json::from_str(

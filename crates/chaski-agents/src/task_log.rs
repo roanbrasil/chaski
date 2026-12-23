@@ -4,13 +4,14 @@
 //! event of a task is its state. Delivery uses an ordinary stream: an agent reads it with a
 //! consumer group and gets redelivery and acknowledgement like for any other event.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chaski_core::{Broker, BrokerError, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
@@ -23,10 +24,21 @@ const SOURCE: &str = "chaski://tasks";
 const REMOTE_AGENT: &str = "a2a-remote:";
 const PAGE: usize = 500;
 
-/// Stream on which `agent_id` receives its tasks.
+/// Stream on which `agent_id` receives its tasks. Characters that a stream name cannot hold are
+/// percent-encoded, so `spiffe://corp/a` reads `agent.spiffe:%2F%2Fcorp%2Fa.tasks`.
 #[must_use]
 pub fn agent_stream(agent_id: &str) -> String {
-    format!("agent.{agent_id}.tasks")
+    let mut name = String::with_capacity(agent_id.len());
+    for c in agent_id.chars() {
+        match c {
+            '%' => name.push_str("%25"),
+            '/' => name.push_str("%2F"),
+            '\\' => name.push_str("%5C"),
+            '\0' => name.push_str("%00"),
+            c => name.push(c),
+        }
+    }
+    format!("agent.{name}.tasks")
 }
 
 /// One change of a task.
@@ -90,13 +102,14 @@ pub(crate) async fn append(broker: &Broker, event: &TaskEvent, changed: bool) ->
     publish(broker, TASKS_STREAM, &event.task, id, &kind, payload).await
 }
 
-/// Tells the assigned agent that `task` was assigned, steered or canceled. Repeating an
-/// `event_id` has no effect.
+/// Tells the assigned agent that `task` was assigned, steered, canceled, or that a person decided
+/// about `approval`. Repeating an `event_id` has no effect.
 pub(crate) async fn notify_agent(
     broker: &Broker,
     task: &TaskRecord,
     what: &str,
     event_id: &str,
+    approval: Option<&ApprovalRequest>,
 ) -> AgentResult<()> {
     let Some(agent_id) = task
         .assigned_agent_id
@@ -113,7 +126,8 @@ pub(crate) async fn notify_agent(
         "input": task.input,
         "deadline_ns": task.deadline_ns,
         "signal": task.steering_signals.last().filter(|_| what == "steered"),
-        "reason": task.error,
+        "reason": if approval.is_some() { None } else { task.error.as_ref() },
+        "approval": approval,
     }))
     .map_err(store)?;
     let id = event_id.to_owned();
@@ -128,7 +142,8 @@ type State = (
 /// Reads back the state of every namespace.
 pub(crate) async fn restore(broker: &Broker) -> AgentResult<State> {
     let mut tasks: HashMap<String, TaskRecord> = HashMap::new();
-    let mut approvals = HashMap::new();
+    let mut approvals: HashMap<String, ApprovalRequest> = HashMap::new();
+    let mut unreadable = HashSet::new();
     let streams = broker.list_streams("").await.map_err(store)?;
     for config in streams.into_iter().map(|s| s.meta.config) {
         if config.name != TASKS_STREAM {
@@ -150,8 +165,21 @@ pub(crate) async fn restore(broker: &Broker) -> AgentResult<State> {
                 let TaskEvent {
                     mut task,
                     approvals: changed,
-                } = serde_json::from_slice(&event.payload)
-                    .map_err(|e| store(format!("task history is damaged: {e}")))?;
+                } = match serde_json::from_slice(&event.payload) {
+                    Ok(change) => change,
+                    Err(err) => {
+                        // Its earlier state is out of date and could run finished work again, so
+                        // the task is left out. The other tasks do not depend on it.
+                        error!(namespace = %config.namespace, task_id = %event.task_id,
+                            error = %err, "ignoring a task with an unreadable history record");
+                        tasks.remove(&event.task_id);
+                        unreadable.insert(event.task_id);
+                        continue;
+                    }
+                };
+                if unreadable.contains(&task.task_id) {
+                    continue;
+                }
                 // Agents register again after a restart and report their own load.
                 task.holds_slot = false;
                 approvals.extend(changed.into_iter().map(|a| (a.approval_id.clone(), a)));
@@ -165,6 +193,7 @@ pub(crate) async fn restore(broker: &Broker) -> AgentResult<State> {
             }
         }
     }
+    approvals.retain(|_, a| !unreadable.contains(&a.task_id));
     let links: Vec<(String, String)> = tasks
         .values()
         .filter_map(|t| Some((t.parent_task_id.clone()?, t.task_id.clone())))

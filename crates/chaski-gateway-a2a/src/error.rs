@@ -24,6 +24,10 @@ pub enum A2aError {
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
 
+    /// The client asked for a protocol version that is not offered.
+    #[error("A2A version not supported: {0}")]
+    VersionNotSupported(String),
+
     /// Webhook or federated agent URL rejected by SSRF CIDR guard.
     #[error("ssrf blocked: {0}")]
     SsrfBlocked(String),
@@ -60,6 +64,7 @@ impl A2aError {
             Self::TaskNotFound(_) => -32001,
             Self::UnsupportedOperation(_) => -32004,
             Self::SsrfBlocked(_) => -32005,
+            Self::VersionNotSupported(_) => -32009,
             Self::Remote { .. } => -32006,
             Self::Agent(_) | Self::Broker(_) | Self::Json(_) => -32603,
         }
