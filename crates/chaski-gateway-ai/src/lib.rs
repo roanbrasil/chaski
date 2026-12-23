@@ -23,8 +23,9 @@ pub use semantic_cache::{
     CacheEmbedderFn, DEFAULT_CACHE_VECTOR_DIM, InMemorySemanticCache, SemanticCacheStats,
 };
 pub use semantic_invalidation::{
-    DecisionEvidenceRecord, EventDrivenSemanticCache, GeoBoundingBox, GroundedCacheEntry,
-    InvalidationReport, KnowledgeChangeEvent, KnowledgeChangeKind, SemanticInvalidationStats,
+    DecisionEvidenceRecord, EventDrivenSemanticCache, GeoBoundingBox, GeoRadiusScope,
+    GroundedCacheEntry, InvalidationReport, KnowledgeChangeEvent, KnowledgeChangeKind,
+    SemanticInvalidationStats,
 };
 pub use types::{
     CallContext, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
