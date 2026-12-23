@@ -1156,4 +1156,8 @@ export class ChaskiClient {
   stormGuardStats(): Promise<Record<string, unknown>> {
     return this.request("GET", "/v1/events/storm/stats");
   }
+
+  guardedPublish(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.request("POST", "/v1/events/guarded-publish", req);
+  }
 }

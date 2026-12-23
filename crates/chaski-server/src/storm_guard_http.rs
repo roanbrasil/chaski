@@ -18,11 +18,11 @@ struct StormGuardState {
 }
 
 /// Builds the `/v1/events/storm/*` router gated by [`SecurityManager`] when enforce mode is on.
-pub fn build_storm_guard_router(security: Arc<SecurityManager>) -> Router {
-    let state = StormGuardState {
-        guard: Arc::new(EventStormGuard::default()),
-        security,
-    };
+pub fn build_storm_guard_router(
+    guard: Arc<EventStormGuard>,
+    security: Arc<SecurityManager>,
+) -> Router {
+    let state = StormGuardState { guard, security };
 
     Router::new()
         .route("/v1/events/storm/check", post(check_step))

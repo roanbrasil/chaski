@@ -1530,3 +1530,6 @@ class ChaskiClient:
 
     def storm_guard_stats(self) -> dict[str, Any]:
         return self._request("GET", "/v1/events/storm/stats")
+
+    def guarded_publish(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/events/guarded-publish", request)

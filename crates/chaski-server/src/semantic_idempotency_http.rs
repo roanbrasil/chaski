@@ -18,11 +18,11 @@ struct SemanticIdempotencyState {
 }
 
 /// Builds the `/v1/events/idempotency/*` router gated by [`SecurityManager`] when enforce mode is on.
-pub fn build_semantic_idempotency_router(security: Arc<SecurityManager>) -> Router {
-    let state = SemanticIdempotencyState {
-        engine: Arc::new(SemanticIdempotencyEngine::default()),
-        security,
-    };
+pub fn build_semantic_idempotency_router(
+    engine: Arc<SemanticIdempotencyEngine>,
+    security: Arc<SecurityManager>,
+) -> Router {
+    let state = SemanticIdempotencyState { engine, security };
 
     Router::new()
         .route("/v1/events/idempotency/evaluate", post(evaluate_event))

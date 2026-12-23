@@ -1,6 +1,7 @@
 //! Single-binary Chaski broker server library.
 
 pub mod a2a_http;
+pub mod agentic_publish_http;
 pub mod agents_http;
 pub mod ai_http;
 pub mod auth_http;
@@ -487,51 +488,67 @@ where
             Arc::clone(&chaskidb),
             Arc::clone(&mcp_for_task),
             Arc::clone(&sec_for_task),
-        ))
-        .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
-        .merge(commerce_http::build_commerce_router(Arc::clone(
-            &sec_for_task,
-        )))
-        .merge(semantic_drift_http::build_semantic_drift_router(
-            Arc::clone(&sec_for_task),
-        ))
-        .merge(
-            semantic_idempotency_http::build_semantic_idempotency_router(Arc::clone(&sec_for_task)),
-        )
-        .merge(context_selector_http::build_context_selector_router(
-            Arc::clone(&sec_for_task),
-        ))
-        .merge(storm_guard_http::build_storm_guard_router(Arc::clone(
-            &sec_for_task,
-        )))
-        .merge(cluster_http::build_cluster_router(
-            raft_for_task,
-            raft_transport_for_task,
-            local_http_url,
-            sec_for_task,
-            cluster_shared_secret,
-        ))
-        .merge(scheduler_http::build_scheduler_router(sched_for_task))
-        .merge(memory_http::build_memory_router(
-            Arc::clone(&broker_for_task),
-            mem_for_task,
-        ))
-        .merge(ingest_http::build_ingest_router(Arc::clone(
-            &broker_for_task,
-        )))
-        .merge(obs_http::build_obs_router(
-            Arc::clone(&broker_for_task),
-            schema_for_task,
-            agents_for_task.clone(),
-            tasks_for_task,
-            ai_for_task,
-            mcp_for_task,
-            a2a_for_task,
-            Arc::clone(&chaskidb),
-            egress_for_obs,
-        ))
-        .merge(openapi_http::build_openapi_router())
-        .merge(ui::build_ui_router());
+        ));
+        let drift_detector = Arc::new(chaski_schema::SemanticDriftDetector::default());
+        let idempotency_engine = Arc::new(chaski_agents::SemanticIdempotencyEngine::default());
+        let storm_guard = Arc::new(chaski_agents::EventStormGuard::default());
+        let router = router
+            .merge(auth_http::build_auth_router(Arc::clone(&sec_for_task)))
+            .merge(commerce_http::build_commerce_router(Arc::clone(
+                &sec_for_task,
+            )))
+            .merge(semantic_drift_http::build_semantic_drift_router(
+                Arc::clone(&drift_detector),
+                Arc::clone(&sec_for_task),
+            ))
+            .merge(
+                semantic_idempotency_http::build_semantic_idempotency_router(
+                    Arc::clone(&idempotency_engine),
+                    Arc::clone(&sec_for_task),
+                ),
+            )
+            .merge(context_selector_http::build_context_selector_router(
+                Arc::clone(&sec_for_task),
+            ))
+            .merge(storm_guard_http::build_storm_guard_router(
+                Arc::clone(&storm_guard),
+                Arc::clone(&sec_for_task),
+            ))
+            .merge(agentic_publish_http::build_agentic_publish_router(
+                Arc::clone(&broker_for_task),
+                Arc::clone(&sec_for_task),
+                storm_guard,
+                idempotency_engine,
+                drift_detector,
+            ))
+            .merge(cluster_http::build_cluster_router(
+                raft_for_task,
+                raft_transport_for_task,
+                local_http_url,
+                sec_for_task,
+                cluster_shared_secret,
+            ))
+            .merge(scheduler_http::build_scheduler_router(sched_for_task))
+            .merge(memory_http::build_memory_router(
+                Arc::clone(&broker_for_task),
+                mem_for_task,
+            ))
+            .merge(ingest_http::build_ingest_router(Arc::clone(
+                &broker_for_task,
+            )))
+            .merge(obs_http::build_obs_router(
+                Arc::clone(&broker_for_task),
+                schema_for_task,
+                agents_for_task.clone(),
+                tasks_for_task,
+                ai_for_task,
+                mcp_for_task,
+                a2a_for_task,
+                Arc::clone(&chaskidb),
+                egress_for_obs,
+            ))
+            .merge(openapi_http::build_openapi_router())
+            .merge(ui::build_ui_router());
         let router = if let Some(policy) = governance {
             router.layer(axum::Extension(policy))
         } else {
