@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
+- The grounded semantic cache (`/v1/ai/cache/*`) compared vectors of different embedding models and could return an unrelated answer. Entries, lookups and events now accept `embedding_model`, and only vectors with the same value are compared. Requests that leave it out are still compared with each other, so declare it before changing models.
 - A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.

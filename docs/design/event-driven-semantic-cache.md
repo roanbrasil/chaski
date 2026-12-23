@@ -30,7 +30,17 @@ where $C_r N_r$ is recomputation cost, $C_e N_e$ is stale-decision error cost, a
 | **Implicit semantic impact** | `entity_created` with `cosine(event_embedding, query_embedding) ≥ δ` (when no spatial bbox contradicts) | New domain fact semantically impacting a cached decision -> **invalidated**. |
 | **Policy invalidation** | `policy_changed` matching `topic_tags` or explicit deps | Ranking/compliance policy update -> **invalidated**. |
 
-Every lookup appends a `DecisionEvidenceRecord` capturing `query_sha256`, `cache_hit`, `matched_entry_id`, `similarity`, `model_version`, `evidence_ids`, and `invalidation_epoch` for reproducible semantic replay and governance audits.
+Every lookup appends a `DecisionEvidenceRecord` capturing `query_sha256`, `cache_hit`, `matched_entry_id`, `similarity`, `model_version`, `embedding_model`, `evidence_ids`, and `invalidation_epoch` for reproducible semantic replay and governance audits.
+
+## Changing the embedding model
+
+Similarity has no meaning between vectors of different models, even when their dimensions match. Set `embedding_model` to the model and its revision (for example `bge-m3@r2`) on entries, lookups and events.
+
+- A lookup considers only entries with the same `embedding_model`. After a change of model the old entries stop matching at once, and both generations can stay cached during a rollout.
+- An `entity_created` event whose vector comes from another model cannot show that an entry is unaffected. If the topics overlap and no spatial scope decides, the entry is invalidated. Entries or events without topic tags count as overlapping.
+- Requests without `embedding_model` match only entries without it. Chaski cannot tell which model produced those vectors, so clients that never declare it are not protected.
+
+`model_version` describes the model that wrote the answer. It is recorded and never compared.
 
 ## HTTP API (`/v1/ai/cache/*`)
 
@@ -41,7 +51,7 @@ All endpoints are fail-closed under `SecurityManager` when `enforce_mode` is ena
 | `POST /v1/ai/cache/entries` | Store a `GroundedCacheEntry` with `entity_deps`, `relevant_fields`, `topic_tags`, `spatial_scope`, and `evidence_ids`. |
 | `POST /v1/ai/cache/lookup` | Semantic cosine-similarity lookup within `namespace`; records a `DecisionEvidenceRecord` and increments `tokens_saved` on hit. |
 | `POST /v1/ai/cache/events` | Apply a `KnowledgeChangeEvent` and return an `InvalidationReport` (`explicit_invalidated`, `implicit_invalidated`, `entries_preserved`). |
-| `GET /v1/ai/cache/stats` | Retrieve `SemanticInvalidationStats` (`hits`, `misses`, `explicit_invalidations`, `implicit_invalidations`, `events_ignored`, `tokens_saved`, `invalidation_epoch`). |
+| `GET /v1/ai/cache/stats` | Retrieve `SemanticInvalidationStats` (`hits`, `misses`, `explicit_invalidations`, `implicit_invalidations`, `events_ignored`, `tokens_saved`, `invalidation_epoch`, `embedding_model_rejections`). |
 | `GET /v1/ai/cache/decisions` | Retrieve the reproducible `DecisionEvidenceRecord` audit log. |
 
 ## Scientific Foundations
