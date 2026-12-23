@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Canceling a task cancels the tasks below it first. If the broker dies halfway, the task stays open and can be canceled again.
 
 ### Added
+- `CHASKI_META_CACHE_MIB` limits the memory the broker uses to cache `meta.redb`. The default stays at up to 1 GiB.
 - [Action ledger](docs/guides/action-ledger.md): an agent asks before an action with external effects. If it disappears without reporting, the action is marked uncertain and is not repeated until someone has checked. Available over HTTP, in the Python client and as the MCP tools `chaski_action_begin`, `chaski_action_finish` and `chaski_action_resolve`.
 - [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.

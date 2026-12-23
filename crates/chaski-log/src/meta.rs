@@ -24,6 +24,25 @@ const CURSORS_TABLE: TableDefinition<'_, &str, u64> = TableDefinition::new("curs
 const IN_FLIGHT_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("in_flight");
 const DELAYED_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("delayed");
 
+const CACHE_VAR: &str = "CHASKI_META_CACHE_MIB";
+
+/// Opener for `meta.redb`. Without a limit, `redb` caches up to 1 GiB of the file.
+fn builder() -> LogResult<redb::Builder> {
+    let mut builder = redb::Builder::new();
+    if let Some(value) = std::env::var_os(CACHE_VAR) {
+        builder.set_cache_size(cache_bytes(&value.to_string_lossy())?);
+    }
+    Ok(builder)
+}
+
+fn cache_bytes(mib: &str) -> LogResult<usize> {
+    mib.parse::<usize>()
+        .ok()
+        .filter(|mib| *mib > 0)
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .ok_or_else(|| LogError::Meta(format!("{CACHE_VAR} must be a whole number of MiB above 0")))
+}
+
 /// ACID embedded metadata store (`meta.redb`).
 #[derive(Debug)]
 pub struct MetaStore {
@@ -39,7 +58,7 @@ impl MetaStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::create(path).map_err(|e| LogError::Meta(e.to_string()))?;
+        let db = builder()?.create(path).map_err(meta_error)?;
 
         Self::initialize(db)
     }
@@ -100,7 +119,7 @@ impl MetaStore {
     /// # Errors
     /// Fails when the database is missing, invalid or belongs to another pair.
     pub fn open_paired(path: &Path, expected: &str) -> LogResult<Self> {
-        let db = Database::open(path).map_err(meta_error)?;
+        let db = builder()?.open(path).map_err(meta_error)?;
         {
             let txn = db.begin_read().map_err(meta_error)?;
             let table = txn.open_table(PAIR).map_err(meta_error)?;
@@ -795,4 +814,18 @@ fn cursor_key(stream: &StreamId, group: &str, partition: u32) -> String {
 
 fn in_flight_key(stream: &StreamId, group: &str, delivery_id: &str) -> String {
     format!("{}/{group}/{delivery_id}", stream.key())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::cache_bytes;
+
+    #[test]
+    fn a_cache_limit_is_a_positive_number_of_mib() {
+        assert_eq!(cache_bytes("64").ok(), Some(64 * 1024 * 1024));
+        for bad in ["", "0", "-1", "64MiB", "1.5", "99999999999999999999"] {
+            assert!(cache_bytes(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(cache_bytes(&usize::MAX.to_string()).is_err());
+    }
 }

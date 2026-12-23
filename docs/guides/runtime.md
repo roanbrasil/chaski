@@ -161,6 +161,13 @@ retry alone is insufficient. A history error or payload mismatch blocks
 image promotion. This test checks recovery in the running process. The
 tmpfs disappears on stop, so the separate restart check uses a Docker volume.
 
+## Metadata cache
+
+The broker keeps recently used parts of `meta.redb` in memory, up to 1 GiB.
+`CHASKI_META_CACHE_MIB` sets another limit, for example `64`. A smaller cache
+reads the disk more often. The limit covers this cache only, not the memory
+of the whole process. An invalid value stops startup.
+
 ## Storage admission and recovery
 
 Both profiles use the same embedded segment writer. Inject CHASKI_STORAGE_LIMITS
