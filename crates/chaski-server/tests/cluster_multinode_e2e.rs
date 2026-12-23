@@ -521,40 +521,46 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
 
     let http = reqwest::Client::new();
 
-    // Bootstrap admin key on all 3 nodes and agent key on nodes 1 & 2, then enable enforce
-    let mut admin_tokens = Vec::new();
-    for url in [&url1, &url2, &url3] {
-        let ak: Value = http
-            .post(format!("{url}/admin/v1/auth/keys"))
-            .json(&json!({
-                "subject": "admin:cluster",
-                "kind": "admin",
-                "namespaces": ["*"],
-                "roles": ["admin"]
-            }))
+    // Elect node 1 while the cluster is open. Its administrator key and enforcement then reach
+    // every member.
+    let first = http.post(format!("{url1}/admin/v1/cluster/elect")).send();
+    let first: Value = first.await.unwrap().json().await.unwrap();
+    assert_eq!(first["elected"], true, "{first}");
+    let ak: Value = http
+        .post(format!("{url1}/admin/v1/auth/keys"))
+        .json(&json!({
+            "subject": "admin:cluster",
+            "kind": "admin",
+            "namespaces": ["*"],
+            "roles": ["admin"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_token = ak["token"].as_str().unwrap().to_owned();
+    assert_eq!(
+        http.post(format!("{url1}/admin/v1/auth/enforce"))
+            .bearer_auth(&admin_token)
+            .json(&json!({ "enforce": true }))
             .send()
             .await
             .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let tok = ak["token"].as_str().unwrap().to_owned();
-        assert_eq!(
-            http.post(format!("{url}/admin/v1/auth/enforce"))
-                .header("Authorization", format!("Bearer {tok}"))
-                .json(&json!({ "enforce": true }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        admin_tokens.push(tok);
+            .status(),
+        StatusCode::OK
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while ![&s1, &s2, &s3].iter().all(|s| s.security.is_enforcing()) {
+        assert!(std::time::Instant::now() < deadline, "a member stays open");
+        let _ = s1.raft_node.heartbeat().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
     let agent_key_n1: Value = http
         .post(format!("{url1}/admin/v1/auth/keys"))
-        .header("Authorization", format!("Bearer {}", admin_tokens[0]))
+        .header("Authorization", format!("Bearer {}", admin_token))
         .json(&json!({
             "subject": "agent:writer",
             "kind": "agent",
@@ -618,7 +624,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     // 3. Admin-authenticated election succeeds over authenticated HTTP Raft
     let elect1: Value = http
         .post(format!("{url1}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {}", admin_tokens[0]))
+        .header("Authorization", format!("Bearer {}", admin_token))
         .send()
         .await
         .unwrap()
@@ -628,8 +634,6 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     assert_eq!(elect1["elected"], true, "elect1: {elect1}");
 
     // 4. Follower Node 2 forwards authenticated publish to Leader Node 1 (with auth header preserved!)
-    // Use admin_tokens[0] (valid on Node 1) on Node 2 -> Node 2 checks auth with its own admin key
-    // or wait: in a cluster with per-node API keys, forwarding works when both nodes accept the credential.
     // Verify unauthenticated forward is rejected with 401:
     assert_eq!(
         http.post(format!(
@@ -652,7 +656,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
 
     let elect2: Value = http
         .post(format!("{url2}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {}", admin_tokens[1]))
+        .header("Authorization", format!("Bearer {}", admin_token))
         .send()
         .await
         .unwrap()
