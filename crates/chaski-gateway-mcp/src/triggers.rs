@@ -1,18 +1,16 @@
 //! MCP Event Triggers: cursor-based `events/poll` and HMAC-SHA256 signed serverless webhooks
 //! with SSRF CIDR protection, retry, DLQ routing, and session context hydration.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_auth::outbound_client;
-use chaski_core::{Broker, Durable, normalize_namespace, now_ns};
+use chaski_core::{Broker, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
@@ -294,8 +292,7 @@ struct TriggerState {
 #[derive(Debug)]
 pub struct WebhookTriggerManager {
     broker: Arc<Broker>,
-    triggers: RwLock<HashMap<String, TriggerState>>,
-    durable: Durable,
+    triggers: Registry<TriggerState>,
 }
 
 impl WebhookTriggerManager {
@@ -304,8 +301,7 @@ impl WebhookTriggerManager {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            triggers: RwLock::new(HashMap::new()),
-            durable: Durable::default(),
+            triggers: Registry::default(),
         }
     }
 
@@ -314,22 +310,8 @@ impl WebhookTriggerManager {
     /// # Errors
     /// Returns [`McpError::Broker`] if saved triggers cannot be read.
     pub fn with_durable(mut self, durable: Durable) -> McpResult<Self> {
-        self.triggers = RwLock::new(durable.load()?);
-        self.durable = durable;
+        self.triggers = Registry::open(durable)?;
         Ok(self)
-    }
-
-    async fn change<T>(
-        &self,
-        change: impl FnOnce(&mut HashMap<String, TriggerState>) -> T + Send,
-    ) -> McpResult<T> {
-        let mut triggers = self.triggers.write().await;
-        let mut next = triggers.clone();
-        let out = change(&mut next);
-        self.durable.save(&next)?;
-        *triggers = next;
-        drop(triggers);
-        Ok(out)
     }
 
     /// Registers a new HMAC-signed webhook trigger after enforcing SSRF CIDR rules.
@@ -361,7 +343,9 @@ impl WebhookTriggerManager {
             dlq_total: 0,
         };
         let summary = to_summary(&st);
-        self.change(|map| map.insert(config.id, st)).await?;
+        self.triggers
+            .change(|map| Ok(map.insert(config.id, st)))
+            .await?;
         Ok(summary)
     }
 
@@ -370,13 +354,15 @@ impl WebhookTriggerManager {
     /// # Errors
     /// Returns [`McpError::Broker`] if the removal cannot be saved.
     pub async fn unregister(&self, id: &str) -> McpResult<bool> {
-        self.change(|map| map.remove(id).is_some()).await
+        let removed = self.triggers.change(|map| Ok(map.remove(id).is_some()));
+        Ok(removed.await?)
     }
 
     /// Lists all registered webhook triggers (redacting signing secrets).
-    pub async fn list(&self) -> Vec<WebhookTriggerSummary> {
-        let guard = self.triggers.read().await;
-        let mut list: Vec<WebhookTriggerSummary> = guard.values().map(to_summary).collect();
+    pub fn list(&self) -> Vec<WebhookTriggerSummary> {
+        let mut list: Vec<WebhookTriggerSummary> = self
+            .triggers
+            .read(|map| map.values().map(to_summary).collect());
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -386,11 +372,12 @@ impl WebhookTriggerManager {
     /// # Errors
     /// Returns [`McpError::NotFound`] or [`McpError::Broker`].
     pub async fn dispatch_pending(&self, trigger_id: &str) -> McpResult<WebhookDeliveryReport> {
-        let snapshot = {
-            let guard = self.triggers.read().await;
-            guard.get(trigger_id).cloned()
-        }
-        .ok_or_else(|| McpError::NotFound(format!("webhook trigger '{trigger_id}'")))?;
+        // Only the leader can save the cursor. Another member would deliver the events again.
+        self.broker.ready_leader().await?;
+        let snapshot = self
+            .triggers
+            .get(trigger_id)
+            .ok_or_else(|| McpError::NotFound(format!("webhook trigger '{trigger_id}'")))?;
 
         let poll = poll_stream_events(
             &self.broker,
@@ -444,14 +431,16 @@ impl WebhookTriggerManager {
             }
         }
 
-        self.change(|map| {
-            if let Some(st) = map.get_mut(trigger_id) {
-                st.next_cursor = poll.next_cursor;
-                st.delivered_total = st.delivered_total.saturating_add(delivered_count as u64);
-                st.dlq_total = st.dlq_total.saturating_add(dlq_count as u64);
-            }
-        })
-        .await?;
+        self.triggers
+            .change(|map| {
+                if let Some(st) = map.get_mut(trigger_id) {
+                    st.next_cursor = poll.next_cursor;
+                    st.delivered_total = st.delivered_total.saturating_add(delivered_count as u64);
+                    st.dlq_total = st.dlq_total.saturating_add(dlq_count as u64);
+                }
+                Ok(())
+            })
+            .await?;
 
         Ok(WebhookDeliveryReport {
             trigger_id: trigger_id.to_owned(),

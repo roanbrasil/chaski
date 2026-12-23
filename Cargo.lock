@@ -733,6 +733,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-stream",
  "toml",

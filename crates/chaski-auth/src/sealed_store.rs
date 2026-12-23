@@ -53,7 +53,7 @@ impl SealedStore {
         };
         for key in sealed.store.keys()? {
             let raw = sealed.store.read(&key)?.unwrap_or_default();
-            let value = sealed.unseal(&key, raw.clone())?;
+            let value = sealed.open_sealed(&key, raw.clone())?;
             if sealed.cipher.is_some() && !raw.starts_with(SEALED_PREFIX) {
                 sealed.write(&key, &value)?;
             }
@@ -61,7 +61,7 @@ impl SealedStore {
         Ok(sealed)
     }
 
-    fn unseal(&self, key: &str, raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    fn open_sealed(&self, key: &str, raw: Vec<u8>) -> Result<Vec<u8>, String> {
         let Some(sealed) = raw.strip_prefix(SEALED_PREFIX) else {
             return Ok(raw);
         };
@@ -87,13 +87,17 @@ impl RegistryStore for SealedStore {
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         self.store
             .read(key)?
-            .map(|raw| self.unseal(key, raw))
+            .map(|raw| self.open_sealed(key, raw))
             .transpose()
     }
 
     fn write(&self, key: &str, value: &[u8]) -> Result<(), String> {
+        self.store.write(key, &self.seal(key, value)?)
+    }
+
+    fn seal(&self, key: &str, value: &[u8]) -> Result<Vec<u8>, String> {
         let Some(cipher) = &self.cipher else {
-            return self.store.write(key, value);
+            return Ok(value.to_vec());
         };
         let nonce = Aes256Gcm::generate_nonce(OsRng);
         let sealed = cipher
@@ -105,8 +109,11 @@ impl RegistryStore for SealedStore {
                 },
             )
             .map_err(|e| e.to_string())?;
-        self.store
-            .write(key, &[SEALED_PREFIX, nonce.as_slice(), &sealed].concat())
+        Ok([SEALED_PREFIX, nonce.as_slice(), &sealed].concat())
+    }
+
+    fn unseal(&self, key: &str, value: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.open_sealed(key, value)
     }
 }
 
@@ -133,7 +140,7 @@ mod tests {
         assert!(raw.starts_with(SEALED_PREFIX));
         assert!(!raw.windows(14).any(|w| w == b"signing-secret"));
         assert_eq!(sealed.read("webhooks").unwrap().unwrap(), b"signing-secret");
-        assert!(sealed.unseal("pipes", raw).is_err());
+        assert!(sealed.open_sealed("pipes", raw).is_err());
         drop(sealed);
 
         assert!(SealedStore::with_kek(&path, Some(&other)).is_err());
