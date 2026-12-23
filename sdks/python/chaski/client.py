@@ -1460,3 +1460,73 @@ class ChaskiClient:
                 "seller_public_key_b64": seller_public_key_b64,
             },
         )
+
+    # --- P2 AI-Native Governance (Semantic Cache Invalidation, Drift, Idempotency, Context, Storm) ---
+
+    def semantic_cache_insert(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/ai/cache/entries", entry)
+
+    def semantic_cache_lookup(
+        self,
+        query: str,
+        query_embedding: list[float],
+        *,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/ai/cache/lookup",
+            {
+                "namespace": namespace or self.namespace,
+                "query": query,
+                "query_embedding": query_embedding,
+            },
+        )
+
+    def semantic_cache_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/ai/cache/events", event)
+
+    def semantic_cache_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/ai/cache/stats")
+
+    def semantic_cache_decisions(self) -> Any:
+        return self._request("GET", "/v1/ai/cache/decisions")
+
+    def semantic_drift_register_contract(self, contract: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/schemas/drift/contracts", contract)
+
+    def semantic_drift_list_contracts(self, subject: str) -> Any:
+        subj = urllib.parse.quote(subject, safe="")
+        return self._request("GET", f"/v1/schemas/drift/contracts/{subj}")
+
+    def semantic_drift_observe(self, subject: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/schemas/drift/observe",
+            {"subject": subject, "payload": payload},
+        )
+
+    def semantic_drift_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/schemas/drift/stats")
+
+    def semantic_idempotency_evaluate(self, candidate: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/events/idempotency/evaluate", candidate)
+
+    def semantic_idempotency_records(self, *, namespace: str | None = None) -> Any:
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        return self._request("GET", f"/v1/events/idempotency/records?namespace={ns}")
+
+    def semantic_idempotency_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/events/idempotency/stats")
+
+    def select_minimum_context(self, request: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/context/select", request)
+
+    def context_selector_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/context/selector/stats")
+
+    def storm_guard_check(self, step: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/v1/events/storm/check", step)
+
+    def storm_guard_stats(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/events/storm/stats")
