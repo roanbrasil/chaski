@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Replicated consumer-group state.** Cursors, in-flight leases, ACKs (with audit receipts), NACK/retry/dead-letter transitions and manual seek/reset are Raft entries applied identically on every member. After a change of leader the new leader redelivers unacknowledged records once, and never an acknowledged one. Only the leader dispatches and acknowledges; a follower answers 503.
 - **A new leader serves only after it applied what was acknowledged before its term** (`RaftNode::is_serving`). Requests wait up to 2 s for it, then answer a retryable 503.
 
+- **Control-plane replication hook.** `Broker::open_quorum_with` registers a `ControlHandler` per kind prefix before recovery, and `Broker::replicate_control` returns after a majority committed the change and this node applied it. Permissions and schemas plug into it instead of writing locally.
+
 ### Changed
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.

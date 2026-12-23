@@ -32,6 +32,24 @@ fn marker_stream() -> StreamId {
     StreamId::new("__chaski", "raft")
 }
 
+/// Applies replicated control-plane changes that belong to another crate (permissions, schemas).
+///
+/// Every member calls [`ControlHandler::apply`] for each committed entry of a registered kind,
+/// in log order. The change must be deterministic: the leader chooses identifiers and timestamps
+/// before it proposes. After a restart entries above the applied marker are delivered again, so
+/// the handler must be idempotent.
+#[async_trait::async_trait]
+pub trait ControlHandler: Send + Sync + std::fmt::Debug {
+    /// Applies one committed change.
+    ///
+    /// # Errors
+    /// A failure marks the node as faulted until it restarts and replays.
+    async fn apply(&self, kind: &str, body: &str) -> LogResult<()>;
+}
+
+/// Kind prefixes the broker keeps for itself.
+const RESERVED_KINDS: [&str; 4] = ["raft.", "stream.", "consumer.", "broker."];
+
 /// Deduplication receipt of one applied entry, waiting for its metadata commit.
 type Pending = (u64, Option<(StreamId, String, IdempotencyRecord)>);
 
@@ -44,6 +62,8 @@ pub(super) struct Replication {
     announced: std::sync::Mutex<std::collections::HashMap<StreamId, (u64, u64)>>,
     /// Results of applied consumer entries, collected by the proposing leader.
     pub(super) outcomes: super::consumer::Outcomes,
+    /// Handlers of replicated control-plane changes, by kind prefix.
+    handlers: std::sync::RwLock<Vec<(String, Arc<dyn ControlHandler>)>>,
 }
 
 #[derive(Debug)]
@@ -115,7 +135,20 @@ impl ApplyHook for BrokerHook {
                 }
                 None
             }
-            (RaftCommand::Control { .. }, _) => None,
+            (RaftCommand::Control { kind, body }, _) => {
+                let handler = broker
+                    .replication
+                    .handlers
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .find(|(prefix, _)| kind.starts_with(prefix.as_str()))
+                    .map(|(_, handler)| Arc::clone(handler));
+                if let Some(handler) = handler {
+                    handler.apply(kind, body).await?;
+                }
+                None
+            }
         };
         self.writer
             .send((index, work))
@@ -326,6 +359,67 @@ impl Broker {
             return Err(e.into());
         }
         Ok(summary)
+    }
+
+    /// Registers the handler of replicated control-plane entries whose kind starts with `prefix`.
+    ///
+    /// Register before the node recovers, so entries replayed at startup reach the handler.
+    ///
+    /// # Errors
+    /// Rejects an empty prefix, one the broker reserves, and one that overlaps a registered prefix.
+    pub fn register_control_handler(
+        &self,
+        prefix: &str,
+        handler: Arc<dyn ControlHandler>,
+    ) -> BrokerResult<()> {
+        if prefix.is_empty() || RESERVED_KINDS.iter().any(|r| prefix.starts_with(r)) {
+            return Err(BrokerError::InvalidArgument(format!(
+                "control prefix '{prefix}' is empty or reserved"
+            )));
+        }
+        let mut handlers = self
+            .replication
+            .handlers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handlers
+            .iter()
+            .any(|(known, _)| known.starts_with(prefix) || prefix.starts_with(known.as_str()))
+        {
+            return Err(BrokerError::InvalidArgument(format!(
+                "control prefix '{prefix}' overlaps a registered one"
+            )));
+        }
+        handlers.push((prefix.to_owned(), handler));
+        Ok(())
+    }
+
+    /// Replicates one control-plane change and returns after a majority committed it and this
+    /// node applied it. A standalone broker applies nothing and returns `false`: the caller
+    /// then writes locally as before.
+    ///
+    /// # Errors
+    /// Fails with `NotLeader` on a follower, `NoQuorum` without a majority, and
+    /// `InvalidArgument` for a kind no handler is registered for.
+    pub async fn replicate_control(&self, kind: &str, body: String) -> BrokerResult<bool> {
+        let Some(node) = self.raft() else {
+            return Ok(false);
+        };
+        let known = self
+            .replication
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(prefix, _)| kind.starts_with(prefix.as_str()));
+        if !known {
+            return Err(BrokerError::InvalidArgument(format!(
+                "no control handler for kind '{kind}'"
+            )));
+        }
+        self.ready_leader().await?;
+        node.propose_control(kind.to_owned(), body).await?;
+        Ok(true)
     }
 
     /// Appends through Raft. Returns `None` on a standalone broker.

@@ -24,8 +24,8 @@ pub mod volumes;
 pub mod windows;
 
 pub use broker::{
-    Broker, ConsumerGroupSummary, NackOutcome, PublishOutcome, SchemaValidator, StreamSummary,
-    SubscriptionOptions, ValidatedSchema,
+    Broker, ConsumerGroupSummary, ControlHandler, NackOutcome, PublishOutcome, SchemaValidator,
+    StreamSummary, SubscriptionOptions, ValidatedSchema,
 };
 pub use eip::{
     CreateSplitterRequest, CreateWireTapRequest, MessageSplitterEngine, PriorityChannelStats,

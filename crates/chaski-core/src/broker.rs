@@ -27,6 +27,7 @@ use crate::error::{BrokerError, BrokerResult};
 
 mod consumer;
 mod replication;
+pub use replication::ControlHandler;
 
 const BROADCAST_CAPACITY: usize = 4096;
 
@@ -240,6 +241,23 @@ impl Broker {
         peers: Vec<u64>,
         transport: Arc<dyn chaski_log::RaftTransport>,
     ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
+        Self::open_quorum_with(root, id, peers, transport, Vec::new()).await
+    }
+
+    /// Like [`Broker::open_quorum`], registering control-plane handlers before the node recovers.
+    ///
+    /// Entries above the applied marker are replayed during recovery. A handler registered
+    /// afterwards would miss them, so permissions or schemas must be wired through here.
+    ///
+    /// # Errors
+    /// Same as [`Broker::open_quorum`], and when a handler prefix is invalid.
+    pub async fn open_quorum_with(
+        root: &Path,
+        id: u64,
+        peers: Vec<u64>,
+        transport: Arc<dyn chaski_log::RaftTransport>,
+        handlers: Vec<(String, Arc<dyn ControlHandler>)>,
+    ) -> BrokerResult<(Arc<Self>, Arc<chaski_log::RaftNode>)> {
         if peers
             .iter()
             .copied()
@@ -255,6 +273,9 @@ impl Broker {
         let dir = root.join("quorum-v1");
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
         let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
+        for (prefix, handler) in handlers {
+            broker.register_control_handler(&prefix, handler)?;
+        }
         // The hook needs the broker and the node needs the hook, so the node is attached last.
         let node = Arc::new(
             chaski_log::RaftNode::new(id, peers, store, transport)
