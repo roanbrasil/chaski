@@ -127,7 +127,7 @@ pub struct AiGateway {
     /// Maps model name or alias -> ordered fallback chain of provider names.
     routes: RwLock<HashMap<String, Vec<String>>>,
     circuits: RwLock<HashMap<String, CircuitState>>,
-    pricing: RwLock<HashMap<String, ModelPricing>>,
+    pricing: Registry<ModelPricing>,
     keys: Registry<VirtualKeyRecord>,
     charges: std::sync::Mutex<Charges>,
     /// Serializes saved spend, so no charge is counted twice.
@@ -207,7 +207,7 @@ impl AiGateway {
             providers: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             circuits: RwLock::new(HashMap::new()),
-            pricing: RwLock::new(HashMap::new()),
+            pricing: Registry::default(),
             keys: Registry::default(),
             charges: std::sync::Mutex::default(),
             settling: tokio::sync::Mutex::default(),
@@ -238,6 +238,36 @@ impl AiGateway {
     pub fn with_durable_keys(mut self, durable: Durable) -> BrokerResult<Self> {
         self.keys = Registry::open(durable)?;
         Ok(self)
+    }
+
+    /// Restores the price catalog from `durable`. [`Self::change_price`] then saves its changes.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved prices cannot be read.
+    pub fn with_durable_prices(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.pricing = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    /// Changes the price of `model`, or removes it with `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the change cannot be saved, for example on a cluster member that is
+    /// not the leader.
+    pub async fn change_price(
+        &self,
+        model: String,
+        pricing: Option<ModelPricing>,
+    ) -> BrokerResult<()> {
+        self.pricing
+            .change(|prices| {
+                match pricing {
+                    Some(pricing) => prices.insert(model, pricing),
+                    None => prices.remove(&model),
+                };
+                Ok(())
+            })
+            .await
     }
 
     /// Configures the Token-Storm Burst Circuit Breaker thresholds at runtime.
@@ -282,31 +312,31 @@ impl AiGateway {
     }
 
     /// Snapshot of configured rates. The wildcard is the fallback tariff.
-    pub async fn prices(&self) -> HashMap<String, ModelPricing> {
-        let mut prices = self.pricing.read().await.clone();
+    pub fn prices(&self) -> HashMap<String, ModelPricing> {
+        let mut prices = self.pricing.read(Clone::clone);
         prices.entry("*".to_owned()).or_default();
         prices
     }
 
     /// Atomically install a price catalog.
-    pub async fn replace_prices(&self, prices: HashMap<String, ModelPricing>) {
-        *self.pricing.write().await = prices;
+    pub fn replace_prices(&self, prices: HashMap<String, ModelPricing>) {
+        self.pricing.replace(prices);
     }
 
-    async fn rate(&self, served: &str, requested: &str) -> ModelPricing {
-        let prices = self.pricing.read().await;
-        prices
-            .get(served)
-            .or_else(|| prices.get(requested))
-            .or_else(|| prices.get("*"))
-            .copied()
-            .unwrap_or_default()
+    fn rate(&self, served: &str, requested: &str) -> ModelPricing {
+        self.pricing.read(|prices| {
+            prices
+                .get(served)
+                .or_else(|| prices.get(requested))
+                .or_else(|| prices.get("*"))
+                .copied()
+                .unwrap_or_default()
+        })
     }
 
     /// Configures per-model pricing in USD microdollars.
-    pub async fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
-        let mut map = self.pricing.write().await;
-        map.insert(model.into(), pricing);
+    pub fn set_pricing(&self, model: impl Into<String>, pricing: ModelPricing) {
+        self.pricing.put(model.into(), pricing);
     }
 
     /// Registers a pre-call guardrail.
@@ -470,14 +500,12 @@ impl AiGateway {
     ) -> GatewayResult<ChatCompletionResponse> {
         let started = Instant::now();
         let prompt_bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
-        let estimated_reservation_micros = self
-            .estimate(
-                &req.model,
-                prompt_bytes,
-                req.max_tokens.map_or(ASSUMED_COMPLETION_TOKENS, u64::from),
-                500,
-            )
-            .await;
+        let estimated_reservation_micros = self.estimate(
+            &req.model,
+            prompt_bytes,
+            req.max_tokens.map_or(ASSUMED_COMPLETION_TOKENS, u64::from),
+            500,
+        );
 
         // 0. Token-Storm Burst Circuit Breaker (priority-lane load shedding)
         if let Err(reason) = self.storm_limiter.check_admission(ctx.priority).await {
@@ -693,7 +721,7 @@ impl AiGateway {
 
         // 5. Settle actual token/USD cost against reservation. The provider bills the call even if
         // a guardrail then withholds the answer.
-        let pricing = self.rate(&resp.model, &req.model).await;
+        let pricing = self.rate(&resp.model, &req.model);
         let cost_micros = pricing.cost_usd_micros(resp.usage);
         self.settle_reservation(
             reserved_key_hash.as_deref(),
@@ -757,7 +785,7 @@ impl AiGateway {
         req: EmbeddingRequest,
     ) -> GatewayResult<EmbeddingResponse> {
         let input_bytes = req.input.iter().map(String::len).sum();
-        let estimate = self.estimate(&req.model, input_bytes, 0, 100).await;
+        let estimate = self.estimate(&req.model, input_bytes, 0, 100);
         let reserved = self
             .authorize_and_reserve(&mut ctx, &req.model, estimate)
             .await?;
@@ -779,7 +807,6 @@ impl AiGateway {
                 Ok(resp) => {
                     let cost = self
                         .rate(&resp.model, &req.model)
-                        .await
                         .cost_usd_micros(resp.usage);
                     self.settle_reservation(reserved.as_deref(), estimate, cost)
                         .await;
@@ -802,16 +829,13 @@ impl AiGateway {
 
     /// Cost to hold back before a call, so that concurrent calls cannot pass a budget that their
     /// combined cost exceeds. Counts three bytes per prompt token.
-    async fn estimate(&self, model: &str, bytes: usize, completion: u64, at_least: u64) -> u64 {
+    fn estimate(&self, model: &str, bytes: usize, completion: u64, at_least: u64) -> u64 {
         let usage = crate::types::Usage {
             prompt_tokens: bytes as u64 / 3,
             completion_tokens: completion,
             total_tokens: 0,
         };
-        self.rate(model, model)
-            .await
-            .cost_usd_micros(usage)
-            .max(at_least)
+        self.rate(model, model).cost_usd_micros(usage).max(at_least)
     }
 
     async fn resolve_chain(&self, model: &str) -> GatewayResult<Vec<String>> {

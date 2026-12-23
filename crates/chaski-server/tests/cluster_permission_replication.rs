@@ -370,6 +370,29 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         fired.1
     );
 
+    let price = json!({ "model": "m", "pricing": { "input_per_1m_usd_micros": 7, "output_per_1m_usd_micros": 9 } });
+    let priced = change(
+        &http,
+        &servers,
+        None,
+        Method::PUT,
+        "/admin/v1/ai/pricing",
+        &price,
+    )
+    .await;
+    assert_eq!(priced.0, 200, "{}", priced.1);
+    let plan = "/admin/v1/kv/default/plan";
+    for (expected, version) in [(0, 1), (1, 2)] {
+        let body = json!({ "value": { "step": version }, "expected_version": expected });
+        let put = change(&http, &servers, None, Method::PUT, plan, &body).await;
+        assert_eq!(
+            (put.0, &put.1["version"]),
+            (200, &json!(version)),
+            "{}",
+            put.1
+        );
+    }
+
     // A budget is counted in one place.
     let at = leader(&servers).await;
     let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
@@ -400,6 +423,19 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
             && body["keys"][0]["reserved_cost_usd_micros"] == 0
     })
     .await;
+    agree(&http, &servers, "/admin/v1/ai/pricing", |body| {
+        body["m"]["input_per_1m_usd_micros"] == 7
+    })
+    .await;
+    agree(&http, &servers, plan, |body| body["value"]["step"] == 2).await;
+    // Two agents that read version 2: only the first one may write.
+    let body = json!({ "value": "x", "expected_version": 2 });
+    let first = change(&http, &servers, None, Method::PUT, plan, &body).await;
+    let second = change(&http, &servers, None, Method::PUT, plan, &body).await;
+    assert_eq!((first.0, second.0), (200, 409));
+    let gone = change(&http, &servers, None, Method::DELETE, plan, &json!({})).await;
+    assert_eq!(gone.1["deleted"], true);
+    everywhere(&http, &servers, None, plan, 404).await;
     // The next leader continues the count of runs instead of repeating run 1.
     let fired = change(&http, &servers, None, Method::POST, run, &json!({})).await;
     assert_eq!(

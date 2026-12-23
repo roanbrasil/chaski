@@ -126,10 +126,11 @@ Use a private maintainer channel for security reports. If GitHub private vulnera
 
 **Cluster.** Still experimental. Peers need CHASKI_RAFT_SHARED_SECRET, with at least 32 characters and different from the administrator token. Peer traffic is plain HTTP unless the peer URLs use HTTPS, so keep it on a private network.
 
-These survive the loss of a node: events, schemas, API keys, rules and policies, stream grants, the action ledger, schedules, pipes, outbound webhooks, webhook sources, MCP triggers, and AI gateway keys with their spend. Only the leader changes them. Other members answer 503, and the client retries on the leader.
+These survive the loss of a node: events, schemas, API keys, rules and policies, stream grants, the action ledger, schedules, pipes, outbound webhooks, webhook sources, MCP triggers, AI gateway keys with their spend, the AI price catalog, and KV entries. Only the leader changes them. Other members answer 503, and the client retries on the leader.
 
-These stay on the node that stored them: PII data keys, KV entries, objects, the knowledge graph, the durable inbox, the AI price catalog and registered MCP servers. Quorum streams cannot be forked.
+These stay on the node that stored them: PII data keys, objects, the knowledge graph, the durable inbox and registered MCP servers. Quorum streams cannot be forked.
 
 - An AI gateway key with a budget is served by the leader only, because members that count on their own would multiply the budget. A leader that fails right after a call can lose the cost of that call.
+- KV reads use the local copy, so a member that lags behind can return an older version. A write with `expected_version` is always decided on the current one. Each KV change waits for a majority, so prefer events for high rates.
 - Give every member the same `CHASKI_MASTER_KEK_B64`. Webhook signing secrets then travel and rest encrypted. Without it they are readable in the Raft log. A member with another key stops applying entries.
 - Deleting a webhook does not remove its secret from the older entries of the Raft log. Rotate a secret that leaked.

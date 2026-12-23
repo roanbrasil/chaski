@@ -61,7 +61,7 @@ pub use semantic_idempotency::{
     CorroboratingEvidence, IdempotencyEvaluation, IdempotencyOutcome, IdempotencyRecord,
     SemanticEventCandidate, SemanticIdempotencyEngine, SemanticIdempotencyStats,
 };
-pub use state::{KvEntry, KvStore, ObjectStore};
+pub use state::{KV_KIND, KvEntry, KvStore, ObjectStore, ReplicatedKv};
 pub use storm_guard::{
     CausalEventStep, EventStormGuard, StormGuardConfig, StormGuardStats, StormVerdict,
     StormViolationKind,

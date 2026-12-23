@@ -172,6 +172,16 @@ where
         }
     }
 
+    /// Replaces all records in memory only, for registries saved by other means.
+    pub fn replace(&self, records: HashMap<String, T>) {
+        *write(&self.records) = records;
+    }
+
+    /// Adds a record in memory only.
+    pub fn put(&self, id: String, record: T) {
+        write(&self.records).insert(id, record);
+    }
+
     /// Applies `change` to a copy of the records, saves it, and only then makes it visible. An
     /// acknowledged change thus survives a restart, and a failed one is not half applied.
     ///

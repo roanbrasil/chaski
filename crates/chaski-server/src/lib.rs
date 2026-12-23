@@ -60,8 +60,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_agents::{
-    AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KvStore,
-    ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
+    AgentRegistry, BudgetGuard, CosineSemanticRouter, DagOrchestrator, GatherCoordinator, KV_KIND,
+    KvStore, ObjectStore, PromptRegistry, ReplicatedKv, SagaOrchestrator, TaskManager,
+    VectorMemoryStore,
 };
 use chaski_auth::{SealedStore, SecurityManager};
 use chaski_core::actions::{ACTIONS_KIND, ActionLedger, ApprovalRules};
@@ -246,6 +247,12 @@ where
         anyhow::Ok(Arc::new(ledger.with_rules(ApprovalRules::parse(&rules)?)))
     };
     let cluster_actions = replicate.then(open_actions).transpose()?;
+    let cluster_kv = if replicate {
+        let store = KvStore::open_replicated(&config.data_dir.join("state.redb"))?;
+        Some(Arc::new(ReplicatedKv::clustered(store)))
+    } else {
+        None
+    };
     let open_control = || {
         SealedStore::open(&config.data_dir.join("control-plane.redb"))
             .map(Arc::new)
@@ -292,6 +299,11 @@ where
                     cluster_registries
                         .iter()
                         .map(|r| (REGISTRY_KIND.to_owned(), r.clone() as _)),
+                )
+                .chain(
+                    cluster_kv
+                        .iter()
+                        .map(|kv| (KV_KIND.to_owned(), kv.clone() as _)),
                 )
                 .collect(),
         )
@@ -362,16 +374,23 @@ where
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
         .await;
     let task_manager = Arc::new(TaskManager::new());
-    let kv_store = Arc::new(KvStore::open(&config.data_dir.join("state.redb"))?);
+    let kv_store = if let Some(kv) = cluster_kv {
+        kv.attach(&broker);
+        kv
+    } else {
+        let store = KvStore::open(&config.data_dir.join("state.redb"))?;
+        Arc::new(ReplicatedKv::standalone(store))
+    };
     let object_store = Arc::new(ObjectStore::open(&config.data_dir)?);
 
     let ai_gateway = build_default_ai_gateway(
         Arc::clone(&broker),
         durable("ai.virtual_keys"),
+        replicate.then(|| durable("ai.prices")),
         !security.is_enforcement_locked(),
     )
     .await?;
-    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir).await?;
+    let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir, replicate)?;
 
     let memory_store = Arc::new(VectorMemoryStore::new());
     let scheduler =
@@ -804,9 +823,14 @@ fn with_boundary(router: axum::Router, boundary: &Arc<boundary::Boundary>) -> ax
 async fn build_default_ai_gateway(
     broker: Arc<Broker>,
     keys: Durable,
+    prices: Option<Durable>,
     simulate: bool,
 ) -> anyhow::Result<Arc<AiGateway>> {
-    let ai_gateway = Arc::new(AiGateway::new(Some(broker)).with_durable_keys(keys)?);
+    let mut ai_gateway = AiGateway::new(Some(broker)).with_durable_keys(keys)?;
+    if let Some(prices) = prices {
+        ai_gateway = ai_gateway.with_durable_prices(prices)?;
+    }
+    let ai_gateway = Arc::new(ai_gateway);
     // Canned answers have no place in a protected deployment.
     if simulate {
         ai_gateway

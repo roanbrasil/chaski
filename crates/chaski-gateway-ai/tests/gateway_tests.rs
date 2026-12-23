@@ -56,8 +56,7 @@ async fn fallback_circuit_breaker_cache_guardrails_budget_and_audit_stream() {
             input_per_1m_usd_micros: 10_000_000,
             output_per_1m_usd_micros: 10_000_000,
         },
-    )
-    .await;
+    );
 
     gw.add_pre_guardrail(Arc::new(PromptInjectionGuardrail))
         .await;
