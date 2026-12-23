@@ -1,5 +1,5 @@
 # Multi-stage production Dockerfile for the single-binary Chaski event broker.
-FROM rust:1.90-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 WORKDIR /src
 COPY . .
