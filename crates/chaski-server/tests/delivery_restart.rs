@@ -198,7 +198,6 @@ async fn verify_recovery(options: &[(&str, &str)]) {
 async fn grpc_judge_enforces_signed_decisions_and_local_filter() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ed25519_compact::{KeyPair, Seed};
-    use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
     let key = KeyPair::from_seed(Seed::new([23; 32]));
     let public = STANDARD.encode(key.pk.as_ref());
@@ -252,7 +251,7 @@ async fn grpc_judge_enforces_signed_decisions_and_local_filter() {
             let contract = request["contract"].as_str().unwrap();
             assert!(!contract.contains("1234567"));
             assert!(contract.contains(description));
-            let digest = format!("{:x}", Sha256::digest(contract.as_bytes()));
+            let digest = chaski_core::sha256_hex(contract.as_bytes());
             let message = format!(
                 "chaski.schema.v1\n{}\n{digest}\n{decision}",
                 event.correlation_id

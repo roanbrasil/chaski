@@ -30,7 +30,7 @@ pub mod windows;
 
 pub use broker::{
     Broker, ConsumerGroupSummary, ControlHandler, NackOutcome, PublishOutcome, SchemaValidator,
-    StreamSummary, SubscriptionOptions, ValidatedSchema,
+    StreamSummary, SubscriptionOptions, ValidatedSchema, sha256_hex,
 };
 pub use eip::{
     CreateSplitterRequest, CreateWireTapRequest, MessageSplitterEngine, PriorityChannelStats,

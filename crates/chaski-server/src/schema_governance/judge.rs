@@ -6,7 +6,6 @@ use chaski_proto::v1::CloudEventEnvelope;
 use ed25519_compact::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{env, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -111,7 +110,7 @@ impl Judge {
                 .decision),
             Self::Events { broker, key } => {
                 let contract = input.to_string();
-                let digest = format!("{:x}", Sha256::digest(contract.as_bytes()));
+                let digest = chaski_core::sha256_hex(contract.as_bytes());
                 let payload = json!({"request_id":id,"contract":contract,"reply_stream":format!("_reply.{id}")});
                 let event = CloudEventEnvelope {
                     correlation_id: id.clone(),

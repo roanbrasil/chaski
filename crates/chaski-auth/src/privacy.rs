@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
-use aes_gcm::{AeadCore as _, Aes256Gcm, Nonce};
+use aes_gcm::aead::{Aead, Generate as _, Key, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chaski_core::now_ns;
@@ -345,7 +345,7 @@ impl PrivacyEngine {
                 let was_string = slot.is_string();
                 let plain_bytes =
                     serde_json::to_vec(slot).map_err(|e| PrivacyError::Json(e.to_string()))?;
-                let nonce = Aes256Gcm::generate_nonce(OsRng);
+                let nonce = Nonce::generate();
                 let aad = format!("{subject_id}|{field_path}");
                 let ct = cipher
                     .encrypt(
@@ -467,15 +467,13 @@ impl PrivacyEngine {
     ) -> Option<Value> {
         let dek = self.unwrap_active_dek(subject).await?;
         let nonce_raw = B64.decode(nonce_b64).ok()?;
-        if nonce_raw.len() != 12 {
-            return None;
-        }
+        let nonce: &Nonce<_> = nonce_raw.as_slice().try_into().ok()?;
         let ct_raw = B64.decode(ct_b64).ok()?;
         let cipher = Aes256Gcm::new_from_slice(&dek).ok()?;
         let aad = format!("{subject}|{field}");
         let plain = cipher
             .decrypt(
-                Nonce::from_slice(&nonce_raw),
+                nonce,
                 Payload {
                     msg: &ct_raw,
                     aad: aad.as_bytes(),
@@ -547,7 +545,7 @@ impl PrivacyEngine {
 }
 
 pub(crate) fn random_key() -> [u8; 32] {
-    Aes256Gcm::generate_key(OsRng).into()
+    Key::<Aes256Gcm>::generate().into()
 }
 
 fn parse_kek(raw: &str) -> Result<[u8; 32], PrivacyError> {
@@ -583,7 +581,7 @@ fn wrap_dek(
     subject_id: &str,
     dek: &[u8; 32],
 ) -> Result<(Vec<u8>, [u8; 12]), PrivacyError> {
-    let nonce = Aes256Gcm::generate_nonce(OsRng);
+    let nonce = Nonce::generate();
     let wrapped = Aes256Gcm::new_from_slice(kek)
         .map_err(|e| PrivacyError::Crypto(e.to_string()))?
         .encrypt(
@@ -605,7 +603,7 @@ fn unwrap_dek(
     let plain = Aes256Gcm::new_from_slice(kek)
         .map_err(|e| PrivacyError::Crypto(e.to_string()))?
         .decrypt(
-            Nonce::from_slice(&entry.wrap_nonce),
+            &entry.wrap_nonce.into(),
             Payload {
                 msg: &entry.wrapped_dek,
                 aad: subject_id.as_bytes(),

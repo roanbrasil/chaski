@@ -2047,7 +2047,9 @@ impl Broker {
     }
 }
 
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+/// SHA-256 of `data` as lowercase hexadecimal digits.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
     for b in digest {

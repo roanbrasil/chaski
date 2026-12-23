@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
-use chaski_core::{Broker, BrokerError, ControlHandler, normalize_namespace, now_ns};
+use chaski_core::{Broker, BrokerError, ControlHandler, normalize_namespace, now_ns, sha256_hex};
 use chaski_log::{LogError, LogResult};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -485,7 +485,7 @@ impl ObjectStore {
     /// # Errors
     /// Returns [`AgentError::Io`] on write failure.
     pub fn put(&self, data: &[u8]) -> AgentResult<String> {
-        let hash = format!("{:x}", Sha256::digest(data));
+        let hash = sha256_hex(data);
         let path = self.object_path(&hash)?;
         if !path.exists() {
             if let Some(parent) = path.parent() {
@@ -506,7 +506,7 @@ impl ObjectStore {
             return Err(AgentError::ObjectNotFound(hash.to_owned()));
         }
         let bytes = std::fs::read(&path)?;
-        if format!("{:x}", Sha256::digest(&bytes)) != hash {
+        if sha256_hex(&bytes) != hash {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "object digest mismatch",
