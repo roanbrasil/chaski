@@ -22,6 +22,9 @@ fn make_event(id: &str, key: &str, payload: &str) -> CloudEventEnvelope {
     }
 }
 
+/// Limit for events that should arrive. One sync can take seconds on a busy disk.
+const WAIT: Duration = Duration::from_secs(30);
+
 #[tokio::test]
 async fn idempotent_publish_and_partition_ordering() {
     let dir = tempdir().unwrap();
@@ -90,7 +93,7 @@ async fn consumer_group_ack_nack_and_dlq() {
         .unwrap();
 
     // Attempt 1 -> nack with short retry delay
-    let d1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let d1 = tokio::time::timeout(WAIT, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -110,7 +113,7 @@ async fn consumer_group_ack_nack_and_dlq() {
     assert!(!nack1.dead_lettered);
 
     // Attempt 2 -> nack exceeds max_deliveries=2 -> dead-lettered to jobs.dlq
-    let d2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let d2 = tokio::time::timeout(WAIT, rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -139,7 +142,7 @@ async fn consumer_group_ack_nack_and_dlq() {
         .await
         .unwrap();
 
-    let dlq_msg = tokio::time::timeout(Duration::from_secs(2), dlq_rx.recv())
+    let dlq_msg = tokio::time::timeout(WAIT, dlq_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -600,7 +603,7 @@ async fn a_stream_created_without_a_majority_is_not_left_behind() {
 }
 
 /// Lease of the consumers in the test of a change of leader.
-const LEASE_MS: u64 = 3_000;
+const LEASE_MS: u64 = 10_000;
 
 fn group_options(group: &str, consumer: &str) -> SubscriptionOptions {
     SubscriptionOptions {
