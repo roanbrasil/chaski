@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `1.3.x` (current `main`) | :white_check_mark: |
-| `< 1.3.0` | :x: |
+| `0.9.x` (current `main`) | :white_check_mark: |
+| `< 0.9.0` | :x: |
 
 ## Reporting a Vulnerability
 

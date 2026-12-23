@@ -17,12 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CHASKI_AUDIT_DURABILITY=required` makes each authorized publish wait until its audit entry is on disk. It is then refused with 503 if the audit log is unavailable or overloaded, and with 507 if storage is full. The restricted profile always does this.
 - MCP upstreams on private addresses need `allow_private_urls`.
 - With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
-- Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
+- Back up `security.redb` before upgrading. PII subject keys move to a new layout that earlier builds cannot read.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 - Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
-- Recreate webhooks, schedules and AI Gateway keys registered with an unreleased build of `main` after 1.3.0. They were kept in other files.
+- Recreate webhooks, schedules and AI Gateway keys registered with an earlier unreleased build of `main`. They were kept in other files.
 - A2A treats `messageId` as unique within a namespace. Repeating a message returns the task it created, and reusing the ID for different content is refused. A `taskId` must name an existing task.
-- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can write to them.
+- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can create, write or delete them.
+- A2A `SendMessage` and `message:send` answer with `{"task": …}`, and streams with `task` and `statusUpdate` items, as A2A 1.0 defines. The method names of earlier versions (`message/send`, `message/stream`) keep the old format. Update the Chaski SDKs together with the broker.
+- HTTP errors of `/a2a/v1/*` are objects with `code`, `status`, `message` and `details`, not strings.
+- MCP `server/discover` lists `supportedVersions` instead of `protocolVersions`. Notifications get 202 without a body.
+- After a rollback, earlier versions do not show tasks. They return with the next upgrade.
 
 ### Security
 - HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
@@ -53,6 +57,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed disk sync, the partition refuses writes until the broker restarts.
 - A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
+- MCP `2026-07-28` and A2A 1.0 clients built with the official SDKs can use the gateways. Before, tool calls ran but the client reported an error. Unsupported protocol versions are refused.
+- An A2A stream sends every state of the task until it ends or waits for input. It used to stop after the first.
+- An MCP call approved by a person runs, once, when the agent repeats it. Before, it asked for another approval. The agent is told about each decision.
+- An agent can finish a task as soon as it receives it. This used to be refused with 409.
+- A client that disconnects no longer leaves a task halfway, with its slot taken.
+- A task record that cannot be read no longer keeps the broker from starting.
+- Agents whose ID contains a slash, such as a SPIFFE ID, can receive tasks.
+- A task cannot start below a canceled one.
+- The Helm chart can be upgraded with `--reuse-values` from versions without `metaCacheMib` and `startupProbe`.
 - A task that ends frees its agent's slot and sends one final A2A event, whether it completes, fails, is refused, is canceled or misses its deadline.
 - Canceling a task cancels the tasks below it first. If the broker dies halfway, the task stays open and can be canceled again.
 

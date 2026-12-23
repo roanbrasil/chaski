@@ -99,7 +99,7 @@ Consulte também os [benchmarks de armazenamento e contexto](../benchmarks/laten
 
 ## Imagens de prévia
 
-A tag pública `1.3.0` consultada incluía apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.
+Uma tag de versão pode incluir apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.
 
 ```sh
 export CHASKI_IMAGE="ghcr.io/roanbrasil/chaski:preview-${SHA:?defina o SHA da execução aprovada}"

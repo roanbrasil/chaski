@@ -61,8 +61,10 @@ spec:
             {{- end }}
             - name: CHASKI_VERSION
               value: {{ .Values.version | quote }}
+            {{- with .Values.metaCacheMib }}
             - name: CHASKI_META_CACHE_MIB
-              value: {{ .Values.metaCacheMib | quote }}
+              value: {{ . | quote }}
+            {{- end }}
           args: ["server", "--data-dir", "/var/lib/chaski", "--grpc-addr", "0.0.0.0:{{ .Values.service.grpcPort }}", "--http-addr", "0.0.0.0:{{ .Values.service.httpPort }}"]
           ports:
             - name: grpc
@@ -76,7 +78,7 @@ spec:
               path: /healthz
               port: http
             periodSeconds: 5
-            failureThreshold: {{ .Values.startupProbe.failureThreshold }}
+            failureThreshold: {{ (.Values.startupProbe).failureThreshold | default 120 }}
           livenessProbe:
             httpGet:
               path: /healthz
