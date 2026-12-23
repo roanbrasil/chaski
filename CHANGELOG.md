@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
+- A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
 - With `sync_on_publish`, an event needs one disk sync instead of two, and consecutive syncs are faster because the space is written ahead. Versions before this one treat that space as a damaged end after a crash, and cut it off.
@@ -70,13 +71,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Replicated schema registry.** In quorum mode every registry write (register, delete version/subject, compatibility config, metadata) is a Raft entry applied in order on every member, so a new leader holds the same schemas, IDs and compatibility history. A refused schema is answered as a client error; only a storage failure faults a node. A follower or a leader without a majority answers HTTP 503 (`error_code` 50003).
 
+- **Replicated permissions.** In a cluster, API keys, ACL rules, stream grants, enforcement, egress, guardrail, sandbox, provenance and audit policies are Raft entries. A change made on one member holds on all of them and after a change of leader. Two simultaneous changes cannot overwrite each other. Members other than the leader answer 503 to a change.
+- **Votes before an action.** `CHASKI_ACTION_APPROVALS='payments.*=2'` makes the action ledger wait until others approve. One vote against rejects. New route `/admin/v1/actions/{ns}/{action_id}/vote` and MCP tool `chaski_action_vote`.
+- The action ledger is replicated in a cluster.
+
 ### Changed
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- Permissions and audit-writer state; snapshots are not transferable between nodes.
+- PII data keys, webhooks, schedules, pipes and AI gateway keys stay on the node that created them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 

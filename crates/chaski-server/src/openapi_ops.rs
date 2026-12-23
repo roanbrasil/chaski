@@ -494,6 +494,13 @@ pub(crate) const OPERATIONS: &[(&str, &str, &str, &str, &str)] = &[
         "200",
     ),
     (
+        "/admin/v1/actions/{ns}/{action_id}/vote",
+        "post",
+        "Agents, Tasks & HITL",
+        "Vote on an action that waits for approval",
+        "200",
+    ),
+    (
         "/admin/v1/actions/{ns}/{action_id}/resolve",
         "post",
         "Agents, Tasks & HITL",

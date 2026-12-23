@@ -64,7 +64,7 @@ use chaski_agents::{
     ObjectStore, PromptRegistry, SagaOrchestrator, TaskManager, VectorMemoryStore,
 };
 use chaski_auth::{SealedStore, SecurityManager};
-use chaski_core::actions::ActionLedger;
+use chaski_core::actions::{ACTIONS_KIND, ActionLedger, ApprovalRules};
 use chaski_core::{
     Broker, CoalescingWindowEngine, Durable, DurableInbox, EventPipeEngine, EventScheduler,
     MessageSplitterEngine, PriorityQueueEngine, ReflectionGuard, WireTapEngine, now_ns,
@@ -239,6 +239,12 @@ where
     } else {
         None
     };
+    let open_actions = || {
+        let rules = std::env::var("CHASKI_ACTION_APPROVALS").unwrap_or_default();
+        let ledger = ActionLedger::open(&config.data_dir.join("actions.redb"))?;
+        anyhow::Ok(Arc::new(ledger.with_rules(ApprovalRules::parse(&rules)?)))
+    };
+    let cluster_actions = replicate.then(open_actions).transpose()?;
     let (broker, replicated) = if replicate {
         anyhow::ensure!(
             metadata.is_none() && !cluster.peers.contains_key(&cluster.node_id),
@@ -265,6 +271,11 @@ where
                     cluster_grants
                         .iter()
                         .map(|s| (stream_access::KIND.to_owned(), s.clone() as _)),
+                )
+                .chain(
+                    cluster_actions
+                        .iter()
+                        .map(|a| (ACTIONS_KIND.to_owned(), a.clone() as _)),
                 )
                 .collect(),
         )
@@ -350,7 +361,12 @@ where
     let _ = sagas.rebuild_from_log("default").await;
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
-    let actions = Arc::new(ActionLedger::open(&config.data_dir.join("actions.redb"))?);
+    let actions = if let Some(actions) = cluster_actions {
+        actions.attach(&broker);
+        actions
+    } else {
+        open_actions()?
+    };
     let mcp_gateway = Arc::new(
         McpGateway::new(
             Arc::clone(&broker),

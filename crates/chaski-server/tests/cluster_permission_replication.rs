@@ -199,6 +199,17 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
         everywhere(&http, &servers, token.as_str(), keys, 403).await;
     }
 
+    // An action that was handed out before the failover is not handed out again after it.
+    let actions = "/admin/v1/actions/red";
+    let refund =
+        json!({ "action_id": "refund-1", "tool": "payments.refund", "lease_seconds": 600 });
+    let token = one.1["token"].as_str();
+    let begun = change(&http, &servers, token, Method::POST, actions, &refund).await;
+    assert_eq!(begun.1["decision"], "execute", "{}", begun.1);
+    let guarded = json!({ "action_id": "refund-2", "tool": "payments.refund", "approvals": 1 });
+    let asked = change(&http, &servers, token, Method::POST, actions, &guarded).await;
+    assert_eq!(asked.1["decision"], "await_votes", "{}", asked.1);
+
     // A revocation survives the loss of the leader that accepted it.
     let (status, _) = change(
         &http,
@@ -217,6 +228,17 @@ async fn permissions_hold_on_every_member_and_after_a_change_of_leader() {
     everywhere(&http, &servers, Some(&agent), keys, 401).await;
     everywhere(&http, &servers, one.1["token"].as_str(), keys, 403).await;
     everywhere(&http, &servers, None, keys, 401).await;
+    let voter = two.1["token"].as_str();
+    let again = change(&http, &servers, voter, Method::POST, actions, &refund).await;
+    assert_eq!(again.1["decision"], "wait", "{}", again.1);
+    let vote = format!("{actions}/refund-2/vote");
+    let approve = json!({ "approve": true });
+    let own = change(&http, &servers, token, Method::POST, &vote, &approve).await;
+    assert_eq!(own.0, 409);
+    let voted = change(&http, &servers, voter, Method::POST, &vote, &approve).await;
+    assert_eq!(voted.1["status"], "approved", "{}", voted.1);
+    let run = change(&http, &servers, token, Method::POST, actions, &guarded).await;
+    assert_eq!(run.1["decision"], "execute", "{}", run.1);
     let (status, body) = change(
         &http,
         &servers,

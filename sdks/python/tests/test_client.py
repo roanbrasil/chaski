@@ -165,6 +165,7 @@ class TestPythonSdkParity(unittest.TestCase):
         client = ChaskiClient(f"http://127.0.0.1:{srv.server_address[1]}")
         client.begin_action("refund/1", "payments.refund", {"order": 1})
         client.finish_action("refund/1", "t", happened=True, result={"id": 9})
+        client.vote_action("refund/1", approve=True)
         client.resolve_action("refund/1", happened=False)
         client.fork_stream("orders", "try-1", ttl_seconds=60)
         client.promote_fork("try-1")
@@ -176,6 +177,7 @@ class TestPythonSdkParity(unittest.TestCase):
             [
                 "/admin/v1/actions/default",
                 "/admin/v1/actions/default/refund%2F1/finish",
+                "/admin/v1/actions/default/refund%2F1/vote",
                 "/admin/v1/actions/default/refund%2F1/resolve",
                 "/admin/v1/streams/default/orders/forks",
                 "/admin/v1/streams/default/try-1/promote",

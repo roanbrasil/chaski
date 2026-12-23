@@ -1,7 +1,7 @@
 //! Ledger of external actions: `/admin/v1/actions/{ns}` and `/admin/v1/actions/{ns}/{action_id}`.
 //!
 //! Permissions are those of publishing to the stream `_actions`, with the tool name as the event
-//! type, or `action.resolved` to settle an uncertain action. Reading needs its history.
+//! type, `action.vote` to vote, or `action.resolved` to settle an uncertain action. Reading needs its history.
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chaski_core::actions::{
     ACTIONS_RESOURCE, ActionError, ActionLedger, ActionRecord, ActionStatus, BeginAction, Begun,
-    RESOLVED_EVENT,
+    RESOLVED_EVENT, VOTE_EVENT,
 };
 use chaski_core::normalize_namespace;
 use serde::Deserialize;
@@ -29,6 +29,7 @@ pub(crate) fn router(ledger: Arc<ActionLedger>) -> Router {
         .route("/admin/v1/actions/{ns}/{action_id}", get(read))
         .route("/admin/v1/actions/{ns}/{action_id}/finish", post(finish))
         .route("/admin/v1/actions/{ns}/{action_id}/resolve", post(resolve))
+        .route("/admin/v1/actions/{ns}/{action_id}/vote", post(vote))
         .with_state(ledger)
 }
 
@@ -47,13 +48,7 @@ async fn may_read(caller: &Caller, ns: &str) -> Result<(), Response> {
         .map_err(|e| auth_error_response(&e))
 }
 
-/// Runs a synced ledger operation off the async threads.
-async fn run<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, ActionError> + Send + 'static,
-) -> Result<T, Response> {
-    let done = tokio::task::spawn_blocking(work)
-        .await
-        .unwrap_or_else(|e| Err(ActionError::Storage(e.to_string())));
+fn answer<T>(done: Result<T, ActionError>) -> Result<T, Response> {
     done.map_err(|error| {
         let status = match error {
             ActionError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -65,6 +60,14 @@ async fn run<T: Send + 'static>(
     })
 }
 
+/// Reads the ledger off the async threads.
+async fn run<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ActionError> + Send + 'static,
+) -> Result<T, Response> {
+    let done = tokio::task::spawn_blocking(work).await;
+    answer(done.unwrap_or_else(|e| Err(ActionError::Storage(e.to_string()))))
+}
+
 async fn begin(
     Extension(caller): Extension<Caller>,
     State(ledger): Ledger,
@@ -74,9 +77,7 @@ async fn begin(
     let ns = normalize_namespace(&ns);
     may_write(&caller, &ns, &body.tool).await?;
     let executor = caller.principal().subject;
-    run(move || ledger.begin(&ns, &executor, &body))
-        .await
-        .map(Json)
+    answer(ledger.begin(&ns, &executor, &body).await).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -99,9 +100,8 @@ async fn finish(
     caller
         .check_publish(&ns, ACTIONS_RESOURCE)
         .map_err(|e| auth_error_response(&e))?;
-    run(move || ledger.finish(&ns, &id, &body.token, body.happened, body.result))
-        .await
-        .map(Json)
+    let done = ledger.finish(&ns, &id, &body.token, body.happened, body.result);
+    answer(done.await).map(Json)
 }
 
 #[derive(Deserialize)]
@@ -121,9 +121,29 @@ async fn resolve(
     let ns = normalize_namespace(&ns);
     may_write(&caller, &ns, RESOLVED_EVENT).await?;
     let resolver = caller.principal().subject;
-    run(move || ledger.resolve(&ns, &id, &resolver, body.happened, body.result))
-        .await
-        .map(Json)
+    let done = ledger.resolve(&ns, &id, &resolver, body.happened, body.result);
+    answer(done.await).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoteBody {
+    approve: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn vote(
+    Extension(caller): Extension<Caller>,
+    State(ledger): Ledger,
+    Path((ns, id)): Path<(String, String)>,
+    Json(body): Json<VoteBody>,
+) -> Result<Json<ActionRecord>, Response> {
+    let ns = normalize_namespace(&ns);
+    may_write(&caller, &ns, VOTE_EVENT).await?;
+    let voter = caller.principal().subject;
+    let done = ledger.vote(&ns, &id, &voter, body.approve, &body.reason);
+    answer(done.await).map(Json)
 }
 
 async fn read(

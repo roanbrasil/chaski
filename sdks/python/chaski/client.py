@@ -140,6 +140,7 @@ class ChaskiClient:
         *,
         lease_seconds: int = 60,
         idempotent: bool = False,
+        approvals: int = 0,
     ) -> dict[str, Any]:
         """Ask before an action with external effects. Run it only if "decision" is "execute"."""
         ns = urllib.parse.quote(self.namespace, safe="")
@@ -152,6 +153,7 @@ class ChaskiClient:
                 "arguments": arguments,
                 "lease_seconds": lease_seconds,
                 "idempotent": idempotent,
+                "approvals": approvals,
             },
         )
 
@@ -163,6 +165,15 @@ class ChaskiClient:
         action = urllib.parse.quote(action_id, safe="")
         body = {"token": token, "happened": happened, "result": result}
         return self._request("POST", f"/admin/v1/actions/{ns}/{action}/finish", body)
+
+    def vote_action(
+        self, action_id: str, *, approve: bool, reason: str = ""
+    ) -> dict[str, Any]:
+        """Vote on an action that waits for approval. One vote against it rejects it."""
+        ns = urllib.parse.quote(self.namespace, safe="")
+        action = urllib.parse.quote(action_id, safe="")
+        body = {"approve": approve, "reason": reason}
+        return self._request("POST", f"/admin/v1/actions/{ns}/{action}/vote", body)
 
     def resolve_action(
         self, action_id: str, *, happened: bool, result: Any = None
