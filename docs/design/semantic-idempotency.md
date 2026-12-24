@@ -26,6 +26,12 @@ For each inbound `SemanticEventCandidate`, the engine correlates `(namespace, en
 
 Events arriving outside `temporal_window_secs` (or with a distinct semantic effect) are treated as legitimate new occurrences (`processed_new`).
 
+## Changing the embedding model
+
+Declare the model and its revision in `embedding_model`, for example `bge-m3@2`. Vectors of different models are never compared, because a guarded publish that takes another event for a duplicate does not store it. Across models, two events match only by `event_id` or by `canonical_effect`, so send `canonical_effect` during a migration to keep finding duplicates.
+
+A declared model is not compared with an undeclared one. Requests that declare no model are still compared with each other. `embedding_model_rejections` in the statistics counts the refused comparisons.
+
 ## HTTP API (`/v1/events/idempotency/*`)
 
 All endpoints are fail-closed under `SecurityManager` when `enforce_mode` is enabled (`401 Unauthorized` without valid auth).
@@ -34,4 +40,4 @@ All endpoints are fail-closed under `SecurityManager` when `enforce_mode` is ena
 |---|---|
 | `POST /v1/events/idempotency/evaluate` | Evaluate an inbound `SemanticEventCandidate` and return an `IdempotencyEvaluation`. |
 | `GET /v1/events/idempotency/records?namespace=...` | List canonical `IdempotencyRecord`s and their attached `corroborating_events`. |
-| `GET /v1/events/idempotency/stats` | Retrieve `SemanticIdempotencyStats` (`total_evaluated`, `processed_new`, `exact_duplicates`, `semantic_duplicates`, `independent_corroborations`, `tokens_saved`). |
+| `GET /v1/events/idempotency/stats` | Retrieve `SemanticIdempotencyStats` (`total_evaluated`, `processed_new`, `exact_duplicates`, `semantic_duplicates`, `independent_corroborations`, `tokens_saved`, `embedding_model_rejections`). |
