@@ -1,0 +1,60 @@
+[package]
+name = "chaski"
+description = "Umbrella crate for CHASKI — single-binary Rust Agentic Event Broker, Hybrid Vector/GraphRAG DB (ChaskiDB), MCP/A2A/AI Gateways, and Zero-Trust Governance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://chaski.daath.ai/"
+documentation = "https://docs.rs/chaski"
+authors.workspace = true
+readme = "README.md"
+keywords = ["agent", "event-broker", "mcp", "rag", "kafka"]
+categories = ["network-programming", "asynchronous", "database"]
+include = ["src/**", "Cargo.toml", "README.md"]
+
+[features]
+default = ["client"]
+proto = ["dep:chaski-proto"]
+log = ["dep:chaski-log"]
+core = ["dep:chaski-core"]
+schema = ["dep:chaski-schema"]
+agents = ["dep:chaski-agents"]
+auth = ["dep:chaski-auth"]
+db = ["dep:chaski-db"]
+gateway-ai = ["dep:chaski-gateway-ai"]
+gateway-a2a = ["dep:chaski-gateway-a2a"]
+gateway-mcp = ["dep:chaski-gateway-mcp"]
+gateways = ["gateway-ai", "gateway-a2a", "gateway-mcp"]
+server = ["dep:chaski-server"]
+client = ["dep:chaski-client"]
+full = [
+    "proto",
+    "log",
+    "core",
+    "schema",
+    "agents",
+    "auth",
+    "db",
+    "gateways",
+    "server",
+    "client",
+]
+
+[dependencies]
+chaski-proto = { workspace = true, optional = true }
+chaski-log = { workspace = true, optional = true }
+chaski-core = { workspace = true, optional = true }
+chaski-schema = { workspace = true, optional = true }
+chaski-agents = { workspace = true, optional = true }
+chaski-auth = { workspace = true, optional = true }
+chaski-db = { workspace = true, optional = true }
+chaski-gateway-ai = { workspace = true, optional = true }
+chaski-gateway-a2a = { workspace = true, optional = true }
+chaski-gateway-mcp = { workspace = true, optional = true }
+chaski-server = { workspace = true, optional = true }
+chaski-client = { workspace = true, optional = true }
+
+[lints]
+workspace = true
