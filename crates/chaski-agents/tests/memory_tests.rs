@@ -156,10 +156,13 @@ async fn saved_memories_return_and_a_failed_change_has_no_effect() {
 }
 
 #[tokio::test]
-async fn an_id_belongs_to_one_namespace_while_its_entry_lives() {
+async fn an_id_belongs_to_one_agent_and_namespace_while_its_entry_lives() {
     let store = VectorMemoryStore::new();
     store.upsert(memory("m", "a", "one", None)).await.unwrap();
     assert!(store.upsert(memory("m", "b", "two", None)).await.is_err());
+    let mut other_agent = memory("m", "a", "two", None);
+    other_agent.agent_id = "other".to_owned();
+    assert!(store.upsert(other_agent).await.is_err());
     assert_eq!(store.get("m").unwrap().content, "one");
     store
         .upsert(memory("m", "a", "one", Some(1)))
