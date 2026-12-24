@@ -77,7 +77,8 @@ jobs:
       - name: Upload release assets
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          generate_release_notes: true
+          # Notes written by hand on the release page must survive this upload.
+          generate_release_notes: false
           files: |
             dist/*.tar.gz
             dist/*.sha256
