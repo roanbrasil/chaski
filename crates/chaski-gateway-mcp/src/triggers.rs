@@ -4,13 +4,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chaski_auth::outbound_client;
+use chaski_auth::{constant_time_eq, hmac_sha256_hex, outbound_client};
 use chaski_core::{Broker, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
@@ -172,49 +171,7 @@ pub fn verify_webhook_signature(secret: &str, signature_header: &str, body: &[u8
 }
 
 fn compute_webhook_hmac(key: &[u8], timestamp_secs: u64, body: &[u8]) -> String {
-    const BLOCK: usize = 64;
-    let mut k_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut i_pad = [0x36u8; BLOCK];
-    let mut o_pad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        i_pad[i] ^= k_block[i];
-        o_pad[i] ^= k_block[i];
-    }
-    let ts_prefix = format!("{timestamp_secs}.");
-    let mut inner = Sha256::new();
-    inner.update(i_pad);
-    inner.update(ts_prefix.as_bytes());
-    inner.update(body);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    let mac = outer.finalize();
-
-    let mut hex = String::with_capacity(64);
-    for b in mac {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    hmac_sha256_hex(key, &[timestamp_secs.to_string().as_bytes(), b".", body])
 }
 
 /// Polls events from `broker` starting at `params.cursor` with optional wildcard filtering

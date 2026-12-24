@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chaski_log::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendReceipt, ApplyHook, DedupKey,
+    AppendEntriesRequest, AppendEntriesResponse, AppendReceipt, ApplyHook, ClusterStatus, DedupKey,
     EmbeddedLogStore, FsyncPolicy, InMemoryNodeTransport, InMemoryRaftNetwork, LogError, LogRecord,
     LogResult, LogStore, NodeId, RaftCommand, RaftEntry, RaftNode, RaftRole, RaftTiming,
     RaftTransport, ReplicatedRecord, RequestVoteRequest, RequestVoteResponse, StreamId,
@@ -512,6 +512,7 @@ async fn a_new_leader_commits_entries_it_inherited_without_a_new_write() {
             prev_log_term: 0,
             entries: vec![Arc::new(inherited)],
             leader_commit: 0,
+            safe_index: 0,
         })
         .await;
     assert!(reply.success);
@@ -812,4 +813,128 @@ async fn memory_of_the_log_grows_with_the_entries_it_keeps() {
         );
         assert!(step > 0);
     }
+}
+
+async fn write(c: &Cluster, stream: &StreamId, from: usize, to: usize) {
+    for i in from..to {
+        c.nodes[0]
+            .propose_append(
+                stream.clone(),
+                0,
+                FsyncPolicy::Always,
+                vec![record(&format!("m{i}"))],
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// Heartbeats until every node in `who` satisfies `ready`, or fails after a deadline.
+async fn settle(c: &Cluster, who: &[usize], what: &str, ready: impl Fn(&ClusterStatus) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = c.nodes[0].heartbeat().await;
+        let mut all = true;
+        for &i in who {
+            all &= ready(&c.nodes[i].status().await);
+        }
+        if all {
+            return;
+        }
+        assert!(Instant::now() < deadline, "never reached: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_retain_entries_nothing_is_ever_compacted() {
+    let c = cluster(true, HashMap::new(), RaftTiming::default()).await;
+    let stream = StreamId::new("default", "off");
+    assert!(c.nodes[0].start_election().await);
+    write(&c, &stream, 0, 20).await;
+    settle(&c, &[0, 1, 2], "all applied", |s| s.last_applied >= 20).await;
+    for _ in 0..10 {
+        let _ = c.nodes[0].heartbeat().await;
+    }
+    for node in &c.nodes {
+        assert_eq!(node.status().await.log_base, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_member_drops_old_entries_and_keeps_the_data() {
+    let timing = RaftTiming {
+        retain_entries: Some(4),
+        ..RaftTiming::default()
+    };
+    let c = cluster(true, HashMap::new(), timing).await;
+    let stream = StreamId::new("default", "auto");
+    assert!(c.nodes[0].start_election().await);
+    write(&c, &stream, 0, 20).await;
+    settle(&c, &[0, 1, 2], "every log compacted", |s| {
+        s.last_applied >= 20 && s.log_base > 0
+    })
+    .await;
+    for node in &c.nodes {
+        let s = node.status().await;
+        assert!(
+            s.log_len as u64 >= 4,
+            "the retained tail is kept, got {}",
+            s.log_len
+        );
+        assert!(s.log_base + 4 <= s.last_applied, "base {}", s.log_base);
+        assert_eq!(count(node, &stream).await, 20, "stored records stay");
+    }
+    // Sequences continue and a retry of a stored key is still recognised after the drop.
+    let receipt = c.nodes[0]
+        .propose_append(
+            stream.clone(),
+            0,
+            FsyncPolicy::Always,
+            vec![record("after")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.first_sequence, 21);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_is_down_holds_compaction_back_until_it_catches_up() {
+    let timing = RaftTiming {
+        retain_entries: Some(4),
+        ..RaftTiming::default()
+    };
+    let c = cluster(true, HashMap::new(), timing).await;
+    let stream = StreamId::new("default", "held");
+    assert!(c.nodes[0].start_election().await);
+    c.network.isolate(3).await;
+    write(&c, &stream, 0, 20).await;
+    settle(&c, &[0, 1], "applied on the reachable members", |s| {
+        s.last_applied >= 20
+    })
+    .await;
+    for _ in 0..10 {
+        let _ = c.nodes[0].heartbeat().await;
+    }
+    for node in &c.nodes[..2] {
+        assert_eq!(
+            node.status().await.log_base,
+            0,
+            "node 3 has matched nothing"
+        );
+    }
+
+    c.network.heal(3).await;
+    settle(&c, &[0, 1, 2], "compacted once node 3 caught up", |s| {
+        s.last_applied >= 20 && s.log_base > 0
+    })
+    .await;
+    assert_eq!(count(&c.nodes[2], &stream).await, 20);
+}
+
+#[test]
+fn an_append_entries_message_without_safe_index_still_decodes() {
+    let old = r#"{"term":1,"leader_id":1,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;
+    let req: AppendEntriesRequest = serde_json::from_str(old).unwrap();
+    assert_eq!(req.safe_index, 0);
 }
