@@ -208,6 +208,7 @@ async fn guarded_publish(
             entity_id: entity_id.clone(),
             canonical_effect: req.canonical_effect.clone(),
             intent_embedding: req.intent_embedding.clone(),
+            embedding_model: req.embedding_model.clone(),
             occurred_at_secs: now_secs,
             decision_payload: req.decision_payload.clone(),
             estimated_tokens_saved: req.estimated_tokens_saved,

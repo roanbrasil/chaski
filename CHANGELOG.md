@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Linux archives run on systems with glibc 2.35 or later, such as Ubuntu 22.04. Those of 0.10.0 need glibc 2.38. The container image was not affected.
 - `chaski server` accepts `--init-split-storage` and `--migrate-split-storage <OLD_DATA_DIR>`. Only `chaski-server`, which is not in the archives or the image, had them.
 - The release workflow keeps notes written by hand.
+- Semantic deduplication (`/v1/events/guarded-publish`, `/v1/events/idempotency/*`) compared vectors of different embedding models, so a guarded publish could take a new event for a duplicate and not store it. Vectors are now compared only when their `embedding_model` is the same. Requests that leave it out are still compared with each other, so declare it before changing models.
 
 ## [0.10.0] - 2026-12-23 (Pre-GA)
 
