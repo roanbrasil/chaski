@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-23 (Pre-GA)
+
+> This version changes defaults, permissions and API formats. Read the upgrade notes first.
+
 ### Upgrade notes
 - A broker without an administrator credential now listens on loopback only. Set `CHASKI_STREAM_ADMIN_TOKEN_FILE`, or `CHASKI_ALLOW_INSECURE_LISTEN=true` on an isolated network.
 - `x-client-cert-subject` counts only together with `CHASKI_MTLS_PROXY_SECRET`.
@@ -36,9 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every external event passes the same authorization, guardrail, provenance and PII checks, whichever protocol carries it.
 - API keys, policies, enforcement and the audit chain survive restarts. Audit verification covers the whole chain.
 - Tool sandbox policies apply to the authenticated agent. MCP and A2A callers stay inside their namespaces.
-- Outbound requests check the address after DNS resolution. The egress firewall reads URLs with the parser of the HTTP client, which closes a bypass with a backslash.
+- Outbound requests check the address after DNS resolution. The egress firewall reads URLs with the parser of the HTTP client.
 - PII subject IDs are limited to 256 bytes, and a new subject no longer rewrites the keys of all others.
-- An AI Gateway key could skip its budget, model list and namespace with extra spaces in the `Authorization` header.
+- An AI Gateway key is always held to its budget, model list and namespace.
 - AI calls reserve budget for the prompt and `max_tokens`, and are charged even if a guardrail withholds the answer or the client disconnects.
 - History reads stay within 8 MiB on streams with many partitions. Finished tasks are forgotten once 20,000 tasks are in memory.
 - Raft peer RPCs need a shared secret outside an open loopback cluster.
@@ -47,6 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The semantic cache, storm guard and semantic idempotency routes are limited to the caller's namespaces. Drift contracts, counters and decision logs need an administrator.
 - An agent key can report progress on the tasks assigned to that agent, and on no others. Before, only a global administrator could.
 - A task that waits for an approval continues only through the decision, not through a direct transition.
+- Outbox batches are limited to 10,000 events.
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
@@ -85,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
 - [Tasks](docs/guides/tasks.md) are delivered to the assigned agent on a stream, can be refused after they started, and survive restarts together with their approvals.
 - The web console has a sign-in page.
+- Events returned by stream queries and by the MCP tool `chaski_query_stream` carry the `schema_id` they were written with.
+- A guarded publish invalidates the semantic cache entries that depend on the changed data. `/v1/ai/cache/feedback` adjusts the similarity threshold.
 - Experimental cluster settings from the environment: `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS`, `CHASKI_CLUSTER_QUORUM`.
 - Index files of the active segment stay open between writes, and `CHASKI_COMMIT_LINGER_US` also applies to append lanes.
 - `/openapi.json` declares authentication and now covers every public route, including API keys, policies and schemas. Two `/contracts` operations that never existed are gone.
@@ -109,12 +116,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tools/check_power_loss.py` cuts the power of a virtual machine and checks that confirmed synced events survive.
 
 ### Changed
+- aes-gcm 0.11, sha2 0.11, Vite 8 and TypeScript 7. Data sealed by earlier versions stays readable.
+- `ClusterStatus` reports `log_base`. The Raft log can drop applied entries, but nothing does so automatically yet.
 - `Broker::reset_cursor` is now `async`.
 - A follower, or a leader without a majority, answers HTTP 503 / gRPC `Unavailable` instead of 500.
 - Deleting a stream is refused on a clustered broker; delayed messages are unsupported in quorum mode.
 
 ### Not yet replicated
-- PII data keys, objects, the knowledge graph, the durable inbox and registered MCP servers stay on the node that stored them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
+- PII data keys, agent memory, objects, the knowledge graph, the durable inbox and registered MCP servers stay on the node that stored them; snapshots are not transferable between nodes. The Raft log would keep a copy of a PII key that crypto-shredding must destroy.
 
 ## [0.9.0] - 2026-12-22 (Pre-GA Consolidation)
 
