@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-23 (Pre-GA)
+
 ### Fixed
 - The Linux archives run on systems with glibc 2.35 or later, such as Ubuntu 22.04. Those of 0.10.0 need glibc 2.38. The container image was not affected.
 - `chaski server` accepts `--init-split-storage` and `--migrate-split-storage <OLD_DATA_DIR>`. Only `chaski-server`, which is not in the archives or the image, had them.
