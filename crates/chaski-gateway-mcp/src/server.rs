@@ -1262,6 +1262,25 @@ impl McpGateway {
         Ok(ToolCallResult::ok_json(json!({ "streams": items })))
     }
 
+    /// The only agent whose memories the caller may use, or `None` if it may use all of them.
+    /// Administrators may, and so may everyone on a broker without enforcement.
+    fn memory_owner<'a>(
+        &self,
+        ctx: &'a RequestContext,
+        claimed: Option<&str>,
+    ) -> McpResult<Option<&'a str>> {
+        if self.enforcing().is_none() || proven(ctx)?.has_role("admin") {
+            return Ok(None);
+        }
+        if claimed.is_some_and(|agent| !agent.is_empty() && agent != ctx.agent_id) {
+            return Err(McpError::Forbidden(format!(
+                "agent '{}' can use only its own memories",
+                ctx.agent_id
+            )));
+        }
+        Ok(Some(&ctx.agent_id))
+    }
+
     async fn tool_memory_upsert(
         &self,
         ctx: &RequestContext,
@@ -1283,6 +1302,7 @@ impl McpGateway {
             return Err(McpError::InvalidParams("missing 'content'".to_owned()));
         }
         self.authorize_agents(ctx, &req.namespace).await?;
+        self.memory_owner(ctx, Some(&req.agent_id))?;
         let entry = self.memory_store.upsert(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(entry)?))
     }
@@ -1298,6 +1318,9 @@ impl McpGateway {
             query.namespace = normalize_namespace(&ctx.namespace);
         }
         self.authorize_agents(ctx, &query.namespace).await?;
+        if let Some(owner) = self.memory_owner(ctx, query.agent_id.as_deref())? {
+            query.agent_id = Some(owner.to_owned());
+        }
         let hits = self.memory_store.search(&query, now_ns());
         Ok(ToolCallResult::ok_json(json!({
             "query": query.query,
