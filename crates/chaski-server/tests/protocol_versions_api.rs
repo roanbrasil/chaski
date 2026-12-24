@@ -9,7 +9,7 @@ use chaski_gateway_mcp::{
     HEADER_MISMATCH, SUPPORTED_PROTOCOL_VERSIONS, UNSUPPORTED_PROTOCOL_VERSION,
 };
 use chaski_server::{RunningServer, ServerConfig, spawn_server};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::sync::oneshot;
@@ -192,6 +192,29 @@ async fn a2a_speaks_exactly_the_documented_versions() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {version}: {body}");
             assert!(body.to_string().contains("VERSION_NOT_SUPPORTED"), "{body}");
         }
+    }
+    // Every other REST route checks the version too, before it looks for the task.
+    for (method, path) in [
+        (Method::GET, "tasks"),
+        (Method::GET, "tasks/none"),
+        (Method::GET, "tasks/none:subscribe"),
+        (Method::POST, "tasks/none:cancel"),
+        (Method::GET, "tasks/none/pushNotificationConfig"),
+        (Method::POST, "tasks/none/pushNotificationConfig"),
+    ] {
+        let url = format!("{base}/a2a/v1/{path}");
+        let request = Client::new()
+            .request(method, url)
+            .header("A2A-Version", "9.9");
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let body = response.text().await.unwrap();
+        assert!(body.contains("VERSION_NOT_SUPPORTED"), "{path}: {body}");
+    }
+    for version in &versions {
+        let request = Client::new().get(format!("{base}/a2a/v1/tasks"));
+        let response = request.header("A2A-Version", version).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{version}");
     }
     let tasks: Value = reqwest::get(format!("{base}/a2a/v1/tasks"))
         .await

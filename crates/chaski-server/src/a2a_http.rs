@@ -7,9 +7,9 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::from_fn;
+use axum::middleware::{Next, from_fn};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -103,9 +103,7 @@ async fn prepare_message(
 pub fn build_a2a_router(gateway: Arc<A2aGateway>, security: Arc<SecurityManager>) -> Router {
     let state = A2aState { gateway, security };
 
-    Router::new()
-        .route("/.well-known/agent-card.json", get(get_agent_card))
-        .route("/a2a", post(handle_rpc))
+    let rest = Router::new()
         .route("/a2a/v1/message:send", post(rest_send_message))
         .route("/a2a/v1/message:stream", post(rest_stream_message))
         .route("/a2a/v1/tasks", get(rest_list_tasks))
@@ -117,6 +115,12 @@ pub fn build_a2a_router(gateway: Arc<A2aGateway>, security: Arc<SecurityManager>
             "/a2a/v1/tasks/{id}/pushNotificationConfig",
             get(rest_get_push_config).post(rest_set_push_config),
         )
+        .route_layer(from_fn(require_version));
+
+    Router::new()
+        .route("/.well-known/agent-card.json", get(get_agent_card))
+        .route("/a2a", post(handle_rpc))
+        .merge(rest)
         .route(
             "/admin/v1/a2a/remotes",
             get(list_remotes).post(register_remote),
@@ -186,6 +190,13 @@ fn check_version(headers: &HeaderMap) -> Result<(), A2aError> {
             "{}, use 1.0 or 0.3",
             version.unwrap_or("unreadable")
         ))),
+    }
+}
+
+async fn require_version(request: Request, next: Next) -> Response {
+    match check_version(request.headers()) {
+        Ok(()) => next.run(request).await,
+        Err(err) => a2a_error(err),
     }
 }
 
@@ -450,10 +461,8 @@ fn task_stream(
 async fn rest_send_message(
     caller: RequestCaller,
     State(state): State<A2aState>,
-    headers: HeaderMap,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Json<Value>, Response> {
-    check_version(&headers).map_err(a2a_error)?;
     let params = prepare_message(&state, &state.caller(caller), params).await?;
     let task = state
         .gateway
@@ -466,10 +475,8 @@ async fn rest_send_message(
 async fn rest_stream_message(
     caller: RequestCaller,
     State(state): State<A2aState>,
-    headers: HeaderMap,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Response, Response> {
-    check_version(&headers).map_err(a2a_error)?;
     let caller = state.caller(caller);
     let params = prepare_message(&state, &caller, params).await?;
     send_and_follow(&state, caller, params, Wire::Rest)

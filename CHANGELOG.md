@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
 
+### Fixed
+- `chaski_memory_upsert` works without `agent_id`, as its schema says, and uses the calling agent.
+- Every `/a2a/v1/*` route refuses an unsupported `A2A-Version`. Before, only the two message routes did.
+
+### Security
+- With enforcement on, the MCP memory tools reach only the memories of the calling agent. Before, agents in the same namespace could read and replace the memories of each other. Naming another agent is refused, except for administrators. Agents that shared memories this way need a stream or a common credential.
+- A memory ID in use by one agent cannot be taken over by another, on every broker.
+
 ## [0.10.1] - 2026-12-23 (Pre-GA)
 
 ### Fixed

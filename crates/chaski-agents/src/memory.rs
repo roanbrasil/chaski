@@ -26,7 +26,8 @@ pub struct UpsertMemoryRequest {
     /// Namespace (defaults to `"default"`).
     #[serde(default)]
     pub namespace: String,
-    /// Owning agent ID.
+    /// Owning agent ID. The MCP tool fills in the calling agent when it is empty.
+    #[serde(default)]
     pub agent_id: String,
     /// Optional conversation/session scope.
     #[serde(default)]
@@ -171,7 +172,8 @@ impl Inner {
         let embedding = self.embed(&entry.content, &entry.tags);
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = self.read().get(&entry.id).is_some_and(|old| {
-            old.entry.namespace != entry.namespace && is_live(&old.entry, entry.created_at_ns)
+            (&old.entry.namespace, &old.entry.agent_id) != (&entry.namespace, &entry.agent_id)
+                && is_live(&old.entry, entry.created_at_ns)
         });
         if taken {
             return Err(AgentError::InvalidArgument(format!(
@@ -271,7 +273,8 @@ impl VectorMemoryStore {
     /// Upserts a memory entry, computing its embedding vector.
     ///
     /// # Errors
-    /// Returns an error if the entry cannot be saved, or if its ID is in use in another namespace.
+    /// Returns an error if the entry cannot be saved, or if its ID belongs to another
+    /// agent or namespace.
     pub async fn upsert(&self, req: UpsertMemoryRequest) -> AgentResult<MemoryEntry> {
         let now = now_ns();
         let id = req

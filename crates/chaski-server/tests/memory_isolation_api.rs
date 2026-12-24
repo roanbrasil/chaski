@@ -1,4 +1,5 @@
-//! Agent memory stays within the namespaces of the credential that wrote it, also after a restart.
+//! Agent memory belongs to the agent that wrote it, also in a shared namespace and after a
+//! restart.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -85,29 +86,31 @@ impl Node {
             .collect())
     }
 
-    /// Everything agent B can try in order to reach the memory of agent A.
-    async fn assert_hidden_from(&self, b: &str) {
-        for scope in [json!({}), json!({ "agent_id": "a" })] {
-            let found = self.search(b, scope).await.unwrap();
-            assert!(!found.contains(&"secret".to_owned()), "{found:?}");
-        }
+    /// Everything another agent can try in order to reach the memory of agent A.
+    async fn assert_hidden_from(&self, other: &str, own: &str) {
+        assert_eq!(self.search(other, json!({})).await.unwrap(), [own]);
         for scope in [
-            json!({ "namespace": "team-a" }),
+            json!({ "agent_id": "a" }),
             json!({ "namespace": "team-a", "agent_id": "a" }),
         ] {
-            assert_eq!(self.search(b, scope).await, Err(FORBIDDEN));
+            assert_eq!(self.search(other, scope).await, Err(FORBIDDEN));
         }
         let entry = format!("{}/admin/v1/memory/secret", self.base);
         let http = Client::new();
         for request in [http.get(&entry), http.delete(&entry)] {
-            let status = request.bearer_auth(b).send().await.unwrap().status();
+            let status = request.bearer_auth(other).send().await.unwrap().status();
             assert_eq!(status, StatusCode::FORBIDDEN);
         }
     }
 
+    /// A finds its entry, with the original text, whether or not it names itself.
     async fn assert_kept_for(&self, a: &str) {
-        let scope = json!({ "agent_id": "a" });
-        assert_eq!(self.search(a, scope).await.unwrap(), ["secret"]);
+        for scope in [json!({}), json!({ "agent_id": "a" })] {
+            assert_eq!(self.search(a, scope).await.unwrap(), ["secret"]);
+        }
+        let query = json!({ "query": SECRET });
+        let found = self.call(a, "chaski_memory_search", query).await.unwrap();
+        assert_eq!(found["hits"][0]["entry"]["content"], SECRET);
     }
 }
 
@@ -118,6 +121,7 @@ async fn memory_is_isolated_between_identities_and_survives_a_restart() {
     let admin = node.key("admin:root", "admin", "*").await;
     let a = node.key("agent:a", "agent", "team-a").await;
     let b = node.key("agent:b", "agent", "team-b").await;
+    let c = node.key("agent:c", "agent", "team-a").await;
     let enforced = Client::new()
         .post(format!("{}/admin/v1/auth/enforce", node.base))
         .bearer_auth(&admin)
@@ -127,33 +131,45 @@ async fn memory_is_isolated_between_identities_and_survives_a_restart() {
         .unwrap();
     assert_eq!(enforced.status(), StatusCode::OK);
 
-    // The namespace and the agent come from the credential, because the call leaves both empty.
-    let entry = json!({ "id": "secret", "agent_id": "", "content": SECRET });
+    // The namespace and the agent come from the credential, because the call names neither.
+    let entry = json!({ "id": "secret", "content": SECRET });
     let saved = node.call(&a, "chaski_memory_upsert", entry).await.unwrap();
     assert_eq!(saved["namespace"], "team-a");
     assert_eq!(saved["agent_id"], "a");
-
-    // B has a memory of its own, so an empty search result cannot hide a broken search.
-    let own = json!({ "id": "own", "agent_id": "", "content": SECRET });
-    node.call(&b, "chaski_memory_upsert", own).await.unwrap();
-    assert_eq!(node.search(&b, json!({})).await.unwrap(), ["own"]);
-
     node.assert_kept_for(&a).await;
-    node.assert_hidden_from(&b).await;
 
-    // B cannot replace the entry through its ID, nor write into the namespace of A.
-    let same_id = json!({ "id": "secret", "agent_id": "", "content": "Acme pays in cash" });
-    let refused = node.call(&b, "chaski_memory_upsert", same_id).await;
-    assert_eq!(refused, Err(ID_TAKEN));
-    let foreign = json!({ "namespace": "team-a", "agent_id": "a", "content": "Acme pays in cash" });
-    let refused = node.call(&b, "chaski_memory_upsert", foreign).await;
-    assert_eq!(refused, Err(FORBIDDEN));
+    // B works in another namespace and C in the one of A.
+    for (other, id) in [(&b, "b-own"), (&c, "c-own")] {
+        // An entry of its own, so that a broken search does not look like isolation.
+        let own = json!({ "id": id, "content": SECRET });
+        node.call(other, "chaski_memory_upsert", own).await.unwrap();
+        node.assert_hidden_from(other, id).await;
+
+        let text = "Acme pays in cash";
+        let same_id = json!({ "id": "secret", "content": text });
+        let refused = node.call(other, "chaski_memory_upsert", same_id).await;
+        assert_eq!(refused, Err(ID_TAKEN));
+        for id in ["secret", "forged"] {
+            let forged =
+                json!({ "id": id, "namespace": "team-a", "agent_id": "a", "content": text });
+            let refused = node.call(other, "chaski_memory_upsert", forged).await;
+            assert_eq!(refused, Err(FORBIDDEN));
+        }
+    }
+    let outside = json!({ "namespace": "team-a" });
+    assert_eq!(node.search(&b, outside).await, Err(FORBIDDEN));
     node.assert_kept_for(&a).await;
     node.stop().await;
 
     let node = Node::start(dir.path()).await;
     node.assert_kept_for(&a).await;
-    node.assert_hidden_from(&b).await;
-    assert_eq!(node.search(&b, json!({})).await.unwrap(), ["own"]);
+    node.assert_hidden_from(&b, "b-own").await;
+    node.assert_hidden_from(&c, "c-own").await;
+
+    // An administrator sees the entries of every agent in the namespace.
+    let all = json!({ "namespace": "team-a" });
+    let mut found = node.search(&admin, all).await.unwrap();
+    found.sort();
+    assert_eq!(found, ["c-own", "secret"]);
     node.stop().await;
 }
