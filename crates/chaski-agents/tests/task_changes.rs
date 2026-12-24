@@ -270,3 +270,49 @@ async fn an_approval_allows_one_run_of_the_same_action() {
     setup.reopen().await;
     assert_ne!(waiting(&setup.tasks, "worker", 5).await, id);
 }
+
+#[tokio::test]
+async fn a_repeated_approval_signal_does_not_allow_a_second_run() {
+    let mut setup = Setup::new().await;
+    let refund = || ProposedAction {
+        namespace: "default".into(),
+        agent_id: "worker".into(),
+        action: "refund".into(),
+        args: json!({ "amount": 5 }),
+        ..ProposedAction::default()
+    };
+    let Permission::Waiting(first) = setup.tasks.ask_permission(refund()).await.unwrap() else {
+        panic!("granted without a decision");
+    };
+    let id = first.approval_id;
+    // A decision about other arguments is refused and leaves the request open.
+    let other = setup
+        .tasks
+        .resolve_approval(&id, true, "human:ana", None, Some("other"));
+    assert!(other.await.is_err());
+    // The same decision arrives twice at once, and again after a restart.
+    let approve = || {
+        setup
+            .tasks
+            .resolve_approval(&id, true, "human:ana", None, None)
+    };
+    let (a, b) = tokio::join!(approve(), approve());
+    let late = a.unwrap().late_decisions.len() + b.unwrap().late_decisions.len();
+    assert_eq!(late, 1);
+    let told = ["chaski.task.approved"];
+    assert_eq!(setup.kinds(&agent_stream("worker")).await, told);
+    let run = setup.tasks.ask_permission(refund()).await.unwrap();
+    assert!(matches!(run, Permission::Granted(used) if used.approval_id == id));
+
+    for _ in 0..2 {
+        setup
+            .tasks
+            .resolve_approval(&id, true, "human:ana", None, None)
+            .await
+            .unwrap();
+        setup.reopen().await;
+    }
+    assert_eq!(setup.kinds(&agent_stream("worker")).await, told);
+    let again = setup.tasks.ask_permission(refund()).await.unwrap();
+    assert!(matches!(again, Permission::Waiting(new) if new.approval_id != id));
+}
