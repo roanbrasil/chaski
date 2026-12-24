@@ -230,3 +230,60 @@ async fn a_run_that_could_not_be_published_stays_due() {
     let fired = scheduler.tick_once(recreated.next_fire_at_ns).await;
     assert_eq!(fired.len(), 1);
 }
+
+fn at(text: &str) -> i64 {
+    let at: jiff::Timestamp = text.parse().unwrap();
+    i64::try_from(at.as_nanosecond()).unwrap()
+}
+
+/// Fires a schedule at `now` and returns when it fires next.
+async fn next_after(expr: &str, now: &str) -> i64 {
+    let dir = tempdir().unwrap();
+    let scheduler = EventScheduler::new(Broker::open(dir.path()).unwrap());
+    let req = serde_json::json!({
+        "id": "s", "stream": "ticks", "event_type": "tick", "cron": expr
+    });
+    let created = scheduler
+        .create(serde_json::from_value(req).unwrap())
+        .await
+        .unwrap();
+    assert!(created.next_fire_at_ns > created.created_at_ns);
+    // Far enough ahead that every expression below is due.
+    assert_eq!(scheduler.tick_once(at(now)).await.len(), 1);
+    scheduler.get("s").unwrap().next_fire_at_ns
+}
+
+#[tokio::test]
+async fn cron_expressions_fire_at_calendar_times_in_utc() {
+    // 2040-01-03 is a Tuesday.
+    let now = "2040-01-03T10:02:30Z";
+    for (expr, expected) in [
+        ("0 9 * * MON", "2040-01-09T09:00:00Z"),
+        ("*/5 * * * *", "2040-01-03T10:05:00Z"),
+        ("30 8 1 * *", "2040-02-01T08:30:00Z"),
+        ("0 9-17 * * 1-5", "2040-01-03T11:00:00Z"),
+        ("0 0 29 2 *", "2040-02-29T00:00:00Z"),
+        ("@hourly", "2040-01-03T11:00:00Z"),
+        ("@daily", "2040-01-04T00:00:00Z"),
+        ("@every 5m", "2040-01-03T10:07:30Z"),
+    ] {
+        assert_eq!(next_after(expr, now).await, at(expected), "{expr}");
+    }
+}
+
+#[tokio::test]
+async fn rejects_expressions_that_never_fire_and_prefers_an_explicit_interval() {
+    for expr in ["0 0 30 2 *", "61 * * * *", "* * * * * *", "", "@every 5"] {
+        assert!(parse_schedule_expr(expr).is_err(), "{expr}");
+    }
+    let dir = tempdir().unwrap();
+    let scheduler = EventScheduler::new(Broker::open(dir.path()).unwrap());
+    let req = serde_json::json!({
+        "stream": "ticks", "event_type": "tick", "interval_ms": 250, "cron": "0 9 * * MON"
+    });
+    let created = scheduler
+        .create(serde_json::from_value(req).unwrap())
+        .await
+        .unwrap();
+    assert_eq!((created.interval_ms, created.cron), (250, None));
+}

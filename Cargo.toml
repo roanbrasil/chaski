@@ -36,9 +36,11 @@ bytes = "1.12"
 clap = { version = "4.6", features = ["derive", "env"] }
 crc32fast = "1.5"
 criterion = { version = "0.8", features = ["async_tokio"] }
+croner = { version = "5.1", default-features = false, features = ["std", "jiff"] }
 ed25519-compact = "2.6"
 futures = "0.3"
 hmac = "0.13"
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 jsonschema = "0.67"
 proptest = "1.12"
 prost = "0.14"
