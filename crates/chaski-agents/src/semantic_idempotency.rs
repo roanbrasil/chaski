@@ -42,6 +42,10 @@ pub struct SemanticEventCandidate {
     /// Optional semantic embedding vector representing the event's intent/effect.
     #[serde(default)]
     pub intent_embedding: Vec<f32>,
+    /// Model and revision that produced `intent_embedding`. Vectors of different models are
+    /// never compared, and neither is a declared model with an undeclared one.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
     /// Event timestamp in Unix seconds.
     pub occurred_at_secs: u64,
     /// Optional agent decision/validation payload to cache when this event is processed as new.
@@ -96,6 +100,9 @@ pub struct IdempotencyRecord {
     pub canonical_effect: String,
     /// Intent embedding of the canonical event.
     pub intent_embedding: Vec<f32>,
+    /// Model and revision that produced `intent_embedding`.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
     /// Timestamp (Unix seconds) of the canonical occurrence.
     pub occurred_at_secs: u64,
     /// Cached agent decision/validation result reused for duplicates & corroborations.
@@ -134,6 +141,9 @@ pub struct SemanticIdempotencyStats {
     pub independent_corroborations: u64,
     /// Cumulative estimated LLM tokens saved via semantic deduplication.
     pub tokens_saved: u64,
+    /// Comparisons refused because the vectors came from different embedding models.
+    #[serde(default)]
+    pub embedding_model_rejections: u64,
 }
 
 #[derive(Debug, Default)]
@@ -158,6 +168,7 @@ pub struct SemanticIdempotencyEngine {
     semantic_duplicates: AtomicU64,
     independent_corroborations: AtomicU64,
     tokens_saved: AtomicU64,
+    embedding_model_rejections: AtomicU64,
 }
 
 impl Default for SemanticIdempotencyEngine {
@@ -182,6 +193,7 @@ impl SemanticIdempotencyEngine {
             semantic_duplicates: AtomicU64::new(0),
             independent_corroborations: AtomicU64::new(0),
             tokens_saved: AtomicU64::new(0),
+            embedding_model_rejections: AtomicU64::new(0),
         }
     }
 
@@ -245,6 +257,7 @@ impl SemanticIdempotencyEngine {
                 primary_event_type: candidate.event_type,
                 canonical_effect: candidate.canonical_effect,
                 intent_embedding: candidate.intent_embedding,
+                embedding_model: candidate.embedding_model,
                 occurred_at_secs: candidate.occurred_at_secs,
                 decision_payload: candidate.decision_payload,
                 corroborating_events: Vec::new(),
@@ -295,8 +308,14 @@ impl SemanticIdempotencyEngine {
                 && candidate
                     .canonical_effect
                     .eq_ignore_ascii_case(&rec.canonical_effect);
-            let sim = if !candidate.intent_embedding.is_empty() && !rec.intent_embedding.is_empty()
-            {
+            let has_vectors =
+                !candidate.intent_embedding.is_empty() && !rec.intent_embedding.is_empty();
+            let same_model = candidate.embedding_model == rec.embedding_model;
+            if has_vectors && !same_model {
+                self.embedding_model_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let sim = if has_vectors && same_model {
                 cosine_similarity(&candidate.intent_embedding, &rec.intent_embedding)
             } else if effect_match {
                 1.0
@@ -372,6 +391,7 @@ impl SemanticIdempotencyEngine {
             semantic_duplicates: self.semantic_duplicates.load(Ordering::Relaxed),
             independent_corroborations: self.independent_corroborations.load(Ordering::Relaxed),
             tokens_saved: self.tokens_saved.load(Ordering::Relaxed),
+            embedding_model_rejections: self.embedding_model_rejections.load(Ordering::Relaxed),
         }
     }
 }
@@ -394,6 +414,7 @@ mod tests {
             entity_id: "hotel:456".to_owned(),
             canonical_effect: "permanently_closed".to_owned(),
             intent_embedding: vec![1.0, 0.0, 0.0],
+            embedding_model: None,
             occurred_at_secs: 1_700_000_000,
             decision_payload: Some(json!({ "action": "delist_poi", "verified": true })),
             estimated_tokens_saved: 1500,
@@ -411,6 +432,7 @@ mod tests {
             entity_id: "hotel:456".to_owned(),
             canonical_effect: String::new(), // matched purely via intent embedding!
             intent_embedding: vec![0.98, 0.10, 0.0],
+            embedding_model: None,
             occurred_at_secs: 1_700_000_300,
             decision_payload: None,
             estimated_tokens_saved: 1500,
@@ -432,6 +454,7 @@ mod tests {
             entity_id: "hotel:456".to_owned(),
             canonical_effect: "permanently_closed".to_owned(),
             intent_embedding: vec![0.99, 0.05, 0.0],
+            embedding_model: None,
             occurred_at_secs: 1_700_000_400,
             decision_payload: None,
             estimated_tokens_saved: 1500,
@@ -448,6 +471,7 @@ mod tests {
             entity_id: "hotel:456".to_owned(),
             canonical_effect: "permanently_closed".to_owned(),
             intent_embedding: vec![1.0, 0.0, 0.0],
+            embedding_model: None,
             occurred_at_secs: 1_700_000_000,
             decision_payload: None,
             estimated_tokens_saved: 1500,
@@ -463,6 +487,7 @@ mod tests {
             entity_id: "hotel:456".to_owned(),
             canonical_effect: "permanently_closed".to_owned(),
             intent_embedding: vec![1.0, 0.0, 0.0],
+            embedding_model: None,
             occurred_at_secs: 1_700_100_000,
             decision_payload: Some(json!({ "action": "reverify_closure" })),
             estimated_tokens_saved: 1500,
