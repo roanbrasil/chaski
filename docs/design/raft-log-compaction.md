@@ -63,6 +63,26 @@ the log:
    the state machine, so the snapshot is a stream of `(dedup table, sequences, base term)` plus
    the segment files up to `base_index`. Needs a separate design for the segment transfer.
 
+## Status of steps 3 and 4
+
+Implemented: `RaftTiming::retain_entries` (default `None`, so nothing changes unless set) and
+`AppendEntriesRequest::safe_index` (`#[serde(default)]`, `0` from a leader that does not send it).
+
+- **[código]** The leader sends the lowest `match_index` over its peers (`0` while any peer has not
+  answered since the election). After each commit a node drops entries up to
+  `min(safe_index, last_applied) - retain_entries`, and only when at least `retain_entries`
+  entries go at once, so a journal write removes a batch. The log can hold up to about twice
+  `retain_entries` entries.
+- **[código]** A peer that is down or has never answered keeps `safe_index` at `0`, so no node
+  compacts. This is the intended trade: the memory bound holds only while the cluster is healthy.
+- **[código]** Compaction runs inside the append path while the node's state is locked, as
+  `compact_through` already did. It is best effort: a failure leaves the log as it is.
+- **[proposta]** Not measured: the latency that a compaction write adds to an `AppendEntries`
+  reply. Measure it before enabling the option in a latency-sensitive deployment.
+- **Still open (step 5):** a member that loses its journal after a compaction cannot be caught up,
+  because the leader no longer has the entries it would replay. Do not set `retain_entries` where
+  members can be wiped until `InstallSnapshot` exists.
+
 ## Order and tests
 
 Steps 1 and 2 first, with `retain_entries = None` proving no behaviour change, then 3 and 4

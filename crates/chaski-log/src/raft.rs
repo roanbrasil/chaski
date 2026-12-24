@@ -193,6 +193,11 @@ pub struct RaftTiming {
     pub max_batch_entries: usize,
     /// Approximate maximum payload bytes carried by one `AppendEntries` RPC.
     pub max_batch_bytes: usize,
+    /// Applied entries each node keeps in its log before dropping the older ones; `None` keeps
+    /// everything. Entries go only up to the lowest index every member has matched, so a member
+    /// that is down holds compaction back. A member that loses its journal after a compaction
+    /// cannot be caught up until snapshots can be transferred.
+    pub retain_entries: Option<u64>,
 }
 
 impl Default for RaftTiming {
@@ -204,6 +209,7 @@ impl Default for RaftTiming {
             commit_timeout: Duration::from_secs(5),
             max_batch_entries: 512,
             max_batch_bytes: 4 * 1024 * 1024,
+            retain_entries: None,
         }
     }
 }
@@ -256,6 +262,10 @@ pub struct AppendEntriesRequest {
     pub entries: Vec<Arc<RaftEntry>>,
     /// Leader's `commit_index`.
     pub leader_commit: u64,
+    /// Lowest index that every member has matched, as the leader knows it; `0` from a leader
+    /// that does not send it. Entries above it may still be needed by some member.
+    #[serde(default)]
+    pub safe_index: u64,
 }
 
 /// Raft `AppendEntries` RPC reply.
@@ -929,6 +939,7 @@ impl RaftNode {
         if self.apply_entries(&mut st).await.is_err() {
             return reject;
         }
+        self.auto_compact(&mut st, req.safe_index).await;
         AppendEntriesResponse {
             term: req.term,
             success: true,
@@ -1253,6 +1264,7 @@ impl RaftNode {
                     prev_log_term: st.term_at(prev).unwrap_or(0),
                     entries,
                     leader_commit: st.commit_index,
+                    safe_index: self.safe_index(&st),
                 };
                 (req, st.commit_index)
             };
@@ -1327,7 +1339,37 @@ impl RaftNode {
         if majority > st.commit_index && st.term_at(majority) == Some(st.current_term) {
             st.commit_index = majority;
         }
-        self.apply_entries(st).await
+        let applied = self.apply_entries(st).await;
+        if applied.is_ok() {
+            let safe = self.safe_index(st);
+            self.auto_compact(st, safe).await;
+        }
+        applied
+    }
+
+    /// Lowest index every other member has matched, or `u64::MAX` when there are no other
+    /// members. Only a leader knows it; anything else reports `0`.
+    fn safe_index(&self, st: &RaftState) -> u64 {
+        if st.role != RaftRole::Leader {
+            return 0;
+        }
+        self.peers
+            .iter()
+            .map(|p| st.match_index.get(p).copied().unwrap_or(0))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Drops old entries when `retain_entries` is set and at least that many can go at once,
+    /// so each journal write removes a batch. Best effort: a failure leaves the log as it is.
+    async fn auto_compact(&self, st: &mut RaftState, safe: u64) {
+        let Some(retain) = self.timing.retain_entries else {
+            return;
+        };
+        let target = safe.min(st.last_applied).saturating_sub(retain);
+        if target.saturating_sub(st.base) >= retain.max(1) {
+            let _ = self.compact_locked(st, target).await;
+        }
     }
 
     async fn apply_entries(&self, st: &mut RaftState) -> LogResult<()> {

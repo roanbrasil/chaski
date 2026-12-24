@@ -6,7 +6,9 @@
 //! transaction that removes them.
 use super::durable::{TABLE, blocking, err};
 use super::snapshot::PAGES;
-use super::{AppendReceipt, LogResult, RaftCommand, RaftEntry, RaftNode, RaftRole, StreamId};
+use super::{
+    AppendReceipt, LogResult, RaftCommand, RaftEntry, RaftNode, RaftRole, RaftState, StreamId,
+};
 use redb::{ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -155,6 +157,11 @@ impl RaftNode {
     /// Needs a durable, healthy node; fails if a member still needs the entries or the write fails.
     pub async fn compact_through(&self, upto: u64) -> LogResult<u64> {
         let mut st = self.state.lock().await;
+        self.compact_locked(&mut st, upto).await
+    }
+
+    /// [`Self::compact_through`] for a caller that already holds the state.
+    pub(super) async fn compact_locked(&self, st: &mut RaftState, upto: u64) -> LogResult<u64> {
         let db = self
             .journal
             .as_ref()
