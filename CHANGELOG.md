@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Back up `security.redb` before upgrading. PII subject keys move to a new layout that earlier builds cannot read.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 - Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
-- Recreate webhooks, schedules and AI Gateway keys registered with an earlier unreleased build of `main`. They were kept in other files.
+- Webhooks, schedules and AI Gateway keys of 0.9.0 move to `control-plane.redb` at the first start of a standalone broker. You can delete `schedules.json` and `ai_keys.json` once you no longer need to go back.
 - A2A treats `messageId` as unique within a namespace. Repeating a message returns the task it created, and reusing the ID for different content is refused. A `taskId` must name an existing task.
 - The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can create, write or delete them, and an agent key can read its own task stream but not that of another agent.
 - A2A `SendMessage` and `message:send` answer with `{"task": …}`, and streams with `task` and `statusUpdate` items, as A2A 1.0 defines. The method names of earlier versions (`message/send`, `message/stream`) keep the old format. Update the Chaski SDKs together with the broker.

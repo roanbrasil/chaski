@@ -51,6 +51,7 @@ pub mod storm_guard_http;
 mod stream_access;
 mod subscription_preview;
 pub mod ui;
+mod upgrade;
 pub mod webhooks_http;
 pub mod windows_http;
 
@@ -379,6 +380,7 @@ where
             Box::new(move |key| Durable::replicated(Arc::clone(&registries), key))
         } else {
             let control = open_control()?;
+            upgrade::import_registrations(&config.data_dir, security.store().as_deref(), &control)?;
             Box::new(move |key| Durable::new(control.clone(), key))
         };
 
