@@ -15,6 +15,9 @@ use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
 pub(crate) const STORE_KEY_API_KEYS: &str = "auth.api_keys";
+/// Length of the key IDs issued by 0.9.0. Current ones have 32 characters.
+const OLD_KEY_ID_LEN: usize = 12;
+const OLD_KDF_ROUNDS: usize = 10_000;
 
 /// Category of an authenticated Chaski principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,9 +253,13 @@ impl ApiKeyStore {
 
         let stored = self.keys.read().await.get(key_id).cloned();
         // One message for "unknown" and "wrong secret": key IDs are not an oracle.
-        let stored = stored
-            .filter(|s| constant_time_eq(&derive_key_hash(&s.salt, secret), &s.derived_hash))
-            .ok_or_else(|| AuthError::InvalidCredential("invalid API key".to_owned()))?;
+        let stored = match stored {
+            Some(s) if constant_time_eq(&derive_key_hash(&s.salt, secret), &s.derived_hash) => s,
+            Some(s) if self.accept_old_hash(key_id, secret, &s).await => s,
+            _ => {
+                return Err(AuthError::InvalidCredential("invalid API key".to_owned()));
+            }
+        };
         if stored.record.revoked {
             return Err(AuthError::InvalidCredential(format!(
                 "API key '{key_id}' has been revoked"
@@ -262,6 +269,22 @@ impl ApiKeyStore {
             return Err(AuthError::Expired(format!("API key '{key_id}' expired")));
         }
         Ok(stored.record)
+    }
+
+    /// Checks a key issued by 0.9.0, which hashed in many rounds. The current hash replaces the old
+    /// one in memory, so only the first call pays for them, and the next saved change keeps it.
+    async fn accept_old_hash(&self, key_id: &str, secret: &str, stored: &StoredKey) -> bool {
+        if key_id.len() != OLD_KEY_ID_LEN
+            || !constant_time_eq(&derive_old_hash(&stored.salt, secret), &stored.derived_hash)
+        {
+            return false;
+        }
+        if let Some(key) = self.keys.write().await.get_mut(key_id)
+            && key.derived_hash == stored.derived_hash
+        {
+            key.derived_hash = derive_key_hash(&stored.salt, secret);
+        }
+        true
     }
 
     /// Whether `key_id` still exists, is not revoked and has not expired.
@@ -515,6 +538,17 @@ fn derive_key_hash(salt: &str, secret: &str) -> [u8; 32] {
     state.finalize().into()
 }
 
+fn derive_old_hash(salt: &str, secret: &str) -> [u8; 32] {
+    let mut digest = derive_key_hash(salt, secret);
+    for _ in 1..OLD_KDF_ROUNDS {
+        let mut state = Sha256::new();
+        state.update(digest);
+        state.update(salt.as_bytes());
+        digest = state.finalize().into();
+    }
+    digest
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -613,4 +647,32 @@ fn b64url_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod old_key_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_key_issued_by_0_9_0_still_works() {
+        let keys = ApiKeyStore::new();
+        let (token, record) = keys.create_key(Principal::anonymous(), 0).await.unwrap();
+        let (_, secret) = token.split_once('.').unwrap();
+        let mut old = keys.keys.write().await.remove(&record.key_id).unwrap();
+        old.derived_hash = derive_old_hash(&old.salt, secret);
+        // The old rounds count only for the short IDs of that version.
+        for (id, accepted) in [("0123456789ab", true), (record.key_id.as_str(), false)] {
+            keys.keys.write().await.insert(id.to_owned(), old.clone());
+            let good = format!("chk_ak_{id}.{secret}");
+            assert!(keys.verify_key(&format!("{good}x")).await.is_err());
+            assert_eq!(keys.verify_key(&good).await.is_ok(), accepted);
+            assert_eq!(keys.verify_key(&good).await.is_ok(), accepted);
+        }
+        let current = derive_key_hash(&old.salt, secret);
+        assert_eq!(keys.keys.read().await["0123456789ab"].derived_hash, current);
+        assert!(keys.revoke_key("0123456789ab").await.unwrap());
+        let revoked = format!("chk_ak_0123456789ab.{secret}");
+        assert!(keys.verify_key(&revoked).await.is_err());
+    }
 }

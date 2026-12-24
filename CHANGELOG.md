@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP errors of `/a2a/v1/*` are objects with `code`, `status`, `message` and `details`, not strings.
 - MCP `server/discover` lists `supportedVersions` instead of `protocolVersions`. Notifications get 202 without a body.
 - After a rollback, earlier versions do not show tasks. They return with the next upgrade.
+- API keys of 0.9.0 keep working. Their secrets have less randomness than current ones, so issue new keys when convenient.
+- The administrator token operates the broker. It does not read or publish events: use an API key or a stream grant.
 - In a cluster, register webhooks, webhook sources, MCP triggers, schedules, pipes and AI gateway keys again. Earlier versions kept them on one node, and those records are not used. A warning at startup counts them.
 - In a cluster, every member needs the same Master KEK.
 - In a cluster, write KV entries and AI prices again. Values that one node stored on its own are not used.
