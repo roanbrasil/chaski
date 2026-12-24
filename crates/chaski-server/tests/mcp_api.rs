@@ -111,7 +111,7 @@ async fn mcp_http_server_and_live_streamable_http_proxy_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(disc["result"]["protocolVersions"][0], MCP_PROTOCOL_VERSION);
+    assert_eq!(disc["result"]["supportedVersions"][0], MCP_PROTOCOL_VERSION);
 
     // 2. Registering a private URL without allow_private_urls is blocked by SSRF guard (400).
     let (upstream_addr, seen_auth) = spawn_mock_upstream_mcp().await;

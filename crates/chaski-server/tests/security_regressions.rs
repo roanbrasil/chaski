@@ -46,7 +46,10 @@ impl Node {
 
     async fn stop(self) {
         let _ = self.stop.send(());
-        self.running.handle.await.unwrap().unwrap();
+        self.running
+            .stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 
     fn stream(&self, namespace: &str, name: &str) {
@@ -203,7 +206,7 @@ async fn a_task_of_another_tenant_looks_like_a_missing_task() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{task}");
-    let id = task["id"].as_str().unwrap();
+    let id = task["task"]["id"].as_str().unwrap();
     assert_eq!(
         node.get(&format!("/a2a/v1/tasks/{id}"), Some(&owner))
             .await
@@ -412,7 +415,8 @@ async fn mcp_side_effects_and_listings_follow_the_callers_permissions() {
     let tasks = &node.running.task_manager;
     let foreign = tasks
         .submit_task("blue", "work", None, None, json!({}), i64::MAX)
-        .await;
+        .await
+        .unwrap();
     let (status, body) = node
         .post(
             "/admin/v1/auth/sandbox/policies",

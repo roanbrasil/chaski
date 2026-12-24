@@ -320,7 +320,8 @@ async fn chaos_15_scenarios_with_controls() {
             json!({}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
     tm.transition(&t1.task_id, TaskState::Working, None, None)
         .await
         .unwrap();
@@ -350,7 +351,8 @@ async fn chaos_15_scenarios_with_controls() {
             json!({}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
     tm.transition(&t2.task_id, TaskState::Working, None, None)
         .await
         .unwrap();

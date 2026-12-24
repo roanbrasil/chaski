@@ -116,8 +116,47 @@ async fn mcp_tool_sandbox_least_privilege_and_auto_hitl_escalation_e2e() {
     let approval_id = hitl_body["result"]["approval_id"].as_str().unwrap();
     assert_ne!(approval_id, "");
 
-    // 5. Rate cap enforcement: 2 more calls to `chaski.list_streams` succeed, 4th is denied (403)
-    for req_id in [4, 5] {
+    // 5. Once a person approves it, repeating the call runs it
+    let granted = client
+        .post(format!("{base}/admin/v1/approvals/{approval_id}/resolve"))
+        .json(&json!({ "granted": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(granted.status(), StatusCode::OK);
+    let run = client
+        .post(format!("{base}/mcp"))
+        .header("x-chaski-agent-id", "agent:billing-v1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "chaski.publish_event",
+                "arguments": { "amount_usd": 1500.0, "stream": "billing.payouts" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run.status(), StatusCode::OK);
+    let run: Value = run.json().await.unwrap();
+    // The tool itself fails, because it does not exist, and the task records that.
+    assert!(run["error"].is_object(), "{run}");
+    let task_id = hitl_body["result"]["task_id"].as_str().unwrap();
+    let task: Value = client
+        .get(format!("{base}/admin/v1/tasks/{task_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task["state"], "FAILED", "{task}");
+
+    // 6. Rate cap enforcement: 2 more calls to `chaski.list_streams` succeed, the next is denied
+    // (403). The approved call does not count, because a person allowed it.
+    for req_id in [5, 6] {
         assert_eq!(
             client
                 .post(format!("{base}/mcp"))
@@ -141,7 +180,7 @@ async fn mcp_tool_sandbox_least_privilege_and_auto_hitl_escalation_e2e() {
             .header("x-chaski-agent-id", "agent:billing-v1")
             .json(&json!({
                 "jsonrpc": "2.0",
-                "id": 6,
+                "id": 7,
                 "method": "tools/call",
                 "params": { "name": "chaski.list_streams", "arguments": {} }
             }))

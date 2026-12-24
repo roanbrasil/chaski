@@ -45,7 +45,7 @@ Give each agent its own API key, limited to its namespaces. The same key works o
 
 Use gateway virtual keys for chat and embeddings. Their hashed records and spend persist. Send `max_tokens` when the budget is tight: without it, the gateway reserves for 256 completion tokens, and concurrent calls with longer answers can pass the limit. Requests interrupted by a crash release their reservation at the next start, so reconcile with the provider's bill. Rate windows remain in memory.
 
-HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, inbound sources and MCP triggers persist. These registries are still in memory and must be recreated after a restart: agents, windows, wire taps, splitters, MCP servers, A2A remotes and connectors.
+HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, inbound sources, MCP triggers and agent memory persist. These registries are still in memory and must be recreated after a restart: agents, windows, wire taps, splitters, MCP servers, A2A remotes and connectors.
 
 Audit verification reads the whole chain. It does not prove the absence of truncation without an independent trusted checkpoint. Do not prune this stream without a verified retention and checkpoint policy.
 
@@ -118,9 +118,13 @@ Use a private maintainer channel for security reports. If GitHub private vulnera
 
 **Schedules.** A run is counted after its event is stored. After a crash the broker publishes the same event ID again and drops the duplicate while the ID is in the deduplication window. Consumers still need their own durable idempotency. Missed ticks are merged into one.
 
+**Stopping.** After SIGTERM the broker accepts no new connections and gives open requests and subscriptions 5 seconds to end. It then writes the remaining audit entries and log data and exits. Give the process at least 10 seconds before it is killed, longer on slow disks. Consumers reconnect and receive again what they had not acknowledged.
+
 **Disk failures.** A publish that fails because the volume is full leaves no trace, and publishing works again once space returns. After a failed sync, the affected partition stays readable but refuses writes: check the disk, then restart the broker. Alert on free space well before the volume fills. tools/check_full_disk.py exercises a full volume and restarts on it.
 
 **Registrations at rest.** Webhooks, schedules, pipes, inbound sources, MCP triggers and AI Gateway keys live in control-plane.redb, sealed with the external master key when one is configured. Back up that file with the rest of the stopped broker. During a restore, isolate the instance until you have checked its webhooks and schedules, because they start working at once. Registered webhooks survive a restart, but deliveries in progress do not.
+
+**Agent memory.** Entries written through `/admin/v1/memory` or the MCP memory tools live in memory.redb, sealed with the external master key when one is configured. Each change is on disk before it is answered. Expired entries are hidden at once and erased from the store within a minute. The `_sys.memory` audit stream also holds their text until its own retention removes it. In a cluster, each node keeps only the entries it accepted. Earlier versions kept them in memory only, and do not read this file after a rollback.
 
 **Read-only console.** deploy/caddy/Caddyfile serves the console on localhost port 8443 and requires an operator certificate. Set CERT_DIR with server.crt, server.key and operators.crt, and give Caddy CHASKI_STREAM_ADMIN_TOKEN from a secret manager. Every accepted certificate has the same read access. tools/check_console_mtls.py exercises this setup with throwaway certificates.
 

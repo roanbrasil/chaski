@@ -154,12 +154,15 @@ export class ChaskiClient {
     return this.request("GET", "/.well-known/agent-card.json");
   }
 
-  a2aSendMessage(skill: string, text: string): Promise<Record<string, unknown>> {
-    return this.request("POST", "/a2a/v1/message:send", {
+  /** Sends a message to an agent and returns the task. */
+  async a2aSendMessage(skill: string, text: string): Promise<Record<string, unknown>> {
+    const sent = await this.request<Record<string, unknown>>("POST", "/a2a/v1/message:send", {
       skill,
       namespace: this.namespace,
-      message: { role: "user", parts: [{ text }] },
+      message: { role: "ROLE_USER", parts: [{ text }] },
     });
+    // Brokers before A2A 1.0 return the task alone.
+    return (sent.task as Record<string, unknown> | undefined) ?? sent;
   }
 
   causationGraph(taskId = ""): Promise<Record<string, unknown>> {
@@ -629,7 +632,7 @@ export class ChaskiClient {
     return this.request("DELETE", `/admin/v1/agents/canary/${ns}/${cap}`);
   }
 
-  // --- DAG Workflow Orchestrator (v1.3.0) ---
+  // --- DAG Workflow Orchestrator ---
 
   startDag(opts: {
     id?: string;
@@ -688,7 +691,7 @@ export class ChaskiClient {
     );
   }
 
-  // --- Versioned Agent Prompt Registry (v1.3.0) ---
+  // --- Versioned Agent Prompt Registry ---
 
   registerPrompt(opts: {
     name: string;
@@ -748,7 +751,7 @@ export class ChaskiClient {
     });
   }
 
-  // --- AsyncAPI 3.0 & LLMAPI Discovery (v1.3.0) ---
+  // --- AsyncAPI 3.0 & LLMAPI Discovery ---
 
   exportAsyncApi(opts?: {
     namespace?: string;
@@ -784,7 +787,7 @@ export class ChaskiClient {
     return res.text();
   }
 
-  // --- SSRF Egress Firewall & Data-Plane Guardrails (v1.3.0) ---
+  // --- SSRF Egress Firewall & Data-Plane Guardrails ---
 
   getEgressPolicy(): Promise<Record<string, unknown>> {
     return this.request("GET", "/admin/v1/auth/egress");

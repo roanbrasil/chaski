@@ -54,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         .await;
     println!(
         "1. server/discover -> versions={}",
-        disc.result.as_ref().unwrap()["protocolVersions"]
+        disc.result.as_ref().unwrap()["supportedVersions"]
     );
 
     // 2. Register an external MCP server ("crm") into the MCP Proxy

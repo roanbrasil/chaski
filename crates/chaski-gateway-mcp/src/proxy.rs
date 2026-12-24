@@ -155,7 +155,8 @@ impl StreamableHttpUpstream {
             .client
             .post(&self.endpoint)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
             .header("Mcp-Method", method);
 
         if let Some(name) = mcp_name {
@@ -186,10 +187,25 @@ impl StreamableHttpUpstream {
             });
         }
 
-        let rpc: JsonRpcResponse = resp.json().await.map_err(|e| McpError::Upstream {
+        let streamed = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        let body = resp.text().await.map_err(|e| McpError::Upstream {
             server: self.server_name.clone(),
-            message: format!("invalid JSON-RPC response: {e}"),
+            message: format!("could not read the response: {e}"),
         })?;
+        let answer = if streamed {
+            sse_answer(&body).unwrap_or_default()
+        } else {
+            body
+        };
+        let rpc: JsonRpcResponse =
+            serde_json::from_str(&answer).map_err(|e| McpError::Upstream {
+                server: self.server_name.clone(),
+                message: format!("invalid JSON-RPC response: {e}"),
+            })?;
 
         if let Some(err) = rpc.error {
             return Err(McpError::Upstream {
@@ -202,13 +218,38 @@ impl StreamableHttpUpstream {
     }
 }
 
+fn request_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION,
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "chaski-mcp-gateway",
+            "version": env!("CARGO_PKG_VERSION")
+        },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+/// The response in an SSE body. Notifications before it have a method and are skipped.
+fn sse_answer(body: &str) -> Option<String> {
+    body.replace("\r\n", "\n")
+        .split("\n\n")
+        .map(|event| {
+            let data = event.lines().filter_map(|l| l.strip_prefix("data:"));
+            data.map(|l| l.strip_prefix(' ').unwrap_or(l))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .find(|data| {
+            serde_json::from_str::<Value>(data)
+                .is_ok_and(|v| v.get("result").is_some() || v.get("error").is_some())
+        })
+}
+
 #[async_trait]
 impl UpstreamTransport for StreamableHttpUpstream {
     async fn list_tools(&self) -> McpResult<Vec<McpTool>> {
         let params = json!({
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION
-            }
+            "_meta": request_meta()
         });
         let result = self.rpc_call("tools/list", None, params, "").await?;
         let tools_val = result.get("tools").cloned().unwrap_or_else(|| json!([]));
@@ -229,9 +270,7 @@ impl UpstreamTransport for StreamableHttpUpstream {
         let params = json!({
             "name": tool_name,
             "arguments": arguments,
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": MCP_PROTOCOL_VERSION
-            }
+            "_meta": request_meta()
         });
         let result = self
             .rpc_call("tools/call", Some(tool_name), params, &ctx.traceparent)

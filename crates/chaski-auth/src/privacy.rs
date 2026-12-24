@@ -23,7 +23,7 @@ use tokio::sync::RwLock;
 use crate::store::SecurityStore;
 
 const STORE_KEY_KEK: &str = "privacy.kek_b64";
-/// One map with every subject, as written up to 1.3.0.
+/// One map with every subject, as written by earlier builds.
 const STORE_KEY_ALL_SUBJECTS: &str = "privacy.subjects";
 /// Prefix of the keys that hold one subject each.
 const STORE_PREFIX_SUBJECT: &str = "privacy.subject/";

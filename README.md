@@ -12,7 +12,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-orange.svg" alt="MSRV: 1.90+" />
-  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/version-v0.9.0%20(Pre--GA)-f59e0b.svg" alt="Version: v0.9.0 Pre-GA" /></a>
+  <a href="https://github.com/roanbrasil/chaski/releases"><img src="https://img.shields.io/badge/version-v0.10.0%20(Pre--GA)-f59e0b.svg" alt="Version: v0.10.0 Pre-GA" /></a>
   <a href="https://chaski.daath.ai/"><img src="https://img.shields.io/badge/docs-chaski.daath.ai-00bcd4.svg" alt="Documentation" /></a>
   <a href="https://daath.ai"><img src="https://img.shields.io/badge/developed%20by-Daath.ai-6366f1.svg" alt="Developed by Daath.ai" /></a>
 </p>
@@ -33,7 +33,7 @@
 ---
 
 > [!IMPORTANT]
-> **Release Status — `v0.9.0` (Pre-GA Consolidation):** All features, gateways, SDKs, and AI-Native governance engines are included and actively tested. Version is intentionally held at **`0.9.0`** until full enterprise production acceptance criteria are met (**`1.0.0` GA** requires predictable tail latency under strict NVMe fsync, complete multi-node Raft failover with remote snapshots across independent hosts, and final unified security-boundary sign-off). See [Enterprise Readiness & Acceptance Criteria](docs/guides/enterprise-readiness.md) and [RELIABILITY.md](RELIABILITY.md).
+> **Release Status — `v0.10.0` (Pre-GA):** All features, gateways, SDKs, and AI-Native governance engines are included and actively tested. Versions stay below `1.0.0` until full enterprise production acceptance criteria are met (**`1.0.0` GA** requires predictable tail latency under strict NVMe fsync, complete multi-node Raft failover with remote snapshots across independent hosts, and final unified security-boundary sign-off). See [Enterprise Readiness & Acceptance Criteria](docs/guides/enterprise-readiness.md) and [RELIABILITY.md](RELIABILITY.md).
 
 ---
 
@@ -48,7 +48,7 @@ flowchart LR
         A2["Python · TypeScript · Rust SDKs"]
     end
 
-    subgraph Chaski["CHASKI — Single Rust Binary (v0.9.0)"]
+    subgraph Chaski["CHASKI — Single Rust Binary (v0.10.0)"]
         direction TB
         GW["Ingress & Zero-Trust Security<br/>HTTP/SSE/WS · gRPC · mTLS/JWT/API-Key · Guardrails"]
         CORE["Durable Event Broker & Governance<br/>Segmented Log · JSON/Avro/Proto · Semantic Drift · Idempotency · Storm Guard"]
@@ -271,7 +271,7 @@ For `POST /v1/db/impact`, submit transitions such as `{"state":"transition","id"
 | :--- | :--- |
 | **Live Site & Gallery** | **[chaski.daath.ai](https://chaski.daath.ai/)** · [Diagrams Gallery](https://chaski.daath.ai/diagrams/) · [Architecture Boundaries](AGENT_ARCHITECTURE.md) |
 | **Getting Started & Ops** | [Quickstart & SDKs](docs/guides/quickstart.md) · [Web Console v8](docs/guides/web-console.md) · [Runtime, Docker, K8s & ARM64](docs/guides/runtime.md) · [Helm Chart](deploy/helm/chaski/) · [Systemd Unit](deploy/systemd/chaski.service) |
-| **Core & Security** | [Zero-Trust Security & Privacy](docs/guides/security.md) · [Enterprise Readiness & Evidence](docs/guides/enterprise-readiness.md) · [Delivery & Recovery (PT-BR)](docs/guides/delivery.md) · [Stream Forks](docs/guides/stream-forks.md) · [Action Ledger](docs/guides/action-ledger.md) · [Stream Access & Encryption](docs/guides/stream-access.md) · [RELIABILITY.md](RELIABILITY.md) |
+| **Core & Security** | [Zero-Trust Security & Privacy](docs/guides/security.md) · [Enterprise Readiness & Evidence](docs/guides/enterprise-readiness.md) · [Delivery & Recovery (PT-BR)](docs/guides/delivery.md) · [Stream Forks](docs/guides/stream-forks.md) · [Action Ledger](docs/guides/action-ledger.md) · [Agent Tasks](docs/guides/tasks.md) · [Stream Access & Encryption](docs/guides/stream-access.md) · [RELIABILITY.md](RELIABILITY.md) |
 | **AI-Native Design** | [Event-Driven Semantic Cache](docs/design/event-driven-semantic-cache.md) · [Semantic Contract Drift](docs/design/semantic-contract-drift.md) · [Semantic Idempotency](docs/design/semantic-idempotency.md) · [Minimum Sufficient Context](docs/design/minimum-sufficient-context.md) · [Event Storm Prevention](docs/design/event-storm-prevention.md) · [Agentic Commerce Broker](docs/design/agentic-commerce-broker.md) |
 | **Benchmarks & Strategy** | [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Kafka Comparison](docs/benchmarks/kafka-flush.md) · [Latency & Storage](docs/benchmarks/latency.md) · [Reliability Comparison](docs/benchmarks/reliability.md) · [AI Strategy](AI-STRATEGY.md) · [Roadmap](docs/design/01-roadmap.md) · [Changelog](CHANGELOG.md) |
 

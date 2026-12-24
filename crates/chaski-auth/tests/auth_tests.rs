@@ -368,3 +368,33 @@ async fn background_audit_does_not_hold_back_an_allowed_operation() {
     // Verification waits for the entries still in the queue.
     assert_eq!(sec.verify_audit_chain().await.unwrap().entries_checked, 3);
 }
+
+#[tokio::test]
+async fn no_rule_lets_an_agent_write_to_the_task_streams() {
+    let engine = chaski_auth::RbacEngine::with_default_rules();
+    let everything = serde_json::from_value(serde_json::json!({
+        "id": "everything", "effect": "allow", "subjects": ["*"], "namespaces": ["*"],
+        "streams": ["*"], "event_types": ["*"], "actions": ["publish", "subscribe"],
+    }))
+    .unwrap();
+    engine.upsert_rule(everything).await.unwrap();
+    let agent = Principal {
+        subject: "agent:worker".into(),
+        kind: PrincipalKind::Agent,
+        namespaces: vec!["default".into()],
+        roles: vec!["agent".into()],
+        auth_method: "api_key".into(),
+    };
+    let publish = async |stream: &str| {
+        let request = chaski_auth::AuthzRequest {
+            action: chaski_auth::Action::Publish,
+            namespace: "default",
+            stream,
+            event_type: "chaski.task.assigned",
+        };
+        engine.authorize(&agent, &request).await.is_ok()
+    };
+    assert!(publish("agent.worker.results").await);
+    assert!(!publish("agent.worker.tasks").await);
+    assert!(!publish("_sys.tasks").await);
+}

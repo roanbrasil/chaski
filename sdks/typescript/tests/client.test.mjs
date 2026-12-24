@@ -18,7 +18,7 @@ test("TypeScript SDK end-to-end against live Chaski server", { skip: !baseUrl },
   assert.equal(evs.events.length, 1);
 
   const mcp = await client.mcpRpc("server/discover");
-  assert.equal(mcp.result.protocolVersions[0], "2026-07-28");
+  assert.equal(mcp.result.supportedVersions[0], "2026-07-28");
 
   const card = await client.a2aAgentCard();
   assert.equal(card.protocolVersion, "1.0");

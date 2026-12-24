@@ -89,6 +89,20 @@ impl SecurityStore {
         write_txn.commit().map_err(|e| e.to_string())
     }
 
+    /// Removes several values in one transaction.
+    pub(crate) fn remove_all(&self, keys: &[String]) -> Result<(), String> {
+        let write_txn = self.begin_write()?;
+        {
+            let mut table = write_txn
+                .open_table(SECURITY_KV)
+                .map_err(|e| e.to_string())?;
+            for key in keys {
+                table.remove(key.as_str()).map_err(|e| e.to_string())?;
+            }
+        }
+        write_txn.commit().map_err(|e| e.to_string())
+    }
+
     fn begin_write(&self) -> Result<redb::WriteTransaction, String> {
         if self.fail_writes.load(Ordering::Acquire) {
             return Err("simulated storage write failure".to_owned());

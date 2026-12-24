@@ -99,7 +99,7 @@ Consulte também os [benchmarks de armazenamento e contexto](../benchmarks/laten
 
 ## Imagens de prévia
 
-A tag pública `1.3.0` consultada incluía apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.
+Uma tag de versão pode incluir apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.
 
 ```sh
 export CHASKI_IMAGE="ghcr.io/roanbrasil/chaski:preview-${SHA:?defina o SHA da execução aprovada}"
@@ -160,6 +160,13 @@ same event ID and reads back both payloads exactly once in order. A successful
 retry alone is insufficient. A history error or payload mismatch blocks
 image promotion. This test checks recovery in the running process. The
 tmpfs disappears on stop, so the separate restart check uses a Docker volume.
+
+## Metadata cache
+
+The broker keeps recently used parts of `meta.redb` in memory, up to 1 GiB.
+`CHASKI_META_CACHE_MIB` sets another limit, for example `64`. A smaller cache
+reads the disk more often. The limit covers this cache only, not the memory
+of the whole process. An invalid value stops startup.
 
 ## Storage admission and recovery
 

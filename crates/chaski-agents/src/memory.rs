@@ -5,13 +5,13 @@
 //! cosine similarity.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use chaski_core::{normalize_namespace, now_ns};
+use chaski_core::{RecordStore, normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use crate::error::{AgentError, AgentResult};
 use crate::semantic::{DEFAULT_VECTOR_DIM, EmbedderFn, cosine_similarity, hash_embed};
 
 /// System audit stream where agent memory mutations are recorded.
@@ -117,10 +117,21 @@ struct StoredMemory {
     embedding: Vec<f32>,
 }
 
-/// Thread-safe, air-gap-ready long-term vector memory store for agents.
-pub struct VectorMemoryStore {
+type Memories = HashMap<String, StoredMemory>;
+
+struct Inner {
     embedder: EmbedderFn,
-    entries: RwLock<HashMap<String, StoredMemory>>,
+    entries: RwLock<Memories>,
+    /// Held while a change is saved, so changes reach the disk and the map in the same order.
+    changing: Mutex<()>,
+    saved: Option<Arc<dyn RecordStore>>,
+}
+
+/// Thread-safe, air-gap-ready long-term vector memory store for agents.
+///
+/// [`Self::open`] keeps every entry on disk. A change is saved before it becomes visible.
+pub struct VectorMemoryStore {
+    inner: Arc<Inner>,
 }
 
 impl std::fmt::Debug for VectorMemoryStore {
@@ -135,48 +146,145 @@ impl Default for VectorMemoryStore {
     }
 }
 
-impl VectorMemoryStore {
-    /// Creates a [`VectorMemoryStore`] using the built-in offline n-gram feature embedder.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            embedder: Arc::new(|text| hash_embed(text, DEFAULT_VECTOR_DIM)),
-            entries: RwLock::new(HashMap::new()),
+fn is_live(entry: &MemoryEntry, now: i64) -> bool {
+    entry.expires_at_ns.is_none_or(|exp| exp > now)
+}
+
+impl Inner {
+    fn embed(&self, content: &str, tags: &[String]) -> Vec<f32> {
+        if tags.is_empty() {
+            (self.embedder)(content)
+        } else {
+            (self.embedder)(&format!("{content} {}", tags.join(" ")))
         }
     }
 
-    /// Creates a [`VectorMemoryStore`] with a custom embedding backend.
+    fn read(&self) -> RwLockReadGuard<'_, Memories> {
+        self.entries.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Memories> {
+        self.entries.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, entry: MemoryEntry) -> AgentResult<MemoryEntry> {
+        let embedding = self.embed(&entry.content, &entry.tags);
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = self.read().get(&entry.id).is_some_and(|old| {
+            old.entry.namespace != entry.namespace && is_live(&old.entry, entry.created_at_ns)
+        });
+        if taken {
+            return Err(AgentError::InvalidArgument(format!(
+                "memory id '{}' is not available, choose another one",
+                entry.id
+            )));
+        }
+        if let Some(saved) = &self.saved {
+            let value = serde_json::to_vec(&entry)?;
+            saved.write(&entry.id, &value).map_err(AgentError::Store)?;
+        }
+        let stored = StoredMemory {
+            entry: entry.clone(),
+            embedding,
+        };
+        self.write().insert(entry.id.clone(), stored);
+        Ok(entry)
+    }
+
+    fn remove(&self, ids: impl FnOnce(&Memories) -> Vec<String>) -> AgentResult<Vec<MemoryEntry>> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let ids = ids(&self.read());
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(saved) = &self.saved {
+            saved.remove(&ids).map_err(AgentError::Store)?;
+        }
+        let mut entries = self.write();
+        let removed = ids.iter().filter_map(|id| entries.remove(id));
+        Ok(removed.map(|stored| stored.entry).collect())
+    }
+}
+
+impl VectorMemoryStore {
+    fn with(embedder: EmbedderFn, saved: Option<Arc<dyn RecordStore>>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                embedder,
+                entries: RwLock::default(),
+                changing: Mutex::default(),
+                saved,
+            }),
+        }
+    }
+
+    /// Creates a [`VectorMemoryStore`] that keeps its entries in memory only, with the built-in
+    /// offline n-gram feature embedder.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_embedder(Arc::new(|text| hash_embed(text, DEFAULT_VECTOR_DIM)))
+    }
+
+    /// Creates an in-memory [`VectorMemoryStore`] with a custom embedding backend.
     #[must_use]
     pub fn with_embedder(embedder: EmbedderFn) -> Self {
-        Self {
-            embedder,
-            entries: RwLock::new(HashMap::new()),
+        Self::with(embedder, None)
+    }
+
+    /// Restores the entries in `saved`, which holds nothing else, and keeps it up to date.
+    /// Expired entries are removed.
+    ///
+    /// # Errors
+    /// Returns an error if an entry cannot be read.
+    pub fn open(saved: Arc<dyn RecordStore>) -> AgentResult<Self> {
+        let mut restored = Vec::new();
+        for id in saved.keys().map_err(AgentError::Store)? {
+            if let Some(value) = saved.read(&id).map_err(AgentError::Store)? {
+                let entry: MemoryEntry = serde_json::from_slice(&value)
+                    .map_err(|e| AgentError::Store(format!("cannot read memory '{id}': {e}")))?;
+                restored.push(entry);
+            }
         }
+        let embedder: EmbedderFn = Arc::new(|text| hash_embed(text, DEFAULT_VECTOR_DIM));
+        let store = Self::with(embedder, Some(saved));
+        let entries = restored.into_iter().map(|entry| {
+            let embedding = store.inner.embed(&entry.content, &entry.tags);
+            (entry.id.clone(), StoredMemory { entry, embedding })
+        });
+        let entries = entries.collect();
+        *store.inner.write() = entries;
+        store.inner.remove(|entries| expired(entries, now_ns()))?;
+        Ok(store)
+    }
+
+    /// Runs a change to its end, also when the caller goes away.
+    async fn change<R: Send + 'static>(
+        &self,
+        change: impl FnOnce(&Inner) -> AgentResult<R> + Send + 'static,
+    ) -> AgentResult<R> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || change(&inner))
+            .await
+            .map_err(|e| AgentError::Store(e.to_string()))?
     }
 
     /// Upserts a memory entry, computing its embedding vector.
-    pub async fn upsert(&self, req: UpsertMemoryRequest) -> MemoryEntry {
+    ///
+    /// # Errors
+    /// Returns an error if the entry cannot be saved, or if its ID is in use in another namespace.
+    pub async fn upsert(&self, req: UpsertMemoryRequest) -> AgentResult<MemoryEntry> {
         let now = now_ns();
         let id = req
             .id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("mem-{}", Uuid::now_v7()));
-        let namespace = normalize_namespace(&req.namespace);
         let expires_at_ns = req.ttl_ms.filter(|&ms| ms > 0).map(|ms| {
             let ttl_ns = i64::try_from(ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
             now.saturating_add(ttl_ns)
         });
-
-        let mut embed_text = req.content.clone();
-        if !req.tags.is_empty() {
-            embed_text.push(' ');
-            embed_text.push_str(&req.tags.join(" "));
-        }
-        let embedding = (self.embedder)(&embed_text);
-
         let entry = MemoryEntry {
-            id: id.clone(),
-            namespace,
+            id,
+            namespace: normalize_namespace(&req.namespace),
             agent_id: req.agent_id,
             session_id: req.session_id,
             content: req.content,
@@ -185,23 +293,16 @@ impl VectorMemoryStore {
             created_at_ns: now,
             expires_at_ns,
         };
-
-        self.entries.write().await.insert(
-            id,
-            StoredMemory {
-                entry: entry.clone(),
-                embedding,
-            },
-        );
-        entry
+        self.change(move |inner| inner.put(entry)).await
     }
 
     /// Performs hybrid top-K semantic search filtered by namespace, agent/session scope,
     /// required tags, and TTL validity at `current_ns`.
-    pub async fn search(&self, query: &MemorySearchQuery, current_ns: i64) -> Vec<MemorySearchHit> {
+    #[must_use]
+    pub fn search(&self, query: &MemorySearchQuery, current_ns: i64) -> Vec<MemorySearchHit> {
         let ns = normalize_namespace(&query.namespace);
-        let qvec = (self.embedder)(&query.query);
-        let map = self.entries.read().await;
+        let qvec = (self.inner.embedder)(&query.query);
+        let map = self.inner.read();
 
         let mut hits: Vec<MemorySearchHit> = map
             .values()
@@ -210,7 +311,7 @@ impl VectorMemoryStore {
                 if e.namespace != ns {
                     return false;
                 }
-                if e.expires_at_ns.is_some_and(|exp| exp <= current_ns) {
+                if !is_live(e, current_ns) {
                     return false;
                 }
                 if let Some(aid) = &query.agent_id
@@ -243,26 +344,51 @@ impl VectorMemoryStore {
     }
 
     /// Retrieves a single memory entry by ID if present and not expired.
-    pub async fn get(&self, id: &str) -> Option<MemoryEntry> {
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<MemoryEntry> {
         let now = now_ns();
-        self.entries
+        self.inner
             .read()
-            .await
             .get(id)
-            .filter(|s| s.entry.expires_at_ns.is_none_or(|exp| exp > now))
+            .filter(|s| is_live(&s.entry, now))
             .map(|s| s.entry.clone())
     }
 
-    /// Deletes a memory entry by ID, returning `true` if it existed.
-    pub async fn delete(&self, id: &str) -> Option<MemoryEntry> {
-        self.entries.write().await.remove(id).map(|s| s.entry)
+    /// Deletes a memory entry by ID and returns it if it existed.
+    ///
+    /// # Errors
+    /// Returns an error if the change cannot be saved. The entry then still exists.
+    pub async fn delete(&self, id: &str) -> AgentResult<Option<MemoryEntry>> {
+        let id = id.to_owned();
+        let known = |id: String| {
+            move |entries: &Memories| {
+                entries
+                    .contains_key(&id)
+                    .then_some(id)
+                    .into_iter()
+                    .collect()
+            }
+        };
+        self.change(move |inner| inner.remove(known(id)))
+            .await
+            .map(|mut removed| removed.pop())
     }
 
     /// Removes all TTL-expired entries at `current_ns`, returning the number pruned.
-    pub async fn prune_expired(&self, current_ns: i64) -> usize {
-        let mut map = self.entries.write().await;
-        let before = map.len();
-        map.retain(|_, s| s.entry.expires_at_ns.is_none_or(|exp| exp > current_ns));
-        before.saturating_sub(map.len())
+    ///
+    /// # Errors
+    /// Returns an error if the change cannot be saved.
+    pub async fn prune_expired(&self, current_ns: i64) -> AgentResult<usize> {
+        self.change(move |inner| inner.remove(|entries| expired(entries, current_ns)))
+            .await
+            .map(|removed| removed.len())
     }
+}
+
+fn expired(entries: &Memories, now: i64) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(_, stored)| !is_live(&stored.entry, now))
+        .map(|(id, _)| id.clone())
+        .collect()
 }

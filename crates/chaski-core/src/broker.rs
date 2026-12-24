@@ -26,6 +26,7 @@ use crate::envelope::{
 use crate::error::{BrokerError, BrokerResult};
 use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
 
+mod close;
 mod consumer;
 mod replication;
 pub use replication::ControlHandler;
@@ -158,6 +159,8 @@ pub struct Broker {
     /// Set once receipts and log agree again after a restart.
     pub(crate) receipts_checked:
         tokio::sync::OnceCell<HashMap<StreamId, tokio::sync::OnceCell<()>>>,
+    // Keep a handoff, its ACK/NACK and expiration ordered on this leader.
+    delivery_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
@@ -344,6 +347,7 @@ impl Broker {
             meta,
             publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             receipts_checked: tokio::sync::OnceCell::new(),
+            delivery_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
             notifiers: RwLock::new(HashMap::new()),
@@ -1379,6 +1383,68 @@ impl Broker {
         }
     }
 
+    async fn delivery_guard(
+        &self,
+        id: &StreamId,
+        group: &str,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.raft()?;
+        // Groups of the same name on other streams have nothing to wait for.
+        let slot = publish_slot(&format!("{id}\0{group}"));
+        Some(self.delivery_locks[slot].lock().await)
+    }
+
+    // A zero deadline reserves a cursor position and records the number of
+    // *previous* handoffs. Even a leader running the old expiration loop will
+    // retry this reservation without charging an undelivered attempt.
+    fn initial_deadline(&self, visibility: i64) -> i64 {
+        if self.raft().is_some() {
+            0
+        } else {
+            now_ns().saturating_add(visibility)
+        }
+    }
+
+    async fn handoff(
+        &self,
+        id: &StreamId,
+        group: &str,
+        lease: &InFlightRecord,
+        visibility: i64,
+        tx: &mpsc::Sender<Delivery>,
+        event: CloudEventEnvelope,
+    ) -> bool {
+        if self.require_leader().is_err() {
+            return false;
+        }
+        let attempt = if lease.visible_at_ns == 0 {
+            lease.attempt.saturating_add(1)
+        } else {
+            lease.attempt
+        };
+        let delivery = Delivery {
+            delivery_id: lease.delivery_id.clone(),
+            namespace: id.namespace.clone(),
+            stream: id.name.clone(),
+            partition: lease.partition,
+            sequence: lease.sequence,
+            delivery_attempt: attempt,
+            event: Some(event),
+        };
+        if tx.send(delivery).await.is_err() {
+            return false;
+        }
+        if lease.visible_at_ns == 0 {
+            // The channel accepted the record. Replicate the same absolute
+            // deadline on every member, preserving the ID the client will ACK.
+            let mut active = lease.clone();
+            active.attempt = attempt;
+            active.visible_at_ns = now_ns().saturating_add(visibility);
+            return matches!(self.group_renew(id, group, lease, &active).await, Ok(true));
+        }
+        true
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run_group_subscription(
         &self,
@@ -1444,7 +1510,17 @@ impl Broker {
                         let _ = self.group_remove(&id, &group, &item.delivery_id).await;
                         continue;
                     };
-                    if item.attempt >= opts.max_deliveries {
+                    if item.visible_at_ns != 0 && item.attempt >= opts.max_deliveries {
+                        let _guard = self.delivery_guard(&id, &group).await;
+                        // An ACK may have committed while we waited for the guard.
+                        if self.raft().is_some()
+                            && !self
+                                .meta
+                                .list_in_flight(&id, &group)
+                                .is_ok_and(|leases| leases.contains(&item))
+                        {
+                            continue;
+                        }
                         if self
                             .send_to_dlq(&id, &group, rec, "max_deliveries exceeded")
                             .await
@@ -1454,26 +1530,25 @@ impl Broker {
                         }
                         continue;
                     }
+                    // Do not hold a group lock while waiting for channel capacity.
+                    // This subscription is the sole sender.
+                    if tx.capacity() == 0 && tx.reserve().await.is_err() {
+                        return;
+                    }
+                    let _guard = self.delivery_guard(&id, &group).await;
                     if let Ok(env) = stored_record_to_envelope(rec) {
                         let old = item.clone();
                         item.delivery_id = Uuid::now_v7().to_string();
-                        item.attempt = item.attempt.saturating_add(1);
+                        if self.raft().is_none() {
+                            item.attempt = item.attempt.saturating_add(1);
+                        }
                         item.consumer_id.clone_from(&opts.consumer_id);
-                        item.visible_at_ns = now_ns().saturating_add(vis_ns);
+                        item.visible_at_ns = self.initial_deadline(vis_ns);
                         if !matches!(self.group_renew(&id, &group, &old, &item).await, Ok(true)) {
                             continue;
                         }
 
-                        let delivery = Delivery {
-                            delivery_id: item.delivery_id,
-                            namespace: id.namespace.clone(),
-                            stream: id.name.clone(),
-                            partition: item.partition,
-                            sequence: item.sequence,
-                            delivery_attempt: item.attempt,
-                            event: Some(env),
-                        };
-                        if tx.send(delivery).await.is_err() {
+                        if !self.handoff(&id, &group, &item, vis_ns, &tx, env).await {
                             return;
                         }
                         delivered_any = true;
@@ -1559,14 +1634,17 @@ impl Broker {
                         let Ok(env) = stored_record_to_envelope(&rec) else {
                             return;
                         };
-                        let delivery_id = Uuid::now_v7().to_string();
+                        if tx.capacity() == 0 && tx.reserve().await.is_err() {
+                            return;
+                        }
+                        let _guard = self.delivery_guard(&id, &group).await;
                         let lease = InFlightRecord {
-                            delivery_id: delivery_id.clone(),
+                            delivery_id: Uuid::now_v7().to_string(),
                             partition: p,
                             sequence: rec.sequence,
                             consumer_id: opts.consumer_id.clone(),
-                            attempt: 1,
-                            visible_at_ns: now_ns().saturating_add(vis_ns),
+                            attempt: u32::from(self.raft().is_none()),
+                            visible_at_ns: self.initial_deadline(vis_ns),
                         };
                         if !matches!(
                             self.group_dispatch(&id, &group, cursor, &lease).await,
@@ -1576,16 +1654,7 @@ impl Broker {
                         }
                         cursor = rec.sequence;
 
-                        let delivery = Delivery {
-                            delivery_id,
-                            namespace: id.namespace.clone(),
-                            stream: id.name.clone(),
-                            partition: p,
-                            sequence: rec.sequence,
-                            delivery_attempt: 1,
-                            event: Some(env),
-                        };
-                        if tx.send(delivery).await.is_err() {
+                        if !self.handoff(&id, &group, &lease, vis_ns, &tx, env).await {
                             return;
                         }
                         dispatched += 1;
@@ -1620,8 +1689,9 @@ impl Broker {
         delivery_id: &str,
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
-        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        let _guard = self.delivery_guard(&id, group).await;
+        self.ready_leader().await?;
         let receipt_at_ns = self.audit_acks.load(Ordering::Acquire).then(now_ns);
         let removed = self
             .group_ack(&id, group, delivery_id, receipt_at_ns)
@@ -1682,8 +1752,9 @@ impl Broker {
         reason: &str,
         retry_delay_ms: u64,
     ) -> BrokerResult<NackOutcome> {
-        self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        let _guard = self.delivery_guard(&id, group).await;
+        self.ready_leader().await?;
         let meta = self
             .meta
             .get_stream(&id)?

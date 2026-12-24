@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "chaski"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chaski-agents",
  "chaski-auth",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-agents"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-auth"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-client"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "chaski-proto",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-db"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "chaski-agents",
  "chaski-core",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-gateway-a2a"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-gateway-ai"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-gateway-mcp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-log"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-proto"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "prost",
  "protox",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-schema"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "apache-avro",
  "chaski-core",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "chaski-server"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -82,7 +82,7 @@ Save the token to a file that the Prometheus user can read, set `CHASKI_METRICS_
 ## 5. Policy-as-Code Least-Privilege Tool Sandboxing & Auto-HITL Escalation
 - Declarative policies (`/admin/v1/auth/sandbox/policies`) restrict MCP `tools/call` per `agent_pattern` using `allowed_tools`, `denied_tools`, `allowed_streams`, parameter predicates (`eq`, `gt`, `contains`, `prefix`), sliding-window `max_calls_per_minute`, `hitl_risk_tools`, and `hitl_cost_threshold_usd`.
 - Policies apply to the authenticated agent. Leaving out `X-Chaski-Agent-Id` does not skip them.
-- Denied calls return `403 Forbidden`; high-risk or high-cost calls automatically create an Action-Bound HITL approval in `TaskManager` and return `202 Accepted` (`status: "hitl_approval_required"`).
+- Denied calls return `403 Forbidden`; high-risk or high-cost calls automatically create an Action-Bound HITL approval in `TaskManager` and return `202 Accepted` (`status: "hitl_approval_required"`). Once a person approves the call, repeating it runs it once. See [actions that need approval](tasks.md#actions-that-need-approval).
 
 ## 6. AI-Native Governance (`AGENTS.md` & `AgBOM`)
 - **AAIF `AGENTS.md`**: served live at `GET /AGENTS.md` so coding and runtime agents discover rules and endpoints automatically.
