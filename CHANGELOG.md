@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - With enforcement on, the MCP memory tools reach only the memories of the calling agent. Before, agents in the same namespace could read and replace the memories of each other. Naming another agent is refused, except for administrators. Agents that shared memories this way need a stream or a common credential.
+- **Upgrade note:** on a broker with enforcement on, an agent no longer finds entries saved under another `agent_id`, including its own full subject (`agent:a` instead of `a`). They are kept, and an administrator still sees them. To give them back to the agent, save them again as an administrator under its short name, with a new ID, and delete the old entries.
 - A memory ID in use by one agent cannot be taken over by another, on every broker.
 
 ## [0.10.1] - 2026-12-23 (Pre-GA)
