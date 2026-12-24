@@ -10,7 +10,7 @@ use chaski_proto::v1::StartPosition;
 use chaski_schema::{
     AvroSchemaFormat, JsonSchemaFormat, ProtobufSchemaFormat, SchemaFormat, SchemaType,
 };
-use chaski_server::{ServerConfig, run_version};
+use chaski_server::{ServerConfig, prepare_split_storage, run_version};
 use clap::{Parser, Subcommand};
 use tokio_stream::StreamExt;
 use tracing_subscriber::EnvFilter;
@@ -66,6 +66,12 @@ enum Commands {
         /// HTTP/SSE/WS listen address override.
         #[arg(long)]
         http_addr: Option<SocketAddr>,
+        /// Prepare empty data and metadata (`CHASKI_METADATA_DIR`) directories, then exit.
+        #[arg(long, conflicts_with = "migrate_split_storage")]
+        init_split_storage: bool,
+        /// Copy a stopped single-directory installation into them, then exit.
+        #[arg(long, value_name = "OLD_DATA_DIR")]
+        migrate_split_storage: Option<PathBuf>,
     },
     /// Manage streams.
     Streams {
@@ -450,6 +456,8 @@ async fn main() -> anyhow::Result<()> {
             data_dir,
             grpc_addr,
             http_addr,
+            init_split_storage,
+            migrate_split_storage,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -460,6 +468,9 @@ async fn main() -> anyhow::Result<()> {
             let (mut cfg, version) = ServerConfig::load_with_version(config.as_deref())?;
             if let Some(d) = data_dir {
                 cfg.data_dir = d;
+            }
+            if init_split_storage || migrate_split_storage.is_some() {
+                return prepare_split_storage(&cfg.data_dir, migrate_split_storage.as_deref());
             }
             if let Some(a) = grpc_addr {
                 cfg.grpc_addr = a;

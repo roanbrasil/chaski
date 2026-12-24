@@ -57,6 +57,7 @@ pub mod windows_http;
 
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -950,6 +951,22 @@ async fn serve_grpc(
             let _ = grpc_shutdown_rx.recv().await;
         })
         .await
+}
+
+/// Prepare separate data and metadata volumes while the broker is stopped. With `source`, copy a
+/// single-directory installation into them.
+///
+/// # Errors
+/// Fails without `CHASKI_METADATA_DIR` and on directories that are not empty and separate.
+pub fn prepare_split_storage(data: &Path, source: Option<&Path>) -> anyhow::Result<()> {
+    let metadata = std::env::var_os("CHASKI_METADATA_DIR")
+        .ok_or_else(|| anyhow::anyhow!("CHASKI_METADATA_DIR is required"))?;
+    let metadata = Path::new(&metadata);
+    match source {
+        Some(source) => chaski_core::volumes::migrate(source, data, metadata)?,
+        None => chaski_core::volumes::initialize(data, metadata)?,
+    }
+    Ok(())
 }
 
 /// Run the selected server profile with shared stream and transport semantics.

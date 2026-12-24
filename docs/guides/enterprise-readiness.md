@@ -15,7 +15,7 @@ export CHASKI_STREAM_ADMIN_TOKEN_FILE=/run/secrets/chaski-admin
 export CHASKI_AUDIT_ACKS=true
 export CHASKI_MAX_INFLIGHT_PUBLISH=16
 export CHASKI_SEGMENT_WRITERS=2
-chaski-server
+chaski server
 ```
 
 Use a secret manager to generate at least 32 random bytes, encoded as visible ASCII. The broker checks length and format, not entropy. Mount a regular file readable only by the service account (0400 or 0600 on Unix), in a trusted directory. A single trailing LF or CRLF is allowed. Maximum file credential length is 4,096 characters. Alternatively use CHASKI_STREAM_ADMIN_TOKEN. Setting both sources is rejected. Secrets load at startup. Rotate by restarting under a planned maintenance window and verify old credentials fail. Restore stream-access.redb with its matching stream metadata. Revoking an agent grant and rotating the administrator credential are separate operations.
