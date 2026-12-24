@@ -21,6 +21,9 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Allow path-only dev-dependencies (e.g. chaski-client -> chaski-server)
+# used to break circular publish graphs; Cargo strips them on publish.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

@@ -5,8 +5,8 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::get;
 
-const INDEX_HTML: &str = include_str!("../../../web/dist/index.html");
-const LOGO_JPG: &[u8] = include_bytes!("../../../assets/logo.jpg");
+const INDEX_HTML: &str = include_str!("../assets/index.html");
+const LOGO_JPG: &[u8] = include_bytes!("../assets/logo.jpg");
 
 /// Builds the router serving the embedded Chaski Web Console at `/ui` (and `/` redirect).
 pub fn build_ui_router() -> Router {
