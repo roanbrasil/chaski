@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The Linux archives run on systems with glibc 2.35 or later, such as Ubuntu 22.04. Those of 0.10.0 need glibc 2.38. The container image was not affected.
+- The release workflow keeps notes written by hand.
+
 ## [0.10.0] - 2026-12-23 (Pre-GA)
 
 > This version changes defaults, permissions and API formats. Read the upgrade notes first.
