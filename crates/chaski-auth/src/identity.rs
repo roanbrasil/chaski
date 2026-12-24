@@ -3,6 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::alphabet::URL_SAFE;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use chaski_core::now_ns;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -11,6 +14,7 @@ use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::error::{AuthError, AuthResult};
+use crate::mac::{constant_time_eq, hmac_sha256};
 use crate::replicated::Edit;
 use crate::store::SecurityStore;
 
@@ -18,6 +22,13 @@ pub(crate) const STORE_KEY_API_KEYS: &str = "auth.api_keys";
 /// Length of the key IDs issued by 0.9.0. Current ones have 32 characters.
 const OLD_KEY_ID_LEN: usize = 12;
 const OLD_KDF_ROUNDS: usize = 10_000;
+/// Writes no padding, as RFC 7515 requires, and accepts tokens that carry it.
+const JWT_BASE64: GeneralPurpose = GeneralPurpose::new(
+    &URL_SAFE,
+    GeneralPurposeConfig::new()
+        .with_encode_padding(false)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// Category of an authenticated Chaski principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,7 +339,7 @@ pub fn is_live(record: &ApiKeyRecord) -> bool {
 }
 
 fn random_token() -> String {
-    b64url_encode(&crate::privacy::random_key())
+    JWT_BASE64.encode(crate::privacy::random_key())
 }
 
 /// JWT claims payload supported by [`JwtVerifier`].
@@ -382,12 +393,12 @@ impl JwtVerifier {
     /// # Errors
     /// Returns [`AuthError::Json`] if serialization fails.
     pub fn mint(&self, claims: &JwtClaims) -> AuthResult<String> {
-        let header_b64 = b64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let header_b64 = JWT_BASE64.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
         let claims_json = serde_json::to_vec(claims)?;
-        let payload_b64 = b64url_encode(&claims_json);
+        let payload_b64 = JWT_BASE64.encode(&claims_json);
         let signing_input = format!("{header_b64}.{payload_b64}");
-        let sig = hmac_sha256(&self.secret, signing_input.as_bytes());
-        let sig_b64 = b64url_encode(&sig);
+        let sig = hmac_sha256(&self.secret, &[signing_input.as_bytes()]);
+        let sig_b64 = JWT_BASE64.encode(sig);
         Ok(format!("{signing_input}.{sig_b64}"))
     }
 
@@ -412,8 +423,8 @@ impl JwtVerifier {
         }
 
         let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let expected_sig = hmac_sha256(&self.secret, signing_input.as_bytes());
-        let actual_sig = b64url_decode(parts[2]).ok_or_else(|| {
+        let expected_sig = hmac_sha256(&self.secret, &[signing_input.as_bytes()]);
+        let actual_sig = JWT_BASE64.decode(parts[2]).map_err(|_| {
             AuthError::InvalidCredential("invalid JWT signature encoding".to_owned())
         })?;
         if actual_sig.len() != 32 || !constant_time_eq(&actual_sig, &expected_sig) {
@@ -422,7 +433,9 @@ impl JwtVerifier {
             ));
         }
 
-        let header: serde_json::Value = b64url_decode(parts[0])
+        let header: serde_json::Value = JWT_BASE64
+            .decode(parts[0])
+            .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .ok_or_else(|| AuthError::InvalidCredential("invalid JWT header".to_owned()))?;
         if header.get("alg").and_then(serde_json::Value::as_str) != Some("HS256") {
@@ -431,9 +444,9 @@ impl JwtVerifier {
             ));
         }
 
-        let payload_bytes = b64url_decode(parts[1]).ok_or_else(|| {
-            AuthError::InvalidCredential("invalid JWT payload encoding".to_owned())
-        })?;
+        let payload_bytes = JWT_BASE64
+            .decode(parts[1])
+            .map_err(|_| AuthError::InvalidCredential("invalid JWT payload encoding".to_owned()))?;
         let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|e| AuthError::InvalidCredential(format!("invalid JWT claims: {e}")))?;
 
@@ -547,106 +560,6 @@ fn derive_old_hash(salt: &str, secret: &str) -> [u8; 32] {
         digest = state.finalize().into();
     }
     digest
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut i_pad = [0x36u8; BLOCK];
-    let mut o_pad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        i_pad[i] ^= k_block[i];
-        o_pad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(i_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
-
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn b64url_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_TABLE[((n >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64_TABLE[(n & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn b64url_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            b'=' => continue,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
-        let n0 = chunk[0];
-        let n1 = chunk[1];
-        out.push((n0 << 2) | (n1 >> 4));
-        if chunk.len() > 2 {
-            let n2 = chunk[2];
-            out.push(((n1 & 0x0f) << 4) | (n2 >> 2));
-            if chunk.len() > 3 {
-                let n3 = chunk[3];
-                out.push(((n2 & 0x03) << 6) | n3);
-            }
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]

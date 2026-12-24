@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
+
 ## [0.10.1] - 2026-12-23 (Pre-GA)
 
 ### Fixed

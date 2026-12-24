@@ -4,9 +4,9 @@ use chaski_core::normalize_namespace;
 use std::collections::BTreeMap;
 
 use chaski_agents::{TaskArtifact, TaskRecord, TaskState};
+use chaski_auth::{constant_time_eq, hmac_sha256_hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 /// Pinned A2A protocol specification version.
 pub const A2A_PROTOCOL_VERSION: &str = "1.0";
@@ -102,7 +102,7 @@ impl A2aAgentCard {
         self.signatures.clear();
         let canonical = serde_json::to_vec(self).unwrap_or_default();
         let protected = format!(r#"{{"alg":"HS256","kid":"{key_id}"}}"#);
-        let sig = hmac_sha256_hex(secret, protected.as_bytes(), &canonical);
+        let sig = hmac_sha256_hex(secret, &[protected.as_bytes(), b".", &canonical]);
         self.signatures.push(AgentCardSignature {
             protected,
             signature: sig,
@@ -118,45 +118,9 @@ impl A2aAgentCard {
         let mut unsigned = self.clone();
         unsigned.signatures.clear();
         let canonical = serde_json::to_vec(&unsigned).unwrap_or_default();
-        let expected = hmac_sha256_hex(secret, first.protected.as_bytes(), &canonical);
-        first.signature == expected
+        let expected = hmac_sha256_hex(secret, &[first.protected.as_bytes(), b".", &canonical]);
+        constant_time_eq(first.signature.as_bytes(), expected.as_bytes())
     }
-}
-
-fn hmac_sha256_hex(key: &[u8], header: &[u8], payload: &[u8]) -> String {
-    // Standard HMAC-SHA256 (RFC 2104) implemented in pure Rust over sha2::Sha256.
-    const BLOCK: usize = 64;
-    let mut k_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut i_pad = [0x36u8; BLOCK];
-    let mut o_pad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        i_pad[i] ^= k_block[i];
-        o_pad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(i_pad);
-    inner.update(header);
-    inner.update(b".");
-    inner.update(payload);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    let mac = outer.finalize();
-
-    let mut hex = String::with_capacity(64);
-    for b in mac {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
 }
 
 /// Canonical A2A `v1.0` task state strings mapped 1-to-1 with [`TaskState`].
