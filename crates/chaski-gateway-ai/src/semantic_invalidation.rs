@@ -107,6 +107,9 @@ pub struct KnowledgeChangeEvent {
     /// Optional embedding vector describing the event semantically.
     #[serde(default)]
     pub event_embedding: Option<Vec<f32>>,
+    /// Model and revision that produced `event_embedding`.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
 }
 
 /// Cached semantic decision with explicit, implicit (spatial/topic), and field dependencies.
@@ -120,9 +123,13 @@ pub struct GroundedCacheEntry {
     pub query_sha256: String,
     /// Query embedding vector.
     pub query_embedding: Vec<f32>,
+    /// Model and revision that produced `query_embedding` (e.g. `"bge-m3@r2"`). Vectors are
+    /// compared only when both sides declare the same value, or neither declares one.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
     /// Cached answer / decision payload.
     pub answer: serde_json::Value,
-    /// Model & embedding version that produced this decision (for reproducible replay).
+    /// Version of the model that produced this answer. Recorded for replay, never compared.
     pub model_version: String,
     /// Estimated prompt+completion tokens saved per cache hit.
     pub estimated_tokens: u64,
@@ -174,6 +181,9 @@ pub struct DecisionEvidenceRecord {
     pub similarity: Option<f32>,
     /// Model version that produced the decision.
     pub model_version: String,
+    /// Embedding model declared by the lookup.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
     /// Evidence IDs grounding the decision.
     pub evidence_ids: Vec<String>,
     /// Cache invalidation epoch at lookup time.
@@ -183,6 +193,9 @@ pub struct DecisionEvidenceRecord {
 /// Optional grey-zone predicate and multi-agent causal consistency constraints for cache lookup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LookupOptions {
+    /// Model and revision that produced the query vector. Entries of any other model are skipped.
+    #[serde(default)]
+    pub embedding_model: Option<String>,
     /// Causal fence (TRACE 2026 / MVCC): reject cached entries inserted before this epoch.
     #[serde(default)]
     pub min_causal_epoch: Option<u64>,
@@ -225,6 +238,8 @@ pub struct SemanticInvalidationStats {
     pub grey_zone_rejections: u64,
     /// Stale reads blocked by multi-agent causal epoch / vector-clock fences.
     pub causal_fence_rejections: u64,
+    /// Entries skipped at lookup because another embedding model produced their vector.
+    pub embedding_model_rejections: u64,
     /// Current online-adapted cosine similarity threshold.
     pub current_similarity_threshold: f32,
 }
@@ -250,6 +265,7 @@ pub struct EventDrivenSemanticCache {
     grey_zone_verified_hits: AtomicU64,
     grey_zone_rejections: AtomicU64,
     causal_fence_rejections: AtomicU64,
+    embedding_model_rejections: AtomicU64,
 }
 
 impl Default for EventDrivenSemanticCache {
@@ -282,6 +298,7 @@ impl EventDrivenSemanticCache {
             grey_zone_verified_hits: AtomicU64::new(0),
             grey_zone_rejections: AtomicU64::new(0),
             causal_fence_rejections: AtomicU64::new(0),
+            embedding_model_rejections: AtomicU64::new(0),
         }
     }
 
@@ -377,6 +394,12 @@ impl EventDrivenSemanticCache {
                 if entry.namespace != namespace {
                     continue;
                 }
+                // Cosine similarity has no meaning across embedding spaces.
+                if entry.embedding_model != opts.embedding_model {
+                    self.embedding_model_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 // 1. Multi-agent causal epoch fence (TRACE 2026 / MVCC).
                 if opts
                     .min_causal_epoch
@@ -441,6 +464,7 @@ impl EventDrivenSemanticCache {
                 matched_entry_id: Some(matched.entry_id.clone()),
                 similarity: Some(sim),
                 model_version: matched.model_version.clone(),
+                embedding_model: opts.embedding_model.clone(),
                 evidence_ids: matched.evidence_ids.clone(),
                 invalidation_epoch: epoch,
             })
@@ -453,6 +477,7 @@ impl EventDrivenSemanticCache {
                 matched_entry_id: None,
                 similarity: None,
                 model_version: String::new(),
+                embedding_model: opts.embedding_model.clone(),
                 evidence_ids: Vec::new(),
                 invalidation_epoch: epoch,
             })
@@ -523,9 +548,11 @@ impl EventDrivenSemanticCache {
                             }
                             None => false,
                         };
+                        // A vector of another model cannot rule out an impact, so the entry goes.
                         let semantic_hit = event.event_embedding.as_deref().is_some_and(|emb| {
-                            cosine_similarity(emb, &entry.query_embedding)
-                                >= self.implicit_impact_threshold
+                            entry.embedding_model != event.embedding_model
+                                || cosine_similarity(emb, &entry.query_embedding)
+                                    >= self.implicit_impact_threshold
                         });
                         // If both spatial constraint and geo_point exist, require spatial containment
                         // so a hotel opening in Tokyo (or outside R_k) never invalidates Montreal cache.
@@ -596,6 +623,7 @@ impl EventDrivenSemanticCache {
             grey_zone_verified_hits: self.grey_zone_verified_hits.load(Ordering::Relaxed),
             grey_zone_rejections: self.grey_zone_rejections.load(Ordering::Relaxed),
             causal_fence_rejections: self.causal_fence_rejections.load(Ordering::Relaxed),
+            embedding_model_rejections: self.embedding_model_rejections.load(Ordering::Relaxed),
             current_similarity_threshold: *self.similarity_threshold.read().await,
         }
     }
@@ -652,6 +680,7 @@ mod tests {
                 query_embedding: vec![1.0, 0.0, 0.0],
                 answer: json!({ "hotels": ["hotel-a", "hotel-b", "hotel-c"] }),
                 model_version: "bge-m3+gpt-4o-2026".to_owned(),
+                embedding_model: None,
                 estimated_tokens: 1800,
                 entity_deps: HashSet::from([
                     "poi:hotel-a".to_owned(),
@@ -692,6 +721,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: Some((45.47, -73.74)),
                 event_embedding: None,
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_phone.explicit_invalidated, Vec::<String>::new());
@@ -709,6 +739,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: Some((35.68, 139.76)),
                 event_embedding: Some(vec![1.0, 0.0, 0.0]),
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_tokyo.implicit_invalidated, Vec::<String>::new());
@@ -726,6 +757,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: Some((45.468, -73.745)),
                 event_embedding: Some(vec![0.95, 0.1, 0.0]),
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_yul_new.implicit_invalidated, vec!["cache-yul-hotels"]);
@@ -764,6 +796,7 @@ mod tests {
                     query_embedding: vec![1.0, 0.0],
                     answer: json!({ "ok": true }),
                     model_version: "v1".to_owned(),
+                    embedding_model: None,
                     estimated_tokens: 500,
                     entity_deps: HashSet::from(["poi:1".to_owned()]),
                     relevant_fields: HashSet::from(["status".to_owned()]),
@@ -787,6 +820,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: None,
                 event_embedding: None,
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_del.explicit_invalidated, vec!["c-a"]);
@@ -803,6 +837,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: None,
                 event_embedding: None,
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_pol.implicit_invalidated, vec!["c-b"]);
@@ -821,6 +856,7 @@ mod tests {
                 query_embedding: vec![1.0, 0.0, 0.0],
                 answer: json!({ "hotels": ["h1", "h2", "h3"] }),
                 model_version: "bge-m3+gpt-4o-2026".to_owned(),
+                embedding_model: None,
                 estimated_tokens: 1800,
                 entity_deps: HashSet::from(["h1".to_owned(), "h2".to_owned(), "h3".to_owned()]),
                 relevant_fields: HashSet::from(["category".to_owned(), "coordinates".to_owned()]),
@@ -847,6 +883,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: Some((45.493, -73.7408)),
                 event_embedding: Some(vec![1.0, 0.0, 0.0]),
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_far.implicit_invalidated, Vec::<String>::new());
@@ -863,6 +900,7 @@ mod tests {
                 topic_tags: HashSet::from(["hotel".to_owned()]),
                 geo_point: Some((45.473, -73.7408)),
                 event_embedding: Some(vec![1.0, 0.0, 0.0]),
+                embedding_model: None,
             })
             .await;
         assert_eq!(r_near.implicit_invalidated, vec!["cache-yul-rk"]);
@@ -879,6 +917,7 @@ mod tests {
                 query_embedding: vec![1.0, 0.0, 0.0],
                 answer: json!({ "open": true }),
                 model_version: "v1".to_owned(),
+                embedding_model: None,
                 estimated_tokens: 900,
                 entity_deps: HashSet::from(["poi:hotel-a".to_owned()]),
                 relevant_fields: HashSet::from(["status".to_owned()]),

@@ -87,6 +87,9 @@ struct GuardedPublishRequest {
     canonical_effect: String,
     #[serde(default)]
     intent_embedding: Vec<f32>,
+    /// Model and revision that produced `intent_embedding`.
+    #[serde(default)]
+    embedding_model: Option<String>,
     #[serde(default)]
     occurred_at_secs: Option<u64>,
     #[serde(default)]
@@ -285,6 +288,7 @@ async fn guarded_publish(
                         } else {
                             Some(req.intent_embedding)
                         },
+                        embedding_model: req.embedding_model,
                     };
                     Some(state.semantic_cache.on_knowledge_event(&event).await)
                 } else {
