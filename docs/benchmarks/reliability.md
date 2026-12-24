@@ -20,7 +20,7 @@ For existing single-directory installations, stop all writers and verify a resto
 ```sh
 export CHASKI_DATA_DIR=/mnt/segments/chaski
 export CHASKI_METADATA_DIR=/mnt/metadata/chaski
-chaski-server --migrate-split-storage /srv/chaski-old
+chaski server --migrate-split-storage /srv/chaski-old
 ```
 
 The source meta.redb must open read-only under a database lock. Reject overlapping paths, nonempty destinations, links inside the tree and special files. The copy is synced and checked with SHA-256 before binding the new metadata copy and completing the volume pair. Keep the old source offline. Start with both variables and verify replay and deduplication before allowing writes. On failure preserve the failed copy for inspection and retry with fresh destinations. Roll back to the original directory only before new writes or after reconciling them. Existing split-to-split moves and live migrations are outside this tool. See [Pillai et al., OSDI 2014](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai) and [Rebello et al., ATC 2020](https://www.usenix.org/conference/atc20/presentation/rebello) on crash consistency and sync failures.

@@ -172,8 +172,8 @@ device separation. Set both variables for the initializer and every server start
 ```sh
 export CHASKI_DATA_DIR=/srv/chaski/data
 export CHASKI_METADATA_DIR=/srv/metadata/chaski
-chaski-server --init-split-storage
-chaski-server
+chaski server --init-split-storage
+chaski server
 ```
 
 The first command provisions the pair offline and exits. It refuses existing
