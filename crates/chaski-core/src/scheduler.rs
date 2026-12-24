@@ -12,6 +12,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
+use croner::Cron;
+use croner::parser::{CronParser, Seconds, Year};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -49,7 +53,7 @@ pub struct CreateScheduleRequest {
     /// Fixed interval in milliseconds (takes precedence when > 0).
     #[serde(default)]
     pub interval_ms: u64,
-    /// Optional human/cron expression (e.g. `"@every 5s"`, `"@hourly"`, `"*/5 * * * *"`).
+    /// Optional expression: `"@every 5s"`, or five-field cron in UTC (`"0 9 * * MON"`, `"@hourly"`).
     #[serde(default)]
     pub cron: Option<String>,
     /// Optional maximum number of firings before auto-pausing.
@@ -79,7 +83,8 @@ pub struct ScheduleRecord {
     pub partition_key: String,
     /// JSON payload emitted on each firing.
     pub payload: serde_json::Value,
-    /// Effective firing interval in milliseconds.
+    /// Firing interval in milliseconds. For a cron expression, the distance between the two
+    /// firings that follow the last change of this record.
     pub interval_ms: u64,
     /// Original cron/interval expression, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,82 +131,101 @@ pub struct FireResult {
     pub sequence: u64,
 }
 
-/// Parses a lightweight schedule expression into an interval in milliseconds.
+/// When a schedule fires.
+enum Cadence {
+    /// A fixed distance after each firing.
+    Every(u64),
+    /// Calendar times in UTC.
+    Calendar(Box<Cron>),
+}
+
+impl Cadence {
+    /// Accepts `@every <N><ms|s|m|h>`, a five-field cron expression, or an alias such as
+    /// `@hourly`, `@daily` or `@weekly`.
+    fn parse(expr: &str) -> BrokerResult<Self> {
+        let trimmed = expr.trim();
+        if let Some(rest) = trimmed.strip_prefix("@every ") {
+            return parse_every(rest.trim(), expr).map(Self::Every);
+        }
+        let pattern = if trimmed == "@minutely" {
+            "* * * * *"
+        } else {
+            trimmed
+        };
+        CronParser::builder()
+            .seconds(Seconds::Disallowed)
+            .year(Year::Disallowed)
+            .build()
+            .parse(pattern)
+            .map(|cron| Self::Calendar(Box::new(cron)))
+            .map_err(|e| {
+                BrokerError::InvalidArgument(format!(
+                    "unsupported schedule expression '{expr}': {e} (expected @every <N><ms|s|m|h> or cron)"
+                ))
+            })
+    }
+
+    /// First firing after `now`.
+    fn next_after(&self, now: i64) -> BrokerResult<i64> {
+        match self {
+            Self::Every(ms) => Ok(now.saturating_add(ms_to_ns(*ms))),
+            Self::Calendar(cron) => Timestamp::from_nanosecond(i128::from(now))
+                .ok()
+                .map(|at| at.to_zoned_datetime(TimeZone::UTC))
+                .and_then(|at| cron.find_next_occurrence(&at, false).ok())
+                .and_then(|at| i64::try_from(at.timestamp().as_nanosecond()).ok())
+                .ok_or_else(|| {
+                    BrokerError::InvalidArgument("schedule expression never fires".to_owned())
+                }),
+        }
+    }
+
+    /// Distance between the next two firings, in milliseconds.
+    fn interval_ms(&self, now: i64) -> BrokerResult<u64> {
+        if let Self::Every(ms) = self {
+            return Ok(*ms);
+        }
+        let first = self.next_after(now)?;
+        let gap = self.next_after(first)?.saturating_sub(first);
+        Ok(u64::try_from(gap / 1_000_000).unwrap_or(MIN_INTERVAL_MS))
+    }
+}
+
+/// Parses a schedule expression and returns the distance between its next two firings in
+/// milliseconds. For a cron expression the distance can change from one firing to the next.
 ///
 /// Supported formats:
 /// - `"@every <N>ms"`, `"@every <N>s"`, `"@every <N>m"`, `"@every <N>h"`
-/// - `"@minutely"`, `"@hourly"`, `"@daily"`
-/// - Simple 5-field step cron: `"*/N * * * *"` (every N minutes) or `"* * * * *"` (every 1 minute)
+/// - Five-field cron in UTC, for example `"*/5 * * * *"` or `"0 9 * * MON"`
+/// - `"@minutely"`, `"@hourly"`, `"@daily"`, `"@weekly"`, `"@monthly"`, `"@yearly"`
 ///
 /// # Errors
-/// Returns [`BrokerError::InvalidArgument`] if the expression cannot be parsed or is below
-/// [`MIN_INTERVAL_MS`].
+/// Returns [`BrokerError::InvalidArgument`] if the expression cannot be parsed, never fires or is
+/// below [`MIN_INTERVAL_MS`].
 pub fn parse_schedule_expr(expr: &str) -> BrokerResult<u64> {
-    let trimmed = expr.trim();
-    if let Some(rest) = trimmed.strip_prefix("@every ") {
-        let token = rest.trim();
-        let ms = if let Some(n) = token.strip_suffix("ms") {
-            parse_pos_u64(n, expr)?
-        } else if let Some(n) = token.strip_suffix('s') {
-            parse_pos_u64(n, expr)?.saturating_mul(1_000)
-        } else if let Some(n) = token.strip_suffix('m') {
-            parse_pos_u64(n, expr)?.saturating_mul(60_000)
-        } else if let Some(n) = token.strip_suffix('h') {
-            parse_pos_u64(n, expr)?.saturating_mul(3_600_000)
-        } else {
-            return Err(BrokerError::InvalidArgument(format!(
-                "unsupported @every unit in '{expr}' (use ms, s, m, or h)"
-            )));
-        };
-        if ms < MIN_INTERVAL_MS {
-            return Err(BrokerError::InvalidArgument(format!(
-                "schedule interval {ms}ms is below minimum {MIN_INTERVAL_MS}ms"
-            )));
-        }
-        return Ok(ms);
-    }
+    Cadence::parse(expr)?.interval_ms(now_ns())
+}
 
-    match trimmed {
-        "@minutely" => return Ok(60_000),
-        "@hourly" => return Ok(3_600_000),
-        "@daily" => return Ok(86_400_000),
-        _ => {}
+fn parse_every(token: &str, expr: &str) -> BrokerResult<u64> {
+    let ms = if let Some(n) = token.strip_suffix("ms") {
+        parse_pos_u64(n, expr)?
+    } else if let Some(n) = token.strip_suffix('s') {
+        parse_pos_u64(n, expr)?.saturating_mul(1_000)
+    } else if let Some(n) = token.strip_suffix('m') {
+        parse_pos_u64(n, expr)?.saturating_mul(60_000)
+    } else if let Some(n) = token.strip_suffix('h') {
+        parse_pos_u64(n, expr)?.saturating_mul(3_600_000)
+    } else {
+        return Err(BrokerError::InvalidArgument(format!(
+            "unsupported @every unit in '{expr}' (use ms, s, m, or h)"
+        )));
+    };
+    if ms < MIN_INTERVAL_MS {
+        return Err(BrokerError::InvalidArgument(format!(
+            "schedule interval {ms}ms is below minimum {MIN_INTERVAL_MS}ms"
+        )));
     }
-
-    // Simple 5-field cron: minute hour dom month dow
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() == 5 {
-        if parts[0] == "*"
-            && parts[1] == "*"
-            && parts[2] == "*"
-            && parts[3] == "*"
-            && parts[4] == "*"
-        {
-            return Ok(60_000);
-        }
-        if let Some(step) = parts[0].strip_prefix("*/")
-            && parts[1] == "*"
-            && parts[2] == "*"
-            && parts[3] == "*"
-            && parts[4] == "*"
-        {
-            let mins = parse_pos_u64(step, expr)?;
-            return Ok(mins.saturating_mul(60_000));
-        }
-        if parts[0] == "0"
-            && let Some(step) = parts[1].strip_prefix("*/")
-            && parts[2] == "*"
-            && parts[3] == "*"
-            && parts[4] == "*"
-        {
-            let hours = parse_pos_u64(step, expr)?;
-            return Ok(hours.saturating_mul(3_600_000));
-        }
-    }
-
-    Err(BrokerError::InvalidArgument(format!(
-        "unsupported schedule expression '{expr}' (expected @every <N><ms|s|m|h>, @minutely/@hourly/@daily, or */N * * * *)"
-    )))
+    Ok(ms)
 }
 
 fn parse_pos_u64(raw: &str, expr: &str) -> BrokerResult<u64> {
@@ -228,11 +252,26 @@ fn find<'a>(
         .ok_or_else(|| BrokerError::InvalidArgument(format!("schedule '{id}' not found")))
 }
 
+/// Sets the next firing after `now`. A saved expression that no longer parses keeps its interval.
+fn plan_next(entry: &mut ScheduleRecord, now: i64) {
+    let planned = entry.cron.as_deref().and_then(|expr| {
+        let cadence = Cadence::parse(expr).ok()?;
+        Some((
+            cadence.next_after(now).ok()?,
+            cadence.interval_ms(now).ok()?,
+        ))
+    });
+    (entry.next_fire_at_ns, entry.interval_ms) = planned.unwrap_or_else(|| {
+        let next = now.saturating_add(ms_to_ns(entry.interval_ms));
+        (next, entry.interval_ms)
+    });
+}
+
 /// Counts one firing. Missed intervals are coalesced instead of caught up in a burst.
 fn advance(entry: &mut ScheduleRecord, now: i64) {
     entry.run_count = entry.run_count.saturating_add(1);
     entry.last_fired_at_ns = Some(now);
-    entry.next_fire_at_ns = now.saturating_add(ms_to_ns(entry.interval_ms));
+    plan_next(entry, now);
     if entry.max_runs.is_some_and(|max| entry.run_count >= max) {
         entry.paused = true;
     }
@@ -292,16 +331,19 @@ impl EventScheduler {
             ));
         }
 
-        let interval_ms = if req.interval_ms > 0 {
+        // An explicit interval wins, so the record does not keep an expression it ignores.
+        let now = now_ns();
+        let (cron, interval_ms) = if req.interval_ms > 0 {
             if req.interval_ms < MIN_INTERVAL_MS {
                 return Err(BrokerError::InvalidArgument(format!(
                     "interval_ms {} is below minimum {MIN_INTERVAL_MS}ms",
                     req.interval_ms
                 )));
             }
-            req.interval_ms
-        } else if let Some(expr) = req.cron.as_deref() {
-            parse_schedule_expr(expr)?
+            (None, req.interval_ms)
+        } else if let Some(expr) = req.cron {
+            let interval_ms = Cadence::parse(&expr)?.interval_ms(now)?;
+            (Some(expr), interval_ms)
         } else {
             return Err(BrokerError::InvalidArgument(
                 "either interval_ms or cron expression must be provided".to_owned(),
@@ -313,10 +355,8 @@ impl EventScheduler {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("sched-{}", Uuid::now_v7()));
         let namespace = normalize_namespace(&req.namespace);
-        let now = now_ns();
-        let cadence_ns = ms_to_ns(interval_ms);
 
-        let rec = ScheduleRecord {
+        let mut rec = ScheduleRecord {
             id: id.clone(),
             namespace: namespace.clone(),
             stream: req.stream,
@@ -324,14 +364,15 @@ impl EventScheduler {
             partition_key: req.partition_key,
             payload: req.payload,
             interval_ms,
-            cron: req.cron,
+            cron,
             max_runs: req.max_runs,
             paused: req.paused,
             run_count: 0,
             created_at_ns: now,
-            next_fire_at_ns: now.saturating_add(cadence_ns),
+            next_fire_at_ns: now,
             last_fired_at_ns: None,
         };
+        plan_next(&mut rec, now);
 
         self.schedules
             .change(|map| {
@@ -389,7 +430,7 @@ impl EventScheduler {
             .change(|map| {
                 let entry = find(map, id)?;
                 entry.paused = false;
-                entry.next_fire_at_ns = now_ns().saturating_add(ms_to_ns(entry.interval_ms));
+                plan_next(entry, now_ns());
                 Ok(entry.clone())
             })
             .await?;
