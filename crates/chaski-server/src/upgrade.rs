@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn old_registrations_are_taken_over_once() {
         let dir = tempfile::tempdir().unwrap();
-        let control = SealedStore::with_kek(&dir.path().join("c.redb"), Some(&[7; 32])).unwrap();
+        let control = SealedStore::with_kek(&dir.path().join("c.redb"), None).unwrap();
         let security = SecurityStore::open(&dir.path().join("security.redb")).unwrap();
         std::fs::write(dir.path().join("schedules.json"), r#"[{"id":"s1"}]"#).unwrap();
         std::fs::write(
