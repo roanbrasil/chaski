@@ -520,3 +520,120 @@ async fn readiness_detects_detached_metadata_and_recovers_without_restart() {
         assert_eq!(request("readyz").await.unwrap().status(), 200);
     }
 }
+
+/// Kills the broker at different moments of a cancellation that covers many tasks.
+#[tokio::test]
+async fn a_killed_cancellation_can_be_repeated_without_a_second_outcome() {
+    const CHILDREN: usize = 12;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = async |url: String, body: Value| -> Value {
+        let sent = http.post(url).json(&body).send().await.unwrap();
+        sent.error_for_status().unwrap().json().await.unwrap()
+    };
+    let events = async |base: &str, stream: &str, kind: &str| {
+        let url = format!("{base}/v1/namespaces/default/streams/{stream}/events?limit=500");
+        let page: Value = http.get(url).send().await.unwrap().json().await.unwrap();
+        page.to_string().matches(kind).count()
+    };
+    let agent = json!({ "agent_id": "worker", "name": "worker", "version": "1", "model": "m",
+        "capabilities": [{ "name": "work" }], "max_concurrency": 100,
+        "heartbeat_ttl_ms": 600_000 });
+    for delay in [0, 2, 5, 10, 25] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, base, _) = start_with(dir.path(), &[]).await;
+        send(format!("{base}/admin/v1/agents"), agent.clone()).await;
+        let submit = async |parent: Option<&str>| {
+            let body = json!({ "capability": "work", "parent_task_id": parent });
+            let task = send(format!("{base}/admin/v1/tasks"), body).await;
+            task["task_id"].as_str().unwrap().to_owned()
+        };
+        let done = submit(None).await;
+        for state in ["WORKING", "COMPLETED"] {
+            let url = format!("{base}/admin/v1/tasks/{done}/transition");
+            send(url, json!({ "state": state })).await;
+        }
+        let root = submit(None).await;
+        let mut family = vec![root.clone()];
+        for _ in 0..CHILDREN {
+            family.push(submit(Some(&root)).await);
+        }
+        let request = http
+            .post(format!("{base}/a2a/v1/tasks/{root}:cancel"))
+            .json(&json!({}));
+        let cancel = tokio::spawn(request.send());
+        sleep(Duration::from_millis(delay)).await;
+        drop(server);
+        let _ = cancel.await;
+
+        let (_server, base, _) = start_with(dir.path(), &[]).await;
+        send(format!("{base}/admin/v1/agents"), agent.clone()).await;
+        let state = async |id: &str| {
+            let url = format!("{base}/admin/v1/tasks/{id}");
+            let task: Value = http.get(url).send().await.unwrap().json().await.unwrap();
+            task["state"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(state(&done).await, "COMPLETED");
+        if state(&root).await == "CANCELED" {
+            for id in &family {
+                assert_eq!(state(id).await, "CANCELED", "left behind after {delay} ms");
+            }
+        }
+        send(format!("{base}/a2a/v1/tasks/{root}:cancel"), json!({})).await;
+        for id in &family {
+            assert_eq!(state(id).await, "CANCELED");
+        }
+        for stream in ["_sys.tasks", "agent.worker.tasks"] {
+            let canceled = events(&base, stream, "chaski.task.canceled").await;
+            assert_eq!(canceled, family.len(), "{stream} after {delay} ms");
+        }
+        assert_eq!(
+            events(&base, "_sys.tasks", "chaski.task.completed").await,
+            1
+        );
+        let agents = http.get(format!("{base}/admin/v1/agents")).send().await;
+        let agents: Value = agents.unwrap().json().await.unwrap();
+        assert!(agents.to_string().contains("\"in_flight\":0"), "{agents}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_signal_does_not_wait_for_consumers_to_leave() {
+    tokio::join!(
+        stop_with_consumers("default"),
+        stop_with_consumers("lightweight")
+    );
+}
+
+#[cfg(unix)]
+async fn stop_with_consumers(version: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, base, mut client) =
+        start_with(dir.path(), &[("CHASKI_VERSION", version)]).await;
+    let http = reqwest::Client::new();
+    seed(&http, &base).await;
+    let mut grpc = client
+        .subscribe("default", "orders", "grpc", StartPosition::Earliest)
+        .await
+        .unwrap();
+    let received = timeout(Duration::from_secs(10), grpc.message()).await;
+    assert!(received.unwrap().unwrap().is_some());
+    let url = format!("{base}/v1/namespaces/default/streams/orders/subscribe?group=sse");
+    let sse = http.get(url).send().await.unwrap();
+    assert_eq!(sse.status(), 200);
+
+    let stopped = Command::new("kill").arg(server.0.id().to_string()).status();
+    assert!(stopped.unwrap().success());
+    let exit = timeout(Duration::from_secs(9), async {
+        loop {
+            if let Some(status) = server.0.try_wait().unwrap() {
+                return status;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("still running with open streams");
+    assert!(exit.success(), "{version}: {exit}");
+    drop((grpc, sse));
+}

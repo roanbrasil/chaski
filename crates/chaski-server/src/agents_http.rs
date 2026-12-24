@@ -3,17 +3,20 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_agents::{
-    AgentCard, AgentError, AgentRegistry, CosineSemanticRouter, ObjectStore, ReplicatedKv,
-    RoutingStrategy, TaskManager, TaskState,
+    AgentCard, AgentError, AgentRegistry, CosineSemanticRouter, NewTask, ObjectStore, ReplicatedKv,
+    RoutingStrategy, TaskManager, TaskRecord, TaskState,
 };
+use chaski_auth::{Action, AuthError};
 use chaski_core::now_ns;
 use serde::Deserialize;
+
+use crate::boundary::{Caller, auth_error_response};
 
 #[derive(Clone)]
 struct AgentsState {
@@ -106,6 +109,7 @@ pub fn build_agents_router(
         .route("/admin/v1/objects", post(put_object))
         .route("/admin/v1/objects/{hash}", get(get_object))
         .with_state(state)
+        .layer(axum::middleware::from_fn(crate::boundary::finish_request))
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,7 +359,7 @@ struct SubmitTaskBody {
 async fn submit_task(
     State(state): State<AgentsState>,
     Json(body): Json<SubmitTaskBody>,
-) -> (StatusCode, Json<serde_json::Value>) {
+) -> Result<(StatusCode, Json<serde_json::Value>), AgentHttpError> {
     let routed = state
         .registry
         .route_capability(
@@ -369,30 +373,47 @@ async fn submit_task(
         .map(|c| c.agent_id);
     let task = state
         .tasks
-        .submit_task(
-            &body.namespace,
-            body.capability,
-            routed,
-            body.parent_task_id,
-            body.input,
-            body.deadline_ns,
-        )
-        .await;
-    (
+        .submit(NewTask {
+            namespace: body.namespace,
+            capability: body.capability,
+            holds_slot: routed.is_some(),
+            assigned_agent_id: routed,
+            parent_task_id: body.parent_task_id,
+            input: body.input,
+            deadline_ns: body.deadline_ns,
+            ..NewTask::default()
+        })
+        .await?;
+    Ok((
         StatusCode::CREATED,
         Json(serde_json::to_value(task).unwrap_or_default()),
-    )
+    ))
+}
+
+/// Fetches a task the caller may see. A task of another tenant looks like one that does not exist.
+async fn visible_task(
+    state: &AgentsState,
+    caller: Option<&Caller>,
+    task_id: &str,
+) -> Result<TaskRecord, Response> {
+    let missing = || AgentHttpError(AgentError::TaskNotFound(task_id.to_owned())).into_response();
+    let task = state.tasks.get_task(task_id).await.ok_or_else(missing)?;
+    if let Some(caller) = caller {
+        caller
+            .check(Action::ManageAgents, &task.namespace, "agents")
+            .await
+            .map_err(|_| missing())?;
+    }
+    Ok(task)
 }
 
 async fn get_task(
+    caller: Option<Extension<Caller>>,
     State(state): State<AgentsState>,
     Path(task_id): Path<String>,
-) -> Result<Json<serde_json::Value>, AgentHttpError> {
-    let task = state
-        .tasks
-        .get_task(&task_id)
-        .await
-        .ok_or(AgentError::TaskNotFound(task_id))?;
+) -> Result<Json<serde_json::Value>, Response> {
+    let caller = caller.map(|Extension(caller)| caller);
+    let task = visible_task(&state, caller.as_ref(), &task_id).await?;
     Ok(Json(serde_json::to_value(task).unwrap_or_default()))
 }
 
@@ -403,15 +424,29 @@ struct TransitionBody {
     error: Option<String>,
 }
 
+/// Reports progress on a task. Only its assigned agent and operators may do that.
 async fn transition_task(
+    caller: Option<Extension<Caller>>,
     State(state): State<AgentsState>,
     Path(task_id): Path<String>,
     Json(body): Json<TransitionBody>,
-) -> Result<Json<serde_json::Value>, AgentHttpError> {
+) -> Result<Json<serde_json::Value>, Response> {
+    if let Some(Extension(caller)) = caller
+        && !caller.is_operator()
+    {
+        let task = visible_task(&state, Some(&caller), &task_id).await?;
+        let assigned = task.assigned_agent_id.map(|id| format!("agent:{id}"));
+        if assigned != Some(caller.principal().subject) {
+            return Err(auth_error_response(&AuthError::Forbidden(
+                "only the assigned agent may report on this task".to_owned(),
+            )));
+        }
+    }
     let task = state
         .tasks
         .transition(&task_id, body.state, body.result, body.error)
-        .await?;
+        .await
+        .map_err(|e| AgentHttpError(e).into_response())?;
     Ok(Json(serde_json::to_value(task).unwrap_or_default()))
 }
 
@@ -599,7 +634,7 @@ async fn get_object(
     Ok(data)
 }
 
-struct AgentHttpError(AgentError);
+pub(crate) struct AgentHttpError(AgentError);
 
 impl From<AgentError> for AgentHttpError {
     fn from(err: AgentError) -> Self {

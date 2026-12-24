@@ -56,6 +56,21 @@ pub trait RegistryStore: std::fmt::Debug + Send + Sync {
     }
 }
 
+/// A [`RegistryStore`] with one row for each record, for collections that grow.
+pub trait RecordStore: RegistryStore {
+    /// Every saved key.
+    ///
+    /// # Errors
+    /// Returns a description of the storage failure.
+    fn keys(&self) -> Result<Vec<String>, String>;
+
+    /// Durably removes `keys` in one transaction. Unknown keys are ignored.
+    ///
+    /// # Errors
+    /// Returns a description of the storage failure.
+    fn remove(&self, keys: &[String]) -> Result<(), String>;
+}
+
 /// Where one registry keeps its records. The default keeps nothing, for tests and embedding.
 #[derive(Debug, Clone, Default)]
 pub struct Durable(Option<Place>);

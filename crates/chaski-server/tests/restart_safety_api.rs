@@ -165,7 +165,9 @@ async fn security_state_keys_deks_shredding_and_policies_survive_full_restart() 
 
         // Full graceful shutdown of Server #1
         let _ = shutdown.send(());
-        srv.handle.await.unwrap().unwrap();
+        srv.stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 
     // ===================== BOOT #2 (SAME DATA DIR) =====================
@@ -274,6 +276,8 @@ async fn security_state_keys_deks_shredding_and_policies_survive_full_restart() 
         assert_eq!(gr["policy"]["secret_mode"], "block");
 
         let _ = shutdown.send(());
-        srv.handle.await.unwrap().unwrap();
+        srv.stopped(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 }

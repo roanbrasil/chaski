@@ -36,8 +36,8 @@ use crate::guardrails::{GuardrailOutcome, McpGuardrail};
 use crate::protocol::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MCP_AUDIT_STREAM,
     MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpAuditRecord, McpResource, McpTool,
-    RequestContext, ResourceContent, ServerDiscoverResult, ServerInfo, ToolCallParams,
-    ToolCallResult,
+    RequestContext, ResourceContent, SUPPORTED_PROTOCOL_VERSIONS, ServerDiscoverResult, ServerInfo,
+    ToolCallParams, ToolCallResult, complete_result,
 };
 use crate::proxy::{McpProxy, UpstreamServerConfig, UpstreamServerSummary, UpstreamTransport};
 use crate::triggers::{EventsPollParams, WebhookTriggerManager, poll_stream_events};
@@ -57,6 +57,13 @@ pub struct McpGatewayStats {
     pub upstream_servers: usize,
     /// Number of discovered proxied tools across all upstream servers.
     pub proxied_tools: usize,
+}
+
+fn server_info() -> ServerInfo {
+    ServerInfo {
+        name: "chaski-mcp-gateway".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    }
 }
 
 /// Native MCP `2026-07-28` Server & Proxy Gateway wired to Chaski's broker subsystems.
@@ -294,7 +301,12 @@ impl McpGateway {
         };
 
         match result {
-            Ok(val) => JsonRpcResponse::ok(id, val),
+            Ok(mut val) => {
+                if ctx.protocol_version == MCP_PROTOCOL_VERSION && req.method != "initialize" {
+                    complete_result(&req.method, &mut val, &server_info());
+                }
+                JsonRpcResponse::ok(id, val)
+            }
             Err(err) => JsonRpcResponse::err(id, err.jsonrpc_code(), err.to_string()),
         }
     }
@@ -303,18 +315,11 @@ impl McpGateway {
     #[must_use]
     pub fn server_discover() -> ServerDiscoverResult {
         ServerDiscoverResult {
-            protocol_versions: vec![
-                MCP_PROTOCOL_VERSION.to_owned(),
-                MCP_COMPAT_PROTOCOL_VERSION.to_owned(),
-            ],
-            server_info: ServerInfo {
-                name: "chaski-mcp-gateway".to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
-            },
+            supported_versions: SUPPORTED_PROTOCOL_VERSIONS.map(str::to_owned).to_vec(),
+            server_info: server_info(),
             capabilities: json!({
                 "tools": { "listChanged": true },
-                "resources": { "subscribe": false, "listChanged": true },
-                "subscriptions": { "listen": true },
+                "resources": {},
                 "extensions": {
                     "io.modelcontextprotocol/tasks": {
                         "list": true,
@@ -339,7 +344,7 @@ impl McpGateway {
             },
             "capabilities": {
                 "tools": { "listChanged": true },
-                "resources": { "listChanged": true }
+                "resources": {}
             }
         })
     }
@@ -1278,7 +1283,7 @@ impl McpGateway {
             return Err(McpError::InvalidParams("missing 'content'".to_owned()));
         }
         self.authorize_agents(ctx, &req.namespace).await?;
-        let entry = self.memory_store.upsert(req).await;
+        let entry = self.memory_store.upsert(req).await?;
         Ok(ToolCallResult::ok_json(serde_json::to_value(entry)?))
     }
 
@@ -1293,7 +1298,7 @@ impl McpGateway {
             query.namespace = normalize_namespace(&ctx.namespace);
         }
         self.authorize_agents(ctx, &query.namespace).await?;
-        let hits = self.memory_store.search(&query, now_ns()).await;
+        let hits = self.memory_store.search(&query, now_ns());
         Ok(ToolCallResult::ok_json(json!({
             "query": query.query,
             "count": hits.len(),

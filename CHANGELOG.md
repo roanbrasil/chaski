@@ -17,13 +17,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CHASKI_AUDIT_DURABILITY=required` makes each authorized publish wait until its audit entry is on disk. It is then refused with 503 if the audit log is unavailable or overloaded, and with 507 if storage is full. The restricted profile always does this.
 - MCP upstreams on private addresses need `allow_private_urls`.
 - With enforcement on, creating a schedule through MCP needs an administrator role in the namespace, as creating a pipe does.
-- Back up `security.redb` before upgrading. PII subject keys move to a new layout that 1.3.0 cannot read.
+- Back up `security.redb` before upgrading. PII subject keys move to a new layout that earlier builds cannot read.
 - The Helm chart needs the `chaski-credentials` Secret and installs a NetworkPolicy.
 - Two append lanes are on by default in standalone brokers. `CHASKI_SEGMENT_WRITERS=0` turns them off.
+- Recreate webhooks, schedules and AI Gateway keys registered with an earlier unreleased build of `main`. They were kept in other files.
+- A2A treats `messageId` as unique within a namespace. Repeating a message returns the task it created, and reusing the ID for different content is refused. A `taskId` must name an existing task.
+- The names `_sys.tasks` and `agent.<agent_id>.tasks` belong to the broker. On a closed broker, only global administrators can create, write or delete them, and an agent key can read its own task stream but not that of another agent.
+- A2A `SendMessage` and `message:send` answer with `{"task": …}`, and streams with `task` and `statusUpdate` items, as A2A 1.0 defines. The method names of earlier versions (`message/send`, `message/stream`) keep the old format. Update the Chaski SDKs together with the broker.
+- HTTP errors of `/a2a/v1/*` are objects with `code`, `status`, `message` and `details`, not strings.
+- MCP `server/discover` lists `supportedVersions` instead of `protocolVersions`. Notifications get 202 without a body.
+- After a rollback, earlier versions do not show tasks. They return with the next upgrade.
 - In a cluster, register webhooks, webhook sources, MCP triggers, schedules, pipes and AI gateway keys again. Earlier versions kept them on one node, and those records are not used. A warning at startup counts them.
 - In a cluster, every member needs the same Master KEK.
 - In a cluster, write KV entries and AI prices again. Values that one node stored on its own are not used.
-- Recreate webhooks, schedules and AI Gateway keys registered with an unreleased build of `main` after 1.3.0. They were kept in other files.
 
 ### Security
 - HTTP, gRPC, MCP and A2A share one authentication boundary. Routes without a rule need a global administrator.
@@ -39,9 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A replayed inbound webhook is deduplicated.
 - `/v1/events/guarded-publish` checks the caller's permission and applies the same guardrail, provenance and PII checks as every other publish. A failed publish no longer makes the retry count as a duplicate.
 - The semantic cache, storm guard and semantic idempotency routes are limited to the caller's namespaces. Drift contracts, counters and decision logs need an administrator.
+- An agent key can report progress on the tasks assigned to that agent, and on no others. Before, only a global administrator could.
+- A task that waits for an approval continues only through the decision, not through a direct transition.
 - MCP listings leave out streams, schedules and pipes the caller may not read. Requesting a human approval over MCP is limited to the caller's namespace.
 
 ### Fixed
+- A stop signal no longer waits for connected consumers to leave. The broker gives open streams 5 seconds, then writes its final state and exits. It used to run until it was killed.
+- The Helm chart limits the `meta.redb` cache to 256 MiB, and to 64 MiB in the lightweight profile. That cache could outgrow the 512 MiB memory limit of the lightweight profile.
+- The Helm chart has a startup probe. Kubernetes used to restart a broker that needed more than about 30 seconds to start, for example with much data or a slow disk.
 - A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
@@ -51,12 +62,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After a failed disk sync, the partition refuses writes until the broker restarts.
 - A partition damaged before intact events refuses to open instead of dropping them. Bytes removed from a damaged end are kept in a separate file.
 - A segment file cut short during creation, or index files that cannot be written, no longer keep the broker from starting.
+- MCP `2026-07-28` and A2A 1.0 clients built with the official SDKs can use the gateways. Before, tool calls ran but the client reported an error. Unsupported protocol versions are refused.
+- An A2A stream sends every state of the task until it ends or waits for input. It used to stop after the first.
+- An MCP call approved by a person runs, once, when the agent repeats it. Before, it asked for another approval. The agent is told about each decision.
+- An agent can finish a task as soon as it receives it. This used to be refused with 409.
+- A client that disconnects no longer leaves a task halfway, with its slot taken.
+- A task record that cannot be read no longer keeps the broker from starting.
+- Agents whose ID contains a slash, such as a SPIFFE ID, can receive tasks.
+- A task cannot start below a canceled one.
+- The Helm chart can be upgraded with `--reuse-values` from versions without `metaCacheMib` and `startupProbe`.
+- In quorum mode, a record no longer uses up a delivery attempt, or reaches the dead-letter stream, before a consumer received it. This needs one more replicated write per delivery, which lowers the delivery rate of a consumer group.
+- Agent memory survives a restart. It is kept in `memory.redb`, and expired entries are erased. The ID of an entry cannot be reused from another namespace while the entry exists.
+- A task that ends frees its agent's slot and sends one final A2A event, whether it completes, fails, is refused, is canceled or misses its deadline.
+- Canceling a task cancels the tasks below it first. If the broker dies halfway, the task stays open and can be canceled again.
 
 ### Added
+- `Broker::close` flushes an embedded broker and returns once its directory can be opened again. Dropping it could leave the directory locked for a moment.
+- `CHASKI_META_CACHE_MIB` limits the memory the broker uses to cache `meta.redb`. The default stays at up to 1 GiB.
 - [Action ledger](docs/guides/action-ledger.md): an agent asks before an action with external effects. If it disappears without reporting, the action is marked uncertain and is not repeated until someone has checked. Available over HTTP, in the Python client and as the MCP tools `chaski_action_begin`, `chaski_action_finish` and `chaski_action_resolve`.
 - [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
+- [Tasks](docs/guides/tasks.md) are delivered to the assigned agent on a stream, can be refused after they started, and survive restarts together with their approvals.
 - The web console has a sign-in page.
 - Experimental cluster settings from the environment: `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS`, `CHASKI_CLUSTER_QUORUM`.
 - Index files of the active segment stay open between writes, and `CHASKI_COMMIT_LINGER_US` also applies to append lanes.

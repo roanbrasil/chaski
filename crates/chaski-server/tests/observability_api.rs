@@ -42,7 +42,8 @@ async fn prometheus_metrics_causation_orphans_replay_diff_and_dlq_redrive_e2e() 
             json!({"id": "inv-1"}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
 
     let base = format!("http://{}", running.http_addr);
     let client = reqwest::Client::new();

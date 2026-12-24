@@ -91,7 +91,8 @@ async fn mcp_discover_compat_builtin_tools_and_resources() {
             json!({"id": "ord-1"}),
             0,
         )
-        .await;
+        .await
+        .unwrap();
 
     let ctx = RequestContext::for_agent("claude-agent", "default");
 
@@ -100,7 +101,7 @@ async fn mcp_discover_compat_builtin_tools_and_resources() {
         .handle_rpc(ctx.clone(), rpc("server/discover", None))
         .await;
     assert!(disc.error.is_none());
-    let versions = disc.result.unwrap()["protocolVersions"].clone();
+    let versions = disc.result.unwrap()["supportedVersions"].clone();
     assert_eq!(versions[0], MCP_PROTOCOL_VERSION);
     assert_eq!(versions[1], MCP_COMPAT_PROTOCOL_VERSION);
 

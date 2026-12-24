@@ -1,6 +1,6 @@
 # Agentic Commerce Broker — Escopo e Arquitetura de Referência no Chaski
 
-> **Status:** Proposta / Escopo Cadastrado (versão `1.3.0`, pós-hardening)
+> **Status:** Proposta / Escopo Cadastrado (versão `0.9.0`, pós-hardening)
 > **Posicionamento:** O **Chaski** atua como o **Broker Agêntico / Motor de Orquestração, Governança e Auditoria** por baixo de fluxos de *Agentic Commerce* (B2B e M2M). Trilhos financeiros (`AP2`, `ACP`, `x402`, Stripe, Pix, SEPA) são plugados como **ferramentas MCP / conectores externos**. Custódia de fundos, contas bancárias agênticas e compliance financeiro regulado ficam **fora do escopo do Chaski**.
 
 ---

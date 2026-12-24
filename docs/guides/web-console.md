@@ -54,7 +54,7 @@ Filter every Chaski REST endpoint by path, tag, or summary, inspect status codes
 
 ---
 
-## 7. ChaskiDB & GraphRAG Studio (`v1.3.0`)
+## 7. ChaskiDB & GraphRAG Studio (`v0.9.0`)
 
 Query the embedded `redb` Hybrid Vector (`HNSW v2` + `SQ8` + `MMR`) + `BM25` + Temporal Knowledge Graph database with live HippoRAG Personalized PageRank, inspect the rendered SVG Knowledge Subgraph, ingest auto-chunked documents, and export NDJSON snapshots or Prometheus metrics.
 

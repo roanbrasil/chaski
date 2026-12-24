@@ -54,7 +54,7 @@ pub mod ui;
 pub mod webhooks_http;
 pub mod windows_http;
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,7 +84,7 @@ use chaski_proto::v1::broker_service_server::BrokerServiceServer;
 use chaski_schema::SchemaRegistry;
 use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
-use tracing::info;
+use tracing::{info, warn};
 
 pub use cluster_http::{ClusterConfig, HttpRaftTransport};
 pub use config::{ServerConfig, Version};
@@ -135,6 +135,26 @@ pub struct RunningServer {
     pub budgets: Arc<BudgetGuard>,
     /// Join handle for the server task.
     pub handle: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl RunningServer {
+    /// Waits for a server that was told to stop, then closes its broker. After this, another
+    /// server can start on the same directory in this process.
+    ///
+    /// # Errors
+    /// Returns the error the server ended with, a storage error, or an error if something still
+    /// uses the broker after `wait`.
+    pub async fn stopped(self, wait: std::time::Duration) -> anyhow::Result<()> {
+        let (broker, handle) = self.into_broker();
+        handle.await??;
+        broker.close(wait).await?;
+        Ok(())
+    }
+
+    /// Drops every other part of the server.
+    fn into_broker(self) -> (Arc<Broker>, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        (self.broker, self.handle)
+    }
 }
 
 /// Runs both gRPC and HTTP/SSE/WS servers until `shutdown` resolves, then flushes the log.
@@ -373,7 +393,8 @@ where
     agent_registry
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
         .await;
-    let task_manager = Arc::new(TaskManager::new());
+    let task_manager =
+        Arc::new(TaskManager::open(Arc::clone(&broker), Arc::clone(&agent_registry)).await?);
     let kv_store = if let Some(kv) = cluster_kv {
         kv.attach(&broker);
         kv
@@ -392,7 +413,10 @@ where
     .await?;
     let prices = pricing_http::router(ai_gateway.clone(), &config.data_dir, replicate)?;
 
-    let memory_store = Arc::new(VectorMemoryStore::new());
+    let memories = SealedStore::open(&config.data_dir.join("memory.redb"))
+        .map_err(|e| anyhow::anyhow!("cannot open agent memory: {e}"))?;
+    let memory_store = Arc::new(VectorMemoryStore::open(Arc::new(memories))?);
+    spawn_memory_expiry(&memory_store);
     let scheduler =
         Arc::new(EventScheduler::new(Arc::clone(&broker)).with_durable(durable("schedules"))?);
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
@@ -713,21 +737,14 @@ where
             let _ = http_shutdown_rx.recv().await;
         });
 
-        let shutdown_trigger = async move {
-            shutdown.await;
-            let _ = shutdown_tx.send(());
-        };
-
-        let (grpc_res, http_res, ()) = tokio::join!(grpc_future, http_future, shutdown_trigger);
+        let served = serve_until_drained(grpc_future, http_future, shutdown, shutdown_tx).await;
         if let Some(driver) = quorum_driver {
             driver.abort();
         }
         let _ = chaskidb.checkpoint_hnsw().await;
         sec_for_shutdown.drain_audit().await;
         broker_for_task.flush().await?;
-        grpc_res?;
-        http_res?;
-        Ok(())
+        served
     });
 
     Ok(RunningServer {
@@ -766,6 +783,24 @@ fn spawn_windows_flush_loop(windows: &Arc<CoalescingWindowEngine>) {
                 break;
             };
             let _ = w.tick_flush(now_ns()).await;
+        }
+    });
+}
+
+/// Erases expired agent memories, which are hidden from the moment they expire.
+fn spawn_memory_expiry(memory: &Arc<VectorMemoryStore>) {
+    let weak = Arc::downgrade(memory);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(30));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(memory) = weak.upgrade() else {
+                break;
+            };
+            if let Err(err) = memory.prune_expired(now_ns()).await {
+                tracing::error!(%err, "cannot erase expired agent memories");
+            }
         }
     });
 }
@@ -857,6 +892,33 @@ async fn build_default_ai_gateway(
     Ok(ai_gateway)
 }
 
+/// Time that open streams get to end after a stop signal. A subscription ends only when its client
+/// leaves, and `docker stop` kills the process after 10 seconds.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// Serves both listeners until `shutdown`, then waits at most [`DRAIN_LIMIT`] for open requests.
+async fn serve_until_drained(
+    grpc: impl Future<Output = Result<(), tonic::transport::Error>>,
+    http: impl IntoFuture<Output = std::io::Result<()>>,
+    shutdown: impl Future<Output = ()>,
+    stop: tokio::sync::broadcast::Sender<()>,
+) -> anyhow::Result<()> {
+    let servers = async { tokio::join!(grpc, http.into_future()) };
+    let deadline = async {
+        shutdown.await;
+        let _ = stop.send(());
+        tokio::time::sleep(DRAIN_LIMIT).await;
+    };
+    tokio::select! {
+        (grpc, http) = servers => {
+            grpc?;
+            http?;
+        }
+        () = deadline => warn!("stopping with client streams still open"),
+    }
+    Ok(())
+}
+
 async fn serve_grpc(
     grpc_listener: TcpListener,
     broker_for_task: Arc<Broker>,
@@ -942,19 +1004,11 @@ where
     let http = axum::serve(listener, router).with_graceful_shutdown(async move {
         let _ = http_rx.recv().await;
     });
-    let (a, b, ()) = tokio::join!(
-        serve_grpc(grpc, broker.clone(), Arc::clone(&security), boundary, rx),
-        http,
-        async move {
-            shutdown.await;
-            let _ = tx.send(());
-        }
-    );
+    let grpc = serve_grpc(grpc, broker.clone(), Arc::clone(&security), boundary, rx);
+    let served = serve_until_drained(grpc, http, shutdown, tx).await;
     security.drain_audit().await;
     broker.flush().await?;
-    a?;
-    b?;
-    Ok(())
+    served
 }
 
 /// Drain requests and flush the embedded log on Ctrl-C or a container stop.

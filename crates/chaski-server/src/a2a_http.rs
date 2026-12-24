@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::from_fn;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -16,16 +17,18 @@ use axum::{Extension, Json, Router};
 use chaski_auth::{Action, SecurityManager};
 use chaski_core::normalize_namespace;
 use chaski_gateway_a2a::{
-    A2aError, A2aGateway, A2aRpcRequest, A2aRpcResponse, A2aStreamEvent, A2aTask,
+    A2aError, A2aGateway, A2aRpcRequest, A2aRpcResponse, A2aStreamEvent, A2aTask, A2aTaskState,
     PushNotificationConfig, RemoteA2aConfig, SendMessageParams,
 };
 use futures::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::broadcast::Receiver;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::boundary::{Caller, auth_error_response};
+use crate::boundary::{Caller, auth_error_response, finish_request};
 
 #[derive(Clone)]
 struct A2aState {
@@ -75,10 +78,21 @@ async fn check(caller: &Caller, ns: &str) -> Result<(), Response> {
 
 /// Authorizes a message and drops the private-network opt-in unless an operator asked for it.
 async fn prepare_message(
+    state: &A2aState,
     caller: &Caller,
     mut params: SendMessageParams,
 ) -> Result<SendMessageParams, Response> {
-    check(caller, &params.target_namespace()).await?;
+    let namespace = match &params.message.task_id {
+        Some(id) => state.gateway.task_namespace(id).await,
+        None => None,
+    };
+    if namespace.is_some() {
+        // The message continues a task, so the owner of that task decides.
+        let id = params.message.task_id.as_deref().unwrap_or_default();
+        state.check_task(caller, id).await.map_err(a2a_error)?;
+    } else {
+        check(caller, &params.target_namespace()).await?;
+    }
     if let Some(push) = &mut params.push_notification_config {
         push.allow_private_urls &= caller.is_operator();
     }
@@ -110,6 +124,69 @@ pub fn build_a2a_router(gateway: Arc<A2aGateway>, security: Arc<SecurityManager>
         .route("/admin/v1/a2a/remotes/{name}", delete(unregister_remote))
         .route("/admin/v1/a2a/stats", get(gateway_stats))
         .with_state(state)
+        .layer(from_fn(finish_request))
+}
+
+/// Format of the answers on a stream or to a sent message.
+#[derive(Clone)]
+enum Wire {
+    /// Version 1.0 over HTTP+JSON.
+    Rest,
+    /// Version 1.0 over JSON-RPC, with the ID of the request.
+    Rpc(Option<Value>),
+    /// The method names of earlier versions, which carry the task alone.
+    Legacy,
+}
+
+impl Wire {
+    fn event(&self, kind: &'static str, legacy: &A2aStreamEvent, payload: Value) -> SseEvent {
+        let data = match self {
+            Self::Rest => payload,
+            Self::Rpc(id) => json!({ "jsonrpc": "2.0", "id": id, "result": payload }),
+            Self::Legacy => serde_json::to_value(legacy).unwrap_or_default(),
+        };
+        SseEvent::default().event(kind).data(data.to_string())
+    }
+
+    fn snapshot(&self, task: A2aTask) -> SseEvent {
+        let payload = json!({ "task": task });
+        let kind = if matches!(self, Self::Legacy) {
+            "statusUpdate"
+        } else {
+            "task"
+        };
+        self.event(kind, &stream_event(task), payload)
+    }
+
+    fn update(&self, event: &A2aStreamEvent) -> SseEvent {
+        self.event("statusUpdate", event, event.stream_response())
+    }
+}
+
+fn stream_event(task: A2aTask) -> A2aStreamEvent {
+    A2aStreamEvent {
+        task_id: task.id.clone(),
+        kind: "statusUpdate".to_owned(),
+        r#final: matches!(
+            task.status.state,
+            A2aTaskState::Completed
+                | A2aTaskState::Failed
+                | A2aTaskState::Canceled
+                | A2aTaskState::Rejected
+        ),
+        task,
+    }
+}
+
+/// Refuses a version this server does not speak. Without the header, any request is accepted.
+fn check_version(headers: &HeaderMap) -> Result<(), A2aError> {
+    match headers.get("a2a-version").map(|v| v.to_str()) {
+        None | Some(Ok("" | "1.0" | "0.3")) => Ok(()),
+        Some(version) => Err(A2aError::VersionNotSupported(format!(
+            "{}, use 1.0 or 0.3",
+            version.unwrap_or("unreadable")
+        ))),
+    }
 }
 
 fn base_url_from_headers(headers: &HeaderMap) -> String {
@@ -145,9 +222,18 @@ fn rpc_task_id(req: &A2aRpcRequest) -> String {
 async fn handle_rpc(
     caller: RequestCaller,
     State(state): State<A2aState>,
+    headers: HeaderMap,
     Json(req): Json<A2aRpcRequest>,
 ) -> Result<Response, Response> {
+    if let Err(err) = check_version(&headers) {
+        return Ok(rpc_response(req.id, Err(err)));
+    }
     let caller = state.caller(caller);
+    let wire = if req.method.contains('/') {
+        Wire::Legacy
+    } else {
+        Wire::Rpc(req.id.clone())
+    };
     match req.method.as_str() {
         method @ ("message/send" | "SendMessage" | "message/stream" | "SendStreamingMessage") => {
             let streaming = matches!(method, "message/stream" | "SendStreamingMessage");
@@ -156,26 +242,34 @@ async fn handle_rpc(
                     Ok(params) => params,
                     Err(e) => {
                         let err = A2aError::InvalidParams(e.to_string());
-                        return Err(if streaming {
+                        return Err(if streaming && matches!(wire, Wire::Legacy) {
                             A2aHttpError(err).into_response()
                         } else {
                             rpc_response(req.id, Err(err))
                         });
                     }
                 };
-            let params = prepare_message(&caller, params).await?;
+            let params = prepare_message(&state, &caller, params).await?;
+            if streaming {
+                return match send_and_follow(&state, caller, params, wire.clone()).await {
+                    Err(err) if matches!(wire, Wire::Rpc(_)) => Ok(rpc_response(req.id, Err(err))),
+                    sent => sent.map_err(a2a_error),
+                };
+            }
             let sent = state.gateway.send_message(params).await;
-            Ok(match sent {
-                Ok(task) if streaming => task_sse_response(task),
-                Err(err) if streaming => A2aHttpError(err).into_response(),
-                sent => rpc_response(
-                    req.id,
-                    sent.and_then(|task| Ok(serde_json::to_value(task)?)),
-                ),
-            })
+            Ok(rpc_response(
+                req.id,
+                sent.and_then(|task| match wire {
+                    Wire::Legacy => Ok(serde_json::to_value(task)?),
+                    _ => Ok(json!({ "task": task })),
+                }),
+            ))
         }
         "tasks/subscribe" | "SubscribeToTask" => {
-            subscribe_sse_response(&state, caller, rpc_task_id(&req)).await
+            match subscribe(&state, caller, rpc_task_id(&req), wire.clone()).await {
+                Err(err) if matches!(wire, Wire::Rpc(_)) => Ok(rpc_response(req.id, Err(err))),
+                stream => stream.map_err(a2a_error),
+            }
         }
         "tasks/list" | "ListTasks" => {
             let ns = req
@@ -240,81 +334,147 @@ async fn visible_tasks(
     Ok(state.gateway.list_tasks(&ns).await)
 }
 
-fn task_sse_response(task: chaski_gateway_a2a::A2aTask) -> Response {
-    let evt = A2aStreamEvent {
-        task_id: task.id.clone(),
-        kind: "statusUpdate".to_owned(),
-        r#final: false,
-        task,
-    };
-    let data = serde_json::to_string(&evt).unwrap_or_default();
-    let events: Vec<Result<SseEvent, Infallible>> =
-        vec![Ok(SseEvent::default().event("statusUpdate").data(data))];
-    Sse::new(stream::iter(events)).into_response()
+/// Sends a message and streams the task from its first state on.
+async fn send_and_follow(
+    state: &A2aState,
+    caller: Caller,
+    params: SendMessageParams,
+    wire: Wire,
+) -> Result<Response, A2aError> {
+    // Subscribed first, so that no change between the two is lost.
+    let events = state.gateway.subscribe_events();
+    let task = state.gateway.send_message(params).await?;
+    // Nothing more happens to a task without an agent, or here to one that another broker runs.
+    let follow = task.metadata.contains_key("assignedAgentId")
+        && state.gateway.task_namespace(&task.id).await.is_some();
+    Ok(task_stream(state, caller, wire, events, task, follow))
 }
 
-async fn subscribe_sse_response(
+/// Streams the changes of a task, starting with its current state.
+async fn subscribe(
     state: &A2aState,
     caller: Caller,
     task_id: String,
-) -> Result<Response, Response> {
+    wire: Wire,
+) -> Result<Response, A2aError> {
+    let events = state.gateway.subscribe_events();
     if task_id.is_empty() {
         if !caller.is_operator() {
-            return Err(A2aHttpError(A2aError::InvalidParams(
+            return Err(A2aError::InvalidParams(
                 "a task 'id' is required".to_owned(),
-            ))
+            ));
+        }
+        let every = BroadcastStream::new(events)
+            .filter_map(move |item| Some(Ok::<_, Infallible>(wire.update(&item.ok()?))));
+        let every = futures::StreamExt::take_while(every, move |_| {
+            let caller = caller.clone();
+            async move { caller.is_active().await }
+        });
+        return Ok(Sse::new(every)
+            .keep_alive(KeepAlive::default())
             .into_response());
-        }
-    } else {
-        // The subscription outlives this check, so an ID that does not exist yet is refused.
-        state
-            .check_task(&caller, &task_id)
-            .await
-            .map_err(a2a_error)?;
     }
-    let rx = state.gateway.subscribe_events();
-    let s = BroadcastStream::new(rx).filter_map(move |item| match item {
-        Ok(evt) if task_id.is_empty() || evt.task_id == task_id => {
-            let data = serde_json::to_string(&evt).unwrap_or_default();
-            Some(Ok::<SseEvent, Infallible>(
-                SseEvent::default().event(evt.kind).data(data),
-            ))
+    // The subscription outlives this check, so an ID that does not exist yet is refused.
+    state.check_task(&caller, &task_id).await?;
+    let task = state.gateway.get_task(&task_id).await?;
+    if stream_event(task.clone()).r#final {
+        return Err(A2aError::UnsupportedOperation(
+            "the task is over, so nothing more will happen to it".to_owned(),
+        ));
+    }
+    Ok(task_stream(state, caller, wire, events, task, true))
+}
+
+struct Follower {
+    gateway: Arc<A2aGateway>,
+    caller: Caller,
+    events: Receiver<A2aStreamEvent>,
+    task_id: String,
+    /// Time of the last state sent.
+    seen: i64,
+    open: bool,
+}
+
+impl Follower {
+    async fn next(&mut self) -> Option<A2aStreamEvent> {
+        while self.open {
+            let event = match self.events.recv().await {
+                Ok(event) => event,
+                // Some events were dropped, and the last of them may be among those.
+                Err(RecvError::Lagged(_)) => {
+                    stream_event(self.gateway.get_task(&self.task_id).await.ok()?)
+                }
+                Err(RecvError::Closed) => return None,
+            };
+            if event.task_id != self.task_id || event.task.status.timestamp_ns <= self.seen {
+                continue;
+            }
+            if !self.caller.is_active().await {
+                return None;
+            }
+            self.seen = event.task.status.timestamp_ns;
+            self.open = !event.ends_stream();
+            return Some(event);
         }
-        _ => None,
+        None
+    }
+}
+
+/// Sends `task` and, if `follow` is set, its changes until it ends or waits for input.
+fn task_stream(
+    state: &A2aState,
+    caller: Caller,
+    wire: Wire,
+    events: Receiver<A2aStreamEvent>,
+    task: A2aTask,
+    follow: bool,
+) -> Response {
+    let follower = Follower {
+        gateway: Arc::clone(&state.gateway),
+        caller,
+        events,
+        task_id: task.id.clone(),
+        seen: task.status.timestamp_ns,
+        open: follow && !stream_event(task.clone()).r#final,
+    };
+    let first = stream::iter([Ok::<_, Infallible>(wire.snapshot(task))]);
+    let rest = stream::unfold((follower, wire), |(mut follower, wire)| async move {
+        let event = wire.update(&follower.next().await?);
+        Some((Ok(event), (follower, wire)))
     });
-    let s = futures::StreamExt::take_while(s, move |_| {
-        let caller = caller.clone();
-        async move { caller.is_active().await }
-    });
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()).into_response())
+    Sse::new(futures::StreamExt::chain(first, rest))
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 async fn rest_send_message(
     caller: RequestCaller,
     State(state): State<A2aState>,
+    headers: HeaderMap,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Json<Value>, Response> {
-    let params = prepare_message(&state.caller(caller), params).await?;
+    check_version(&headers).map_err(a2a_error)?;
+    let params = prepare_message(&state, &state.caller(caller), params).await?;
     let task = state
         .gateway
         .send_message(params)
         .await
         .map_err(a2a_error)?;
-    Ok(Json(serde_json::to_value(task).unwrap_or_default()))
+    Ok(Json(json!({ "task": task })))
 }
 
 async fn rest_stream_message(
     caller: RequestCaller,
     State(state): State<A2aState>,
+    headers: HeaderMap,
     Json(params): Json<SendMessageParams>,
 ) -> Result<Response, Response> {
-    let params = prepare_message(&state.caller(caller), params).await?;
-    let task = state
-        .gateway
-        .send_message(params)
+    check_version(&headers).map_err(a2a_error)?;
+    let caller = state.caller(caller);
+    let params = prepare_message(&state, &caller, params).await?;
+    send_and_follow(&state, caller, params, Wire::Rest)
         .await
-        .map_err(a2a_error)?;
-    Ok(task_sse_response(task))
+        .map_err(a2a_error)
 }
 
 #[derive(Debug, Deserialize)]
@@ -339,7 +499,9 @@ async fn rest_get_or_subscribe_task(
 ) -> Result<Response, Response> {
     let caller = state.caller(caller);
     if let Some(id) = id_action.strip_suffix(":subscribe") {
-        return subscribe_sse_response(&state, caller, id.to_owned()).await;
+        return subscribe(&state, caller, id.to_owned(), Wire::Rest)
+            .await
+            .map_err(a2a_error);
     }
     state
         .check_task(&caller, &id_action)
@@ -415,7 +577,6 @@ async fn rest_get_push_config(
     let saved = state
         .gateway
         .get_push_notification_config(&id)
-        .await
         .map_err(a2a_error)?;
     Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
 }
@@ -469,7 +630,9 @@ impl From<A2aError> for A2aHttpError {
 impl IntoResponse for A2aHttpError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
-            A2aError::InvalidParams(_) | A2aError::SsrfBlocked(_) => StatusCode::BAD_REQUEST,
+            A2aError::InvalidParams(_)
+            | A2aError::SsrfBlocked(_)
+            | A2aError::VersionNotSupported(_) => StatusCode::BAD_REQUEST,
             A2aError::TaskNotFound(_) | A2aError::MethodNotFound(_) => StatusCode::NOT_FOUND,
             A2aError::UnsupportedOperation(_) => StatusCode::CONFLICT,
             A2aError::Remote { .. } => StatusCode::BAD_GATEWAY,
@@ -477,6 +640,30 @@ impl IntoResponse for A2aHttpError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+        // The error format of A2A 1.0, whose clients read the reason.
+        let (name, reason) = match &self.0 {
+            A2aError::TaskNotFound(_) => ("NOT_FOUND", "TASK_NOT_FOUND"),
+            A2aError::MethodNotFound(_) => ("NOT_FOUND", "METHOD_NOT_FOUND"),
+            A2aError::VersionNotSupported(_) => ("INVALID_ARGUMENT", "VERSION_NOT_SUPPORTED"),
+            A2aError::UnsupportedOperation(_) => ("FAILED_PRECONDITION", "UNSUPPORTED_OPERATION"),
+            A2aError::InvalidParams(_) | A2aError::SsrfBlocked(_) => {
+                ("INVALID_ARGUMENT", "INVALID_PARAMS")
+            }
+            A2aError::Remote { .. } => ("UNAVAILABLE", "REMOTE_AGENT_FAILED"),
+            A2aError::Agent(_) | A2aError::Broker(_) | A2aError::Json(_) => {
+                ("INTERNAL", "INTERNAL_ERROR")
+            }
+        };
+        let body = json!({ "error": {
+            "code": status.as_u16(),
+            "status": name,
+            "message": self.0.to_string(),
+            "details": [{
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": reason,
+                "domain": "a2a-protocol.org",
+            }],
+        }});
+        (status, Json(body)).into_response()
     }
 }

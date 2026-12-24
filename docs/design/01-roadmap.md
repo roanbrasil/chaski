@@ -22,8 +22,8 @@
 | **10** | Raft Clustering & Replication | `chaski-log`, `chaski-server` | **Done** (`v0.4.0`) |
 | **11** | Recurring Scheduler, Semantic Routing/Cache, OTLP Export, Vector Memory, Stream Query & Event Pipes | `chaski-core`, `chaski-agents`, `chaski-server` | **Done** (`v0.3.0`–`v0.5.0`) |
 | **12** | Event-Sourced Sagas, Coalescing Windows, Scatter-Gather, Context Compiler, Reflection Loop & OpenAPI 3.1 | `chaski-core`, `chaski-agents`, `chaski-server` | **Done** (`v0.6.0`) |
-| **13** | Eval Drift Gate, Two-Phase Budget Guard, Outbox/Inbox Dedup, Agent Circuit Breakers, Outbound Webhooks, Snapshots & Canary Splits | `chaski-core`, `chaski-agents`, `chaski-server`, `web/`, `sdks/` | **Done** (`v0.7.0`–`v1.2.0`) |
-| **14** | DAG Workflow Orchestrator & Versioned Prompt Registry (`#142`, `#143`, `#144`) | `chaski-agents`, `chaski-server`, `chaski-gateway-mcp` | **Next Up (`v1.3.0`)** |
+| **13** | Eval Drift Gate, Two-Phase Budget Guard, Outbox/Inbox Dedup, Agent Circuit Breakers, Outbound Webhooks, Snapshots & Canary Splits | `chaski-core`, `chaski-agents`, `chaski-server`, `web/`, `sdks/` | **Done** (`v0.7.0`–`v0.9.0`) |
+| **14** | DAG Workflow Orchestrator & Versioned Prompt Registry (`#142`, `#143`, `#144`) | `chaski-agents`, `chaski-server`, `chaski-gateway-mcp` | **Done** (`v0.9.0`) |
 
 ---
 

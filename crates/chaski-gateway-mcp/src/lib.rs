@@ -20,10 +20,11 @@ pub mod triggers;
 pub use error::{McpError, McpResult};
 pub use guardrails::{GuardrailOutcome, McpGuardrail, PiiMaskingGuard, PromptInjectionGuard};
 pub use protocol::{
-    ContentBlock, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    MCP_AUDIT_STREAM, MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION, McpAuditRecord,
-    McpResource, McpTool, RequestContext, ResourceContent, ServerDiscoverResult, ServerInfo,
-    ToolCallParams, ToolCallResult,
+    ContentBlock, HEADER_MISMATCH, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, MCP_AUDIT_STREAM, MCP_COMPAT_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION,
+    McpAuditRecord, McpResource, McpTool, RequestContext, ResourceContent,
+    SUPPORTED_PROTOCOL_VERSIONS, ServerDiscoverResult, ServerInfo, ToolCallParams, ToolCallResult,
+    UNSUPPORTED_PROTOCOL_VERSION, requested_version,
 };
 pub use proxy::{
     McpProxy, MockToolHandler, MockUpstreamTransport, StreamableHttpUpstream, UpstreamServerConfig,

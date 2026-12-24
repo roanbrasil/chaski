@@ -331,6 +331,26 @@ impl RbacEngine {
             });
         }
 
+        if matches!(
+            req.action,
+            Action::Publish | Action::CreateStream | Action::DeleteStream
+        ) && is_task_stream(req.stream)
+            && !principal.is_global_admin()
+        {
+            return Err(AuthError::Forbidden(format!(
+                "only the broker writes to '{}'",
+                req.stream
+            )));
+        }
+        if req.action == Action::Subscribe
+            && is_work_of_another_agent(&principal.subject, req.stream)
+        {
+            return Err(AuthError::Forbidden(format!(
+                "'{}' holds the work of another agent",
+                req.stream
+            )));
+        }
+
         let rules = self.rules.read().await;
         let mut allowed = principal.kind == PrincipalKind::Admin;
 
@@ -360,6 +380,36 @@ impl RbacEngine {
             )))
         }
     }
+}
+
+/// Task history, and the streams that hand work to agents. An event forged there would be taken
+/// for a task, so no rule can open them.
+fn is_task_stream(stream: &str) -> bool {
+    stream == "_sys.tasks"
+        || stream
+            .strip_prefix("agent.")
+            .is_some_and(|rest| rest.strip_suffix(".tasks").is_some())
+}
+
+/// Whether an agent with this `subject` would read tasks that are not its own.
+fn is_work_of_another_agent(subject: &str, stream: &str) -> bool {
+    if !(subject.starts_with("agent:") || subject.starts_with("spiffe://")) {
+        return false;
+    }
+    let Some(owner) = stream
+        .strip_prefix("agent.")
+        .and_then(|rest| rest.strip_suffix(".tasks"))
+    else {
+        return false;
+    };
+    // Stream names encode the characters they cannot hold. `%25` comes last, because it is the
+    // escape character itself.
+    let owner = owner
+        .replace("%2F", "/")
+        .replace("%5C", "\\")
+        .replace("%25", "%");
+    let id = |name: &str| name.strip_prefix("agent:").unwrap_or(name).to_owned();
+    id(&owner) != id(subject)
 }
 
 fn rule_matches(rule: &AclRule, principal: &Principal, req: &AuthzRequest<'_>) -> bool {
@@ -434,4 +484,33 @@ pub fn matches_glob(pattern: &str, value: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_work_of_another_agent;
+
+    #[test]
+    fn an_agent_reads_only_its_own_work() {
+        for (subject, stream, foreign) in [
+            ("agent:a", "agent.a.tasks", false),
+            ("agent:a", "agent.agent:a.tasks", false),
+            ("agent:a", "agent.b.tasks", true),
+            (
+                "spiffe://corp/a",
+                "agent.spiffe:%2F%2Fcorp%2Fa.tasks",
+                false,
+            ),
+            ("spiffe://corp/a", "agent.spiffe:%2F%2Fcorp%2Fb.tasks", true),
+            ("agent:a/b", "agent.a%252Fb.tasks", true),
+            ("agent:a", "agent.b.results", false),
+            ("human:ana", "agent.b.tasks", false),
+        ] {
+            assert_eq!(
+                is_work_of_another_agent(subject, stream),
+                foreign,
+                "{subject} on {stream}"
+            );
+        }
+    }
 }

@@ -70,7 +70,7 @@ pub trait RemoteA2aTransport: Send + Sync + std::fmt::Debug {
     /// Fetches the remote agent's `/.well-known/agent-card.json`.
     async fn fetch_agent_card(&self) -> A2aResult<A2aAgentCard>;
 
-    /// Sends a message/task to the remote A2A agent via `message/send`.
+    /// Sends a message/task to the remote A2A agent via `SendMessage`.
     async fn send_message(&self, params: SendMessageParams) -> A2aResult<A2aTask>;
 }
 
@@ -134,13 +134,25 @@ impl RemoteA2aTransport for HttpA2aTransport {
 
     async fn send_message(&self, params: SendMessageParams) -> A2aResult<A2aTask> {
         let url = format!("{}/a2a", self.base_url);
+        let mut params = serde_json::to_value(params)?;
+        // A2A 1.0 names roles by their enum value.
+        let role = &mut params["message"]["role"];
+        match role.as_str() {
+            Some("user") => *role = json!("ROLE_USER"),
+            Some("agent") => *role = json!("ROLE_AGENT"),
+            _ => {}
+        }
         let body = A2aRpcRequest {
             jsonrpc: "2.0".to_owned(),
             id: Some(Value::String(Uuid::now_v7().to_string())),
-            method: "message/send".to_owned(),
-            params: Some(serde_json::to_value(params)?),
+            method: "SendMessage".to_owned(),
+            params: Some(params),
         };
-        let mut req = self.client.post(&url).json(&body);
+        let mut req = self
+            .client
+            .post(&url)
+            .header("A2A-Version", A2A_PROTOCOL_VERSION)
+            .json(&body);
         if let Some(tok) = &self.auth_token {
             req = req.header("Authorization", tok);
         }
@@ -164,7 +176,11 @@ impl RemoteA2aTransport for HttpA2aTransport {
                 message: format!("RPC error {}: {}", err.code, err.message),
             });
         }
-        let val = rpc.result.unwrap_or_else(|| json!({}));
+        // Version 1.0 wraps the task. Earlier servers return it alone.
+        let mut val = rpc.result.unwrap_or_else(|| json!({}));
+        if let Some(task) = val.get_mut("task") {
+            val = task.take();
+        }
         serde_json::from_value(val).map_err(|e| A2aError::Remote {
             agent: self.name.clone(),
             message: format!("invalid A2aTask payload: {e}"),
