@@ -3,6 +3,7 @@
 //! Plugs directly into Chaski's [`LogStore`] and [`Sequencer`] traits so multi-node Raft
 //! replication is additive without rewriting upper broker layers.
 
+mod compact;
 mod durable;
 mod snapshot;
 mod wire;
@@ -283,8 +284,11 @@ pub struct ClusterStatus {
     pub commit_index: u64,
     /// Highest Raft log index applied to the local [`EmbeddedLogStore`].
     pub last_applied: u64,
-    /// Total entries in the Raft log.
+    /// Entries held in the Raft log, from `log_base + 1` on.
     pub log_len: usize,
+    /// Index of the last entry dropped from the front of the log; 0 while none was.
+    #[serde(default)]
+    pub log_base: u64,
     /// Highest index durable in the local consensus journal.
     #[serde(default)]
     pub durable_index: u64,
@@ -448,6 +452,8 @@ struct RaftState {
     /// Index and term of the entry just before `log[0]`: `(0, 0)` while nothing was dropped.
     base: u64,
     base_term: u64,
+    /// What the dropped entries contributed to the dedup table and the partition cursors.
+    prefix: compact::Prefix,
     commit_index: u64,
     last_applied: u64,
     /// Last log index when this node won its election. A leader serves only once it applied it.
@@ -557,6 +563,7 @@ impl RaftNode {
                 log: Vec::new(),
                 base: 0,
                 base_term: 0,
+                prefix: compact::Prefix::default(),
                 commit_index: 0,
                 last_applied: 0,
                 barrier: 0,
@@ -689,6 +696,7 @@ impl RaftNode {
             commit_index: st.commit_index,
             last_applied: st.last_applied,
             log_len: st.log.len(),
+            log_base: st.base,
             durable_index: st.durable_index,
             match_index: if st.role == RaftRole::Leader {
                 st.match_index.iter().map(|(k, v)| (*k, *v)).collect()
@@ -1214,6 +1222,13 @@ impl RaftNode {
                 }
                 let next = st.next_index.get(&peer).copied().unwrap_or(1).max(1);
                 let prev = next - 1;
+                if prev < st.base {
+                    // The entries this peer needs were dropped. Without snapshot transfer it
+                    // stays behind; say so instead of retrying forever.
+                    tracing::warn!(peer, next, base = st.base, "peer is behind the log base");
+                    self.release_peer(&mut st, peer, term);
+                    return;
+                }
                 let probe = st.probing.contains(&peer);
                 let mut entries = Vec::new();
                 let mut bytes = 0usize;
