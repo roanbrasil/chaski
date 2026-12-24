@@ -7,18 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<<<<<<< HEAD
-## [0.10.2] - 2026-12-24 (Pre-GA)
-
-### Fixed
-- Semantic deduplication (`/v1/events/guarded-publish`, `/v1/events/idempotency/*`) compared vectors of different embedding models, so a guarded publish could take a new event for a duplicate and not store it. Vectors are now compared only when their `embedding_model` is the same. Requests that leave it out are still compared with each other, so declare it before changing models.
-=======
 ### Changed
 - Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
 
+## [0.10.2] - 2026-12-24 (Pre-GA)
+
 ### Fixed
->>>>>>> origin/main
+- Semantic deduplication (`/v1/events/guarded-publish`, `/v1/events/idempotency/*`) compared vectors of different embedding models, so a guarded publish could take a new event for a duplicate and not store it. Vectors are now compared only when their `embedding_model` is the same. Requests that leave it out are still compared with each other, so declare it before changing models.
 - `chaski_memory_upsert` works without `agent_id`, as its schema says, and uses the calling agent.
 - Every `/a2a/v1/*` route refuses an unsupported `A2A-Version`. Before, only the two message routes did.
 
@@ -32,7 +28,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Linux archives run on systems with glibc 2.35 or later, such as Ubuntu 22.04. Those of 0.10.0 need glibc 2.38. The container image was not affected.
 - `chaski server` accepts `--init-split-storage` and `--migrate-split-storage <OLD_DATA_DIR>`. Only `chaski-server`, which is not in the archives or the image, had them.
 - The release workflow keeps notes written by hand.
-- Semantic deduplication (`/v1/events/guarded-publish`, `/v1/events/idempotency/*`) compared vectors of different embedding models, so a guarded publish could take a new event for a duplicate and not store it. Vectors are now compared only when their `embedding_model` is the same. Requests that leave it out are still compared with each other, so declare it before changing models.
 
 ## [0.10.0] - 2026-12-23 (Pre-GA)
 
