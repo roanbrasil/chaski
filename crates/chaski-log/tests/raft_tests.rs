@@ -208,8 +208,8 @@ async fn durable_reopen_keeps_vote_and_does_not_duplicate_committed_data() {
     )
     .await
     .unwrap();
-    assert_eq!(node.checkpoint().await.unwrap(), 1);
-    assert_eq!(node.checkpoint().await.unwrap(), 1);
+    assert_eq!(node.checkpoint().await.unwrap(), 2);
+    assert_eq!(node.checkpoint().await.unwrap(), 2);
     node.propose_append(
         stream.clone(),
         0,
@@ -236,15 +236,10 @@ async fn durable_reopen_keeps_vote_and_does_not_duplicate_committed_data() {
                 status.commit_index,
                 status.last_applied
             ),
-            (1, 2, 2)
+            (1, 3, 3)
         );
         let reply = node
-            .handle_request_vote(chaski_log::RequestVoteRequest {
-                term: 1,
-                candidate_id: 2,
-                last_log_index: 2,
-                last_log_term: 1,
-            })
+            .handle_request_vote(chaski_log::RequestVoteRequest::new(1, 2, 3, 1))
             .await;
         assert!(!reply.vote_granted);
         let records = node.store().read(&stream, 0, 1, 10, 1024).await.unwrap();

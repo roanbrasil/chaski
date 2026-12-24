@@ -872,8 +872,8 @@ impl chaski_log::RaftTransport for SlowDelivery {
         target: chaski_log::NodeId,
         req: chaski_log::AppendEntriesRequest,
     ) -> chaski_log::LogResult<chaski_log::AppendEntriesResponse> {
-        if req.entries.iter().any(|entry| {
-            matches!(&entry.command,
+        if req.request.entries.iter().any(|entry| {
+            matches!(entry.command.as_ref(),
             chaski_log::RaftCommand::Control { kind, body }
             if kind == "consumer.op" && body.contains("delivery_id") && !body.contains("Ack"))
         }) {

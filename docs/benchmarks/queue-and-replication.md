@@ -61,7 +61,7 @@ flowchart LR
 
 Provision matching stream definitions on every node. Explicitly elect a leader. New immediate writes enter Raft before a successful response. Isolated leaders cannot fall back to local publication. A timeout or failed quorum can leave an uncommitted proposal that a later leader might commit. Reconcile ambiguous results. Streams, schemas, authorizations, consumer cursors, deduplication and ACK receipts remain node-local. Reads can lag. Failover does not preserve cross-node exactly-once semantics. No live retention, key compaction, partition resizing, deletion, scheduled delivery, sealed streams or split metadata in this profile.
 
-RaftNode::checkpoint atomically repacks up to 256 applied journal commands per call into binary snapshot pages in redb, preserving term, index and batch boundaries. Run during quiet periods since the node lock is held. Restart restores the prefix, reads the remaining journal and verifies applied records. Back up the directory before first use. Older readers cannot recover a compacted journal. This local format retains history for lagging peers. It does not bound memory, transfer InstallSnapshot RPCs or reclaim all historical bytes. See [Raft section 7](https://raft.github.io/raft.pdf). Three physical failure domains and power-cut testing remain outstanding.
+Each node keeps the whole replicated log in redb and the latest 64 MiB of it in memory. RaftNode::checkpoint makes the commit index durable at once. There is no snapshot transfer. See [consensus with openraft](../design/raft-openraft.md) and [Raft section 7](https://raft.github.io/raft.pdf). Three physical failure domains and power-cut testing remain outstanding.
 
 ## Versioned vector migration
 

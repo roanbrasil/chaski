@@ -89,6 +89,12 @@ def probe(host, image):
             initial = status()
             assert initial["log_len"] == 0
             term = initial["current_term"] + 1
+            # The leader of the term, "committed" by its majority.
+            vote = {"leader_id": {"term": term, "voted_for": 2}, "committed": True}
+
+            def log_id(i):
+                return {"leader_id": term if i else 0, "index": i}
+
             for i in range(1, 33):
                 entry = {
                     "index": i,
@@ -110,14 +116,14 @@ def probe(host, image):
                     },
                 }
                 reply = call(
-                    "/internal/raft/append",
+                    "/internal/raft/v2/append",
                     {
-                        "term": term,
-                        "leader_id": 2,
-                        "prev_log_index": i - 1,
-                        "prev_log_term": term if i > 1 else 0,
-                        "entries": [entry],
-                        "leader_commit": i,
+                        "request": {
+                            "vote": vote,
+                            "prev_log_id": log_id(i - 1),
+                            "entries": [entry],
+                            "leader_commit": log_id(i),
+                        }
                     },
                 )
                 assert reply["success"]

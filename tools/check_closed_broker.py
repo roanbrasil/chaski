@@ -131,8 +131,10 @@ def check_enforcement_lock():
         status, body = broker.call("POST", "/admin/v1/auth/enforce", {"enforce": False}, admin)
         assert status == 409, (status, body)
         assert broker.call("GET", streams)[0] == 401
-        vote = {"term": 99, "candidate_id": 9, "last_log_index": 0, "last_log_term": 0}
-        assert broker.call("POST", "/internal/raft/vote", vote)[0] in (401, 403, 404)
+        vote = {"pre_vote": False, "request": {
+            "vote": {"leader_id": {"term": 99, "voted_for": 9}, "committed": False},
+            "last_log_id": None}}
+        assert broker.call("POST", "/internal/raft/v2/vote", vote)[0] in (401, 403, 404)
         event = {"type": "a", "partition_key": "p", "payload": {"email": "fixture@example.org"},
                  "headers": {"x-chaski-pii-fields": "email"}}
         broker.call("POST", streams, {"name": "s", "schemaless": True}, admin)
