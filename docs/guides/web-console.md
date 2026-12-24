@@ -2,7 +2,7 @@
 
 [Exemplos executáveis dos 17 menus e fluxo integrado em português](samples.md)
 
-Chaski compiles its entire React + TypeScript operational control plane directly into the single binary (`web/dist/index.html`, zero external CDN dependencies) and serves it at **`/ui`**, alongside an air-gap-ready interactive **OpenAPI 3.1 Explorer** at **`/docs`**.
+Chaski compiles its entire React + TypeScript operational control plane directly into the single binary (`crates/chaski-server/assets/index.html`, which `npm run build` updates, zero external CDN dependencies) and serves it at **`/ui`**, alongside an air-gap-ready interactive **OpenAPI 3.1 Explorer** at **`/docs`**.
 
 ---
 

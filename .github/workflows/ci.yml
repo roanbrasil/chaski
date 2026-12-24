@@ -138,6 +138,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Check that the server embeds the committed console
+        run: |
+          cmp web/dist/index.html crates/chaski-server/assets/index.html
+          cmp assets/logo.jpg crates/chaski-server/assets/logo.jpg
+
       - name: Build Web Console & type-check TypeScript SDK
         run: |
           cd web && npm ci && npm run build
