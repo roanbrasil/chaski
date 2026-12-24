@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/chaski",
     "crates/chaski-proto",
     "crates/chaski-log",
     "crates/chaski-core",

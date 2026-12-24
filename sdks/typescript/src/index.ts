@@ -1099,11 +1099,13 @@ export class ChaskiClient {
     query: string;
     query_embedding: number[];
     namespace?: string;
+    embedding_model?: string;
   }): Promise<Record<string, unknown>> {
     return this.request("POST", "/v1/ai/cache/lookup", {
       namespace: opts.namespace ?? this.namespace,
       query: opts.query,
       query_embedding: opts.query_embedding,
+      embedding_model: opts.embedding_model,
     });
   }
 

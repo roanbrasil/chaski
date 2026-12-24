@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stop signal no longer waits for connected consumers to leave. The broker gives open streams 5 seconds, then writes its final state and exits. It used to run until it was killed.
 - The Helm chart limits the `meta.redb` cache to 256 MiB, and to 64 MiB in the lightweight profile. That cache could outgrow the 512 MiB memory limit of the lightweight profile.
 - The Helm chart has a startup probe. Kubernetes used to restart a broker that needed more than about 30 seconds to start, for example with much data or a slow disk.
+- The grounded semantic cache (`/v1/ai/cache/*`) compared vectors of different embedding models and could return an unrelated answer. Entries, lookups and events now accept `embedding_model`, and only vectors with the same value are compared. Requests that leave it out are still compared with each other, so declare it before changing models.
 - A broker that becomes leader again continues the audit chain from the last stored entry, not from its own last write.
 - A write that failed on a full disk could corrupt the partition, and the events stored after it could be lost at the next restart. A failed append is now undone.
 - A failed write no longer stops its append lane. With lanes on, publishing used to fail until the next restart, even after space was freed.
@@ -88,6 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CHASKI_META_CACHE_MIB` limits the memory the broker uses to cache `meta.redb`. The default stays at up to 1 GiB.
 - [Action ledger](docs/guides/action-ledger.md): an agent asks before an action with external effects. If it disappears without reporting, the action is marked uncertain and is not repeated until someone has checked. Available over HTTP, in the Python client and as the MCP tools `chaski_action_begin`, `chaski_action_finish` and `chaski_action_resolve`.
 - [Stream forks](docs/guides/stream-forks.md): an agent works on a private copy of a stream from any earlier event, then promotes the result or lets it expire. Available over HTTP and as the MCP tools `chaski_fork_stream` and `chaski_promote_fork`.
+- The `chaski` crate re-exports the other crates, one feature each.
 - Storage limits: disk pressure thresholds, namespace and stream quotas (`CHASKI_STORAGE_LIMITS`). A refused write returns HTTP 507 or gRPC `RESOURCE_EXHAUSTED`.
 - Webhooks, schedules, pipes, inbound webhook sources, MCP triggers and AI Gateway keys survive restarts.
 - [Tasks](docs/guides/tasks.md) are delivered to the assigned agent on a stream, can be refused after they started, and survive restarts together with their approvals.

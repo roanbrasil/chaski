@@ -124,11 +124,13 @@ Literature on **Semantic Message Brokers / Semantic Publish-Subscribe** evolved 
 
 | Approach | Latency | Determinism | Delivery & Audit Guarantees | Contract / Governance Fit | Notable Works |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Topic / Exact Filter** (Kafka, NATS, RabbitMQ) | Sub-ms | 100% deterministic | Strong (durable log, offsets, DLQ) | High (Schema Registry + ACLs), zero semantic matching | Kafka, NATS, **LLM-X** (Lorenzoni, ACM 2026) |
-| **Wave 1: Ontology-Based Pub/Sub** | Low–Medium | Deterministic (within ontology) | Moderate | Rigid ontology maintenance; poor fit for free-form LLM payloads | **S-ToPSS** (Petrovic, VLDB 2003), Wang (Middleware 2004) |
-| **Wave 2: Vector / Embedding Pub/Sub** | Sub-ms – few ms (`HNSW`) | Approximate (recall trade-off, e.g., ~50% in pure P2P) | Weak unless paired with durable log | Strong when combined with policy predicates (EU AI Act / GDPR) | **OpenPubSub** (Zaarour, IEEE IoT 2022), **DISPS** (Yao, ICDE 2026), **AIngram** (2026) |
-| **Wave 3: LLM-in-the-Loop Router** | High (100ms–2s) | Non-deterministic | Hard to audit/replay without decision logs | High expressiveness, prohibitive cost at high event volume | **Neural Router** (2026), **UAPS** (Guo, IEEE JCC 2026), **Federation of Agents** (NeurIPS 2025) |
+| **Topic / Exact Filter** (Kafka, NATS, RabbitMQ) | Sub-ms | 100% deterministic | Strong (durable log, offsets, DLQ) | High (Schema Registry + ACLs), zero semantic matching | Kafka, NATS, **LLM-X** (Lorenzoni, workshop paper, 2026) |
+| **Wave 1: Ontology-Based Pub/Sub** | Low–Medium | Deterministic (within ontology) | Moderate | Rigid ontology maintenance; poor fit for free-form LLM payloads | **S-ToPSS** (Petrovic, VLDB 2003 demo), Wang (Middleware 2004) |
+| **Wave 2: Vector / Embedding Pub/Sub** | Sub-ms – few ms (`HNSW`) | Approximate (recall trade-off, e.g., ~50% in pure P2P) | Weak unless paired with durable log | Strong when combined with policy predicates (EU AI Act / GDPR) | **OpenPubSub** (Zaarour, IEEE IoT 2022), **DISPS** (Yao, ICDE 2026), **AIngram** (preprint, 2026) |
+| **Wave 3: LLM-in-the-Loop Router** | High (100ms–2s) | Non-deterministic | Hard to audit/replay without decision logs | High expressiveness, prohibitive cost at high event volume | **Neural Router** (preprint, 2026), **UAPS** (Guo, IEEE JCC 2026), **Federation of Agents** (NeurIPS 2025) |
 | **CHASKI Governed Hybrid** (Target) | Sub-ms (Tier 0–2), fallback Tier 3 | **Deterministic contracts + bounded semantic matching** | **Strong** (durable log, Ed25519 provenance, hash-chained audit, DLQ) | **Full**: Schema Registry (JSON/Avro/Protobuf) + Policy Predicates + PII Crypto-Shredding + Tool Sandbox | **CHASKI** |
+
+The latency column gives expected orders of magnitude, not measurements. The CHASKI row is a design target.
 
 ### Key Engineering Takeaway for CHASKI
 Purely approximate semantic matching introduces non-determinism (recall drops and unpredictable fan-out), which undermines **delivery guarantees, compliance auditing, and contract compatibility**. CHASKI's unique positioning is **deterministic governance first** (Schema Registry, RBAC/ACL, Ed25519 provenance, policy predicates, tamper-evident audit) combined with **cost-aware, auditable hybrid semantic routing and caching** (`HNSW v2` + predicate filters + logged routing decisions).
@@ -141,15 +143,15 @@ Purely approximate semantic matching introduces non-determinism (recall drops an
 - Dar et al. (1996), *Semantic Data Caching and Replacement*, VLDB.
 - Iwerks, Samet & Smith (2003), *Continuous K-Nearest Neighbor Queries for Continuously Moving Points with Updates*, VLDB.
 - Blanco et al. (2010), *Caching Search Engine Results over Incremental Indices*, SIGIR.
-- Zaarour, T., & Curry, E. (2022), *OpenPubSub: Supporting Large Semantic Content Spaces in Peer-to-Peer Publish/Subscribe Systems*, IEEE Internet of Things Journal.
-- Isahagian et al. (2023), *Natural-Language Subscriptions with LLM-Generated Notifications*, ACM.
+- Zaarour, T., Bhattacharya, A., & Curry, E. (2022), *OpenPubSub: Supporting Large Semantic Content Spaces in Peer-to-Peer Publish/Subscribe Systems for the Internet of Multimedia Things*, IEEE Internet of Things Journal. [doi:10.1109/jiot.2022.3158088](https://doi.org/10.1109/jiot.2022.3158088)
+- Isahagian, V., Muthusamy, V., & Slominski, A. (2023), *Publish-subscribe with large language models*, Middleware Demos, Posters and Doctoral Symposium. [doi:10.1145/3626564.3629099](https://doi.org/10.1145/3626564.3629099)
 - Rasmussen et al. (2025), *Zep: A Temporal Knowledge Graph Architecture for Agent Memory*.
 - Zhang, Wornow & Olukotun (2025), *Agentic Plan Caching*, NeurIPS.
 - *Federation of Agents* (2025), NeurIPS (MQTT pub/sub + HNSW agent matching).
-- Yao et al. (2026), *DISPS: Dynamic Index for Semantic Publish/Subscribe*, IEEE ICDE.
-- Guo et al. (2026), *UAPS: Semantic Publish/Subscribe for LLM Inference Routing*, IEEE JCC.
-- Lorenzoni et al. (2026), *LLM-X: Schema-Validated Policy-Enforced Message Bus for LLM Agents*, ACM.
+- Yao, Y., Chen, L., & Shang, S. (2026), *Semantic Publish/Subscribe Over Evolving Topics* (DISPS), IEEE ICDE. [doi:10.1109/ICDE65706.2026.00103](https://doi.org/10.1109/ICDE65706.2026.00103)
+- Guo, Y. (2026), *Boosting LLM Serving in Computility Networks Via a Publish-Subscribe Framework* (UAPS), IEEE JCC. [doi:10.1109/JCC72984.2026.00022](https://doi.org/10.1109/JCC72984.2026.00022)
+- Lorenzoni, G., Alencar, P., & Cowan, D. (2026), *LLM-X: A Scalable Negotiation-Oriented Exchange for Communication Among Personal LLM Agents*, International Workshop on Agentic Engineering. [doi:10.1145/3786167.3788429](https://doi.org/10.1145/3786167.3788429)
 - Schroeder et al. (2026), *vCache: Verified Semantic Prompt Caching*, ICLR.
-- Dang et al. (2026), *CacheSense: Freshness-Aware Semantic Caching with Selective Invalidation*.
-- *AIngram* (2026, preprint), *Vector Subscriptions with Policy Predicates (EU AI Act / GDPR)*.
+- Dang, S., et al. (2026), *CacheSense: Freshness-Aware Semantic Caching with Selective Invalidation for LLM-Serving Backends*, CAIBDA. [doi:10.1109/CAIBDA70336.2026.11621808](https://doi.org/10.1109/CAIBDA70336.2026.11621808)
+- Johnson, S. (2026, preprint), *Governance-Aware Vector Subscriptions for Multi-Agent Knowledge Ecosystems* (AIngram). [arXiv:2603.20833](https://arxiv.org/abs/2603.20833)
 - *GroundedCache* (2026), *TRACE* (2026), *Neural Router* (2026), *DKC-LLM* (IEEE Access 2026).

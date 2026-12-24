@@ -1545,16 +1545,16 @@ class ChaskiClient:
         query_embedding: list[float],
         *,
         namespace: str | None = None,
+        embedding_model: str | None = None,
     ) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            "/v1/ai/cache/lookup",
-            {
-                "namespace": namespace or self.namespace,
-                "query": query,
-                "query_embedding": query_embedding,
-            },
-        )
+        body: dict[str, Any] = {
+            "namespace": namespace or self.namespace,
+            "query": query,
+            "query_embedding": query_embedding,
+        }
+        if embedding_model is not None:
+            body["embedding_model"] = embedding_model
+        return self._request("POST", "/v1/ai/cache/lookup", body)
 
     def semantic_cache_event(self, event: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/v1/ai/cache/events", event)
