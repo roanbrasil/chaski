@@ -17,6 +17,7 @@ pub mod governance;
 pub mod guardrails;
 pub mod identity;
 pub mod ingest;
+mod mac;
 pub mod manager;
 pub mod mandate;
 pub mod privacy;
@@ -50,6 +51,7 @@ pub use identity::{
     PrincipalKind, principal_from_mtls_subject, stamp_verified_sender, strip_forged_identity,
 };
 pub use ingest::IngestError;
+pub use mac::{constant_time_eq, hmac_sha256, hmac_sha256_hex};
 pub use manager::{SECURITY_KIND, SchemaPiiLookup, SecurityManager, Session};
 pub use mandate::{
     CommerceAgreement, CommerceMandate, EvidenceBundle, verify_agreement_against_mandate,

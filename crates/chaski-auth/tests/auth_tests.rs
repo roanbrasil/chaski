@@ -398,3 +398,27 @@ async fn no_rule_lets_an_agent_write_to_the_task_streams() {
     assert!(!publish("agent.worker.tasks").await);
     assert!(!publish("_sys.tasks").await);
 }
+
+/// Tokens signed by Python's `hmac`, without and with base64 padding.
+#[test]
+fn accepts_tokens_signed_by_another_implementation() {
+    let jwt = JwtVerifier::new(b"jwt-secret-key".to_vec(), None);
+    for token in [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzdmM6ZXh0IiwiZXhwIjo0MTAyNDQ0ODAwfQ.2jAG8h6mH79HAhnObvAIHu07crMYSDcujVetd2HVAss",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzdmM6ZXh0IiwiZXhwIjo0MTAyNDQ0ODAwfQ==.Ive6bXFNZ3isrTVgtUU_ryHamxkdVRxS9KUfozwAFOU=",
+    ] {
+        assert_eq!(jwt.verify(token).unwrap().subject, "svc:ext");
+        assert!(jwt.verify(&token.replacen("eyJ", "eyK", 1)).is_err());
+    }
+    let other = JwtVerifier::new(b"another-key".to_vec(), None);
+    assert!(
+        other
+            .verify(&jwt.mint(&claims_for_reference()).unwrap())
+            .is_err()
+    );
+    assert!(jwt.verify("eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzdmM6ZXh0IiwiZXhwIjo0MTAyNDQ0ODAwfQ.pr3FFQvv6bzC1ggPs04RvPZsvza-vkfYBI-rHkaE-aM").is_err(), "another algorithm");
+}
+
+fn claims_for_reference() -> JwtClaims {
+    serde_json::from_str(r#"{"sub":"svc:ext","exp":4102444800}"#).unwrap()
+}
