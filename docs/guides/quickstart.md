@@ -88,3 +88,14 @@ curl -X POST http://127.0.0.1:8080/mcp \
 # Fetch A2A v1.0 Agent Card
 curl http://127.0.0.1:8080/.well-known/agent-card.json
 ```
+
+### Protocol versions
+
+| Protocol | Version | How a client selects it |
+|---|---|---|
+| MCP | `2026-07-28` | `MCP-Protocol-Version` header or `io.modelcontextprotocol/protocolVersion` in `_meta` |
+| MCP | `2025-11-25` | `initialize`, then the `MCP-Protocol-Version` header |
+| A2A | `1.0` | `A2A-Version` header |
+| A2A | `0.3` | `A2A-Version` header |
+
+A request that names no version is accepted. MCP requests in another version are refused with HTTP 400 and JSON-RPC error `-32022`, which lists the supported versions. `initialize` never fails on the version: it answers with `2025-11-25`, and the client decides whether to continue. A2A messages in another version are refused with JSON-RPC error `-32009` on `/a2a`, and with HTTP 400 and the reason `VERSION_NOT_SUPPORTED` on `/a2a/v1/message:send` and `/a2a/v1/message:stream`.
