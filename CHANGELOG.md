@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
 
 ### Fixed
+- Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
+
+## [0.10.3] - 2026-12-25 (Pre-GA)
+
+### Fixed
 - Several features read at most 500 events of a stream, or 8 MiB, and did not say so. The events were stored, but these features did not see them:
   - **Sagas:** after a restart, newer sagas were missing and others came back in an earlier state. Sagas outside the `default` namespace never came back. All are restored now.
   - **`chaski snapshot export` and `GET /admin/v1/streams/{ns}/{name}/snapshot`:** the export is now the whole stream unless `limit` is given. **Repeat the exports of streams with more than 500 events that you keep as backups.** Events are in log order within each partition, no longer in time order.
@@ -32,8 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP `events/poll` and webhook triggers could skip events in streams with several partitions, or when event times were out of order, and stopped for good at a page of expired events. **In a stream with several partitions, `nextCursor` is now text**, such as `"0:12,1:5"`. Send it back unchanged. A number other than 1 is refused there. Streams with one partition keep their numbers. Each event has its `partition`.
 - An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
 - The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
+- The runtime guide states how much memory the log index needs for retained data, about 6 to 8 GiB per TiB.
 - Compaction and retention could remove a new event before its deduplication receipt was on disk. If the broker then died, a retry of that event was stored again. Receipts are now written first. Two limits remain: if they cannot be written, such as on a full disk, retention still removes old events; and an event published while a compaction starts can still lose its receipt in a crash.
-- Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
 
 ## [0.10.2] - 2026-12-24 (Pre-GA)
 

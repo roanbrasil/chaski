@@ -178,7 +178,7 @@ runs, reads of that segment start at its first event, which is slower, and the
 broker logs a warning. The next start repairs the file. If the disk is full when
 a segment closes, its index stays in memory until the next start.
 
-Up to 0.10.2 the index of all retained data stayed in memory, about 6 to 8 GiB
+Up to 0.10.3 the index of all retained data stayed in memory, about 6 to 8 GiB
 per TiB.
 
 ## Storage admission and recovery
