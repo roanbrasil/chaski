@@ -11,6 +11,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// Events on their way to the log, in KiB. Beyond it publications wait, and a caller that leaves
 /// while waiting takes its event along. Without it, a slow disk and impatient clients could fill
 /// the memory with work that nobody waits for.
+///
+/// Room is given in order of arrival, so small events of other streams wait too while it is full.
 const MAX_STARTED_KIB: u32 = 64 * 1024;
 
 /// Bounds the memory of started publications.
