@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **`chaski snapshot export` and `GET /admin/v1/streams/{ns}/{name}/snapshot`:** the export is now the whole stream unless `limit` is given. **Repeat the exports of streams with more than 500 events that you keep as backups.** Events are in log order within each partition, no longer in time order.
   - **`GET /admin/v1/audit/export`:** same change. The default was 500 events.
   - **Stream queries** (`chaski_query_stream` and the HTTP query) scan up to `scan_limit` events, as documented. The new `complete` field is `false` when the scan stopped before the end of the stream.
-  - **Replays, replay comparisons and evaluations** go up to their `limit`, and `complete` says whether that covered the streams. Replayed events keep the log order of their partition. The evaluation history returns the newest reports.
+  - **Replays, replay comparisons and evaluations** go up to their `limit`, and `complete` says whether that covered the streams. **A CI job must check `complete` as well as `gate_passed`:** the gate judges only the events that were read. Replayed events keep the log order of their partition. The evaluation history returns the newest reports.
   - **The causation graph** looks for a task or correlation in the first 50,000 events of each stream. `complete` is `false` when events were left out.
   - **The execution journal** finds steps after the 500th. Before, such a step ran again. A read error is reported and no longer looks like an empty journal.
   - **DLQ inspection and redrive** apply the group and sequence filters to the whole DLQ.
