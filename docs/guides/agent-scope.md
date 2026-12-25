@@ -30,7 +30,7 @@ This page covers agent memory, routing, identity and observability. Each row nam
 
 **Observability**
 
-- The causation graph, orphan search and OTLP export read at most the 500 oldest events of each stream. Recent work on a longer stream does not appear.
+- The causation graph and the OTLP export look for a task or correlation in the first 50,000 events of each stream, and take up to 500 matches. The orphan search looks at the first 200 events of each stream. The graph and the orphan search return `complete: false` when they left events out.
 - `GET /v1/namespaces/{ns}/streams/{stream}/events` returns at most 500 events per call. For a complete copy, run `chaski snapshot export <stream> --out <file>`.
 - Traces are sent when you call `/admin/v1/traces/otlp/push`. The broker does not send them on its own.
 
