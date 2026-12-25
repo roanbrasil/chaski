@@ -14,7 +14,7 @@ use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
-use tracing::warn;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 /// System event-sourcing stream where every saga transition is persisted.
@@ -401,21 +401,22 @@ impl SagaOrchestrator {
         Ok(updated)
     }
 
-    /// Rebuilds the sagas of every namespace, and returns how many there are.
+    /// Rebuilds the sagas of every namespace, and returns how many there are. A namespace that
+    /// cannot be read is logged and does not hold back the others.
     ///
     /// # Errors
-    /// Returns [`BrokerError`] if a stream cannot be read.
+    /// Returns [`BrokerError`] if the streams cannot be listed.
     pub async fn rebuild_all(&self) -> BrokerResult<usize> {
         let mut count = 0;
-        for config in self
-            .broker
-            .list_streams("")
-            .await?
-            .into_iter()
-            .map(|s| s.meta.config)
-        {
-            if config.name == SAGAS_STREAM {
-                count += self.rebuild_from_log(&config.namespace).await?;
+        for summary in self.broker.list_streams("").await? {
+            let config = summary.meta.config;
+            if config.name != SAGAS_STREAM {
+                continue;
+            }
+            match self.rebuild_from_log(&config.namespace).await {
+                Ok(rebuilt) => count += rebuilt,
+                Err(err) => error!(namespace = %config.namespace, error = %err,
+                    "the sagas of this namespace could not be restored"),
             }
         }
         Ok(count)

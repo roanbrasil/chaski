@@ -426,7 +426,7 @@ where
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     if let Err(err) = sagas.rebuild_all().await {
-        tracing::error!(error = %err, "some sagas could not be restored");
+        tracing::error!(error = %err, "sagas could not be restored");
     }
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
