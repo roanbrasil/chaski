@@ -246,9 +246,58 @@ pub struct A2aTaskStatus {
     /// Optional status message or error description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<A2aMessage>,
-    /// Update timestamp in nanoseconds since Unix epoch. Other servers may leave it out.
-    #[serde(default)]
+    /// Update time in nanoseconds since the Unix epoch, an RFC 3339 `timestamp` on the wire.
+    /// Zero when the other server leaves it out.
+    #[serde(
+        default,
+        rename = "timestamp",
+        alias = "timestampNs",
+        with = "wire_time",
+        skip_serializing_if = "is_unknown"
+    )]
     pub timestamp_ns: i64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes a reference"
+)]
+const fn is_unknown(timestamp_ns: &i64) -> bool {
+    *timestamp_ns == 0
+}
+
+/// A2A sends times as RFC 3339 text. Chaski up to 0.10 sent nanoseconds in `timestampNs`.
+mod wire_time {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error, ser::Error as _};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Text(String),
+        Nanoseconds(i64),
+        Missing(()),
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde passes a reference"
+    )]
+    pub(super) fn serialize<S: Serializer>(ns: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+        let time = Timestamp::from_nanosecond(i128::from(*ns)).map_err(S::Error::custom)?;
+        serializer.collect_str(&time)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+        match Wire::deserialize(deserializer)? {
+            Wire::Text(text) => {
+                let time: Timestamp = text.parse().map_err(D::Error::custom)?;
+                i64::try_from(time.as_nanosecond()).map_err(D::Error::custom)
+            }
+            Wire::Nanoseconds(ns) => Ok(ns),
+            Wire::Missing(()) => Ok(0),
+        }
+    }
 }
 
 /// Artifact attached to an [`A2aTask`].
@@ -482,4 +531,49 @@ pub struct A2aRpcError {
     pub code: i32,
     /// Error message.
     pub message: String,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn status(time: &Value) -> A2aTaskStatus {
+        let mut wire = serde_json::json!({ "state": "TASK_STATE_WORKING" });
+        if let Some((key, value)) = time.as_object().and_then(|o| o.iter().next()) {
+            wire[key] = value.clone();
+        }
+        serde_json::from_value(wire).unwrap()
+    }
+
+    #[test]
+    fn a_status_carries_its_time_as_the_standard_says() {
+        let ns = 1_798_091_513_981_129_666;
+        let sent = serde_json::json!({ "timestamp": "2026-12-24T05:51:53.981129666Z" });
+        assert_eq!(status(&sent).timestamp_ns, ns);
+        let wire = serde_json::to_value(status(&sent)).unwrap();
+        assert_eq!(wire["timestamp"], sent["timestamp"]);
+        assert!(wire.get("timestampNs").is_none());
+
+        // An offset, a version of Chaski before this one, and servers that send no time.
+        let offset = serde_json::json!({ "timestamp": "2026-12-24T02:51:53.981129666-03:00" });
+        assert_eq!(status(&offset).timestamp_ns, ns);
+        assert_eq!(
+            status(&serde_json::json!({ "timestampNs": ns })).timestamp_ns,
+            ns
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "timestamp": null }),
+        ] {
+            let status = status(&none);
+            assert_eq!(status.timestamp_ns, 0);
+            assert!(
+                serde_json::to_value(status)
+                    .unwrap()
+                    .get("timestamp")
+                    .is_none()
+            );
+        }
+    }
 }
