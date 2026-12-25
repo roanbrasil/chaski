@@ -578,14 +578,17 @@ async fn publish_event(
     drop(validation);
     let result = {
         let _broker = crate::publish_timing::BROKER.start();
-        let _slot = state.broker.admit_publish().await.map_err(|_| {
+        let slot = state.broker.admit_publish().await.map_err(|_| {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error":"publish capacity reached"})),
             )
                 .into_response()
         })?;
-        state.broker.publish(&ns, &stream, env.clone()).await
+        state
+            .broker
+            .publish_admitted(slot, &ns, &stream, env.clone())
+            .await
     };
     let out = match result {
         Ok(out) => out,

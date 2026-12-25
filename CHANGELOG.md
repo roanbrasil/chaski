@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.10.3] - 2026-12-25 (Pre-GA)
 
 ### Fixed
+- A client that disconnected during a publication and then repeated it could have the event stored twice, mostly in streams with `sync_on_publish`. The broker now completes what it began. The event keeps its place in `CHASKI_MAX_INFLIGHT_PUBLISH` until then, and at most 64 MiB of events are on their way to the log.
+- A client that disconnected during a compaction could make the broker forget which events it had received. Repeating a compacted event after a restart then stored it again.
 - Several features read at most 500 events of a stream, or 8 MiB, and did not say so. The events were stored, but these features did not see them:
   - **Sagas:** after a restart, newer sagas were missing and others came back in an earlier state. Sagas outside the `default` namespace never came back. All are restored now.
   - **`chaski snapshot export` and `GET /admin/v1/streams/{ns}/{name}/snapshot`:** the export is now the whole stream unless `limit` is given. **Repeat the exports of streams with more than 500 events that you keep as backups.** Events are in log order within each partition, no longer in time order.
