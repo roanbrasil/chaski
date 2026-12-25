@@ -71,6 +71,8 @@ nav:
   - Guides:
       - Quickstart & SDKs: guides/quickstart.md
       - Delivery and recovery (PT-BR): guides/delivery.md
+      - Agent tasks: guides/tasks.md
+      - Agent features and limits: guides/agent-scope.md
       - Schema governance (PT-BR): guides/schema-governance.md
       - Samples por menu (PT-BR): guides/samples.md
       - Lightweight, Docker, Kubernetes e ARM64: guides/runtime.md

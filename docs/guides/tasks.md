@@ -52,5 +52,7 @@ Give each A2A message a `messageId`. Sending the same message again returns the 
 - Push webhook settings are not stored. Set them again after a restart.
 - Versions before this one keep tasks in memory only. After a rollback they do not show these tasks, which return with the next upgrade.
 - Agents are not stored. They register again after a restart, and report running work with `in_flight` in their heartbeat.
-- A task that no agent could take stays `SUBMITTED`. It is not assigned later, so set a deadline.
+- A task that no agent could take stays `SUBMITTED`. It is not assigned later, so set a deadline. An A2A stream for it closes after that first status.
 - The history is not compacted or expired. In a cluster, a new leader does not load the tasks of the previous one until it restarts.
+
+[Agent features: what works and what is missing](agent-scope.md) lists the limits of memory, routing and observability.
