@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-25 (Pre-GA)
+
+### Fixed
+- An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
+- The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
+- The runtime guide states how much memory the log index needs for retained data, about 6 to 8 GiB per TiB.
+
 ## [0.10.2] - 2026-12-24 (Pre-GA)
 
 ### Fixed
@@ -16,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - With enforcement on, the MCP memory tools reach only the memories of the calling agent. Before, agents in the same namespace could read and replace the memories of each other. Naming another agent is refused, except for administrators. Agents that shared memories this way need a stream or a common credential.
+- **Upgrade note:** on a broker with enforcement on, an agent no longer finds entries saved under another `agent_id`, including its own full subject (`agent:a` instead of `a`). They are kept, and an administrator still sees them. To give them back to the agent, save them again as an administrator under its short name, with a new ID, and delete the old entries.
 - A memory ID in use by one agent cannot be taken over by another, on every broker.
 
 ## [0.10.1] - 2026-12-23 (Pre-GA)

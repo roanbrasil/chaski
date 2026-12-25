@@ -162,8 +162,8 @@ impl Governance {
         if mode == Mode::Off && security == Mode::Off {
             return Ok(None);
         }
-        let seconds = env::var("CHASKI_SCHEMA_TIMEOUT_SECONDS")
-            .map_or_else(|_| Ok(15), |v| v.parse::<u64>())?;
+        let seconds =
+            env::var("CHASKI_SCHEMA_TIMEOUT_SECONDS").map_or(Ok(15), |v| v.parse::<u64>())?;
         anyhow::ensure!(
             (1..=120).contains(&seconds),
             "schema review timeout must be 1..120 seconds"

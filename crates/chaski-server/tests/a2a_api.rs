@@ -112,6 +112,8 @@ async fn a2a_http_agent_card_rest_jsonrpc_sse_and_live_federation_e2e() {
     let created = &created["task"];
     let task_id = created["id"].as_str().unwrap().to_owned();
     assert_eq!(created["status"]["state"], "TASK_STATE_SUBMITTED");
+    let time = created["status"]["timestamp"].as_str().unwrap();
+    assert!(time.starts_with("20") && time.ends_with('Z'), "{time}");
 
     // SSRF guard rejects private webhook on pushNotificationConfig
     let ssrf = client
