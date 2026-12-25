@@ -215,7 +215,8 @@ async fn lagging_follower_catches_up_in_bounded_batches() {
     assert_eq!(c.nodes[0].heartbeat().await.unwrap(), 3);
     assert_eq!(count(&c.nodes[2], &stream).await, 300);
     let status = c.nodes[0].status().await;
-    assert_eq!(status.match_index.get(&3), Some(&300));
+    // 300 records and the entry the leader added when it was elected.
+    assert_eq!(status.match_index.get(&3), Some(&301));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -379,17 +380,18 @@ async fn restart_restores_lazy_commit_and_replays_the_hook_above_its_index() {
     assert_eq!(hook.seen.lock().unwrap().len(), 4);
     drop(node);
 
-    // The hook made index 2 durable. Entries 3 and 4 are replayed with their sequences.
+    // Index 1 is the leader's own entry. The hook made index 3 durable. Entries 4 and 5 are
+    // replayed with their sequences.
     let replay = Arc::new(RecordingHook::default());
-    replay.durable.store(2, Ordering::SeqCst);
+    replay.durable.store(3, Ordering::SeqCst);
     let node = open(Arc::clone(&replay)).await.unwrap();
     let status = node.status().await;
-    assert_eq!((status.commit_index, status.last_applied), (4, 4));
+    assert_eq!((status.commit_index, status.last_applied), (5, 5));
     assert_eq!(
         *replay.seen.lock().unwrap(),
         vec![
-            (3, Some("ctx1".to_owned()), Some(2)),
-            (4, Some("ctx2".to_owned()), Some(3)),
+            (4, Some("ctx1".to_owned()), Some(2)),
+            (5, Some("ctx2".to_owned()), Some(3)),
         ]
     );
     assert_eq!(count(&node, &stream).await, 3);
@@ -399,8 +401,8 @@ async fn restart_restores_lazy_commit_and_replays_the_hook_above_its_index() {
 fn records_travel_as_base64_and_legacy_arrays_still_decode() {
     let entry = RaftEntry {
         index: 1,
-        term: 1,
-        command: RaftCommand::AppendBatch {
+        term: 1.into(),
+        command: Arc::new(RaftCommand::AppendBatch {
             stream: StreamId::new("default", "wire"),
             partition: 0,
             fsync: FsyncPolicy::Always,
@@ -414,7 +416,7 @@ fn records_travel_as_base64_and_legacy_arrays_still_decode() {
             }],
             context: None,
             dedup: None,
-        },
+        }),
     };
     let json = serde_json::to_string(&entry).unwrap();
     assert!(json.len() < 1700, "payload is not compact: {}", json.len());
@@ -422,7 +424,7 @@ fn records_travel_as_base64_and_legacy_arrays_still_decode() {
 
     let legacy = r#"{"index":1,"term":1,"command":{"AppendBatch":{"stream":{"namespace":"default","name":"wire"},"partition":0,"fsync":{"mode":"always"},"records":[{"key":[107],"headers":[],"payload":[1,2,3],"timestamp_ns":7}]}}}"#;
     let decoded: RaftEntry = serde_json::from_str(legacy).unwrap();
-    let RaftCommand::AppendBatch { records, .. } = decoded.command else {
+    let RaftCommand::AppendBatch { records, .. } = decoded.command.as_ref() else {
         panic!("wrong command");
     };
     assert_eq!(records[0].payload, vec![1, 2, 3]);
@@ -473,12 +475,13 @@ async fn a_repeated_entry_is_stored_once_and_restart_keeps_the_sequences() {
     let (second, repeated) = publish(Arc::clone(&node), "evt-2", "a").await.unwrap();
     assert_eq!((second.first_sequence, repeated), (2, false));
     assert_eq!(count(&node, &stream).await, 2);
-    assert_eq!(node.status().await.log_len, 4);
+    // Four proposals and the entry the leader added when it was elected.
+    assert_eq!(node.status().await.log_len, 5);
     drop(node);
 
     // Recovery reaches the same decisions from the log alone.
     let node = Arc::new(open().await.unwrap());
-    assert_eq!(node.status().await.last_applied, 4);
+    assert_eq!(node.status().await.last_applied, 5);
     assert_eq!(count(&node, &stream).await, 2);
     assert!(node.start_election().await);
     let (again, repeated) = publish(Arc::clone(&node), "evt-2", "a").await.unwrap();
@@ -494,24 +497,24 @@ async fn a_new_leader_commits_entries_it_inherited_without_a_new_write() {
     // The old leader replicated one record to node 2 and died before sending the commit index.
     let inherited = RaftEntry {
         index: 1,
-        term: 1,
-        command: RaftCommand::AppendBatch {
+        term: 1.into(),
+        command: Arc::new(RaftCommand::AppendBatch {
             stream: stream.clone(),
             partition: 0,
             fsync: FsyncPolicy::Always,
             records: vec![ReplicatedRecord::from(&record("acknowledged"))],
             context: None,
             dedup: None,
-        },
+        }),
     };
     let reply = c.nodes[1]
         .handle_append_entries(AppendEntriesRequest {
-            term: 1,
-            leader_id: 1,
-            prev_log_index: 0,
-            prev_log_term: 0,
-            entries: vec![Arc::new(inherited)],
-            leader_commit: 0,
+            request: openraft::raft::AppendEntriesRequest {
+                vote: openraft::Vote::new_committed(1, 1),
+                prev_log_id: Some(openraft::LogId::new_term_index(0, 0)),
+                entries: vec![inherited],
+                leader_commit: None,
+            },
             safe_index: 0,
         })
         .await;
@@ -616,15 +619,15 @@ async fn a_checkpoint_keeps_dedup_keys_context_and_control_entries_across_a_rest
         .unwrap();
     }
     let included = node.checkpoint().await.unwrap();
-    assert_eq!(included, 3);
+    assert_eq!(included, 4);
     drop(node);
 
     let node = Arc::new(open().await.unwrap());
     let status = node.status().await;
-    assert_eq!((status.log_len, status.last_applied), (3, 3));
+    assert_eq!((status.log_len, status.last_applied), (4, 4));
     assert_eq!(count(&node, &stream).await, 2);
     assert!(node.start_election().await);
-    // Entries that now live in a snapshot page still decide repetitions.
+    // Entries recovered from the journal still decide repetitions.
     let (again, repeated) = node
         .propose_append_outcome(
             stream.clone(),
@@ -676,19 +679,19 @@ async fn compaction_across_a_restart(checkpoint_first: bool) {
     };
     let node = Arc::new(open().await.unwrap());
     assert!(node.start_election().await);
-    // A single node has nothing to inherit, so evt-1..evt-6 are indexes 1..=6.
+    // Index 1 is the leader's own entry, so evt-1..evt-6 are indexes 2..=7.
     for id in ["evt-1", "evt-2", "evt-3", "evt-4", "evt-5", "evt-6"] {
         append(&node, id).await;
     }
     if checkpoint_first {
         node.checkpoint().await.unwrap();
     }
-    assert_eq!(node.compact_through(5).await.unwrap(), 5);
+    assert_eq!(node.compact_through(6).await.unwrap(), 6);
     let status = node.status().await;
-    assert_eq!((status.log_base, status.log_len), (5, 1));
+    assert_eq!((status.log_base, status.log_len), (6, 1));
     // Asking for less than what is already gone, or for more than is applied, is harmless.
-    assert_eq!(node.compact_through(3).await.unwrap(), 5);
-    assert_eq!(node.compact_through(99).await.unwrap(), 6);
+    assert_eq!(node.compact_through(3).await.unwrap(), 6);
+    assert_eq!(node.compact_through(99).await.unwrap(), 7);
     assert_eq!(node.status().await.log_len, 0);
     drop(node);
 
@@ -696,7 +699,7 @@ async fn compaction_across_a_restart(checkpoint_first: bool) {
     let status = node.status().await;
     assert_eq!(
         (status.log_base, status.log_len, status.last_applied),
-        (6, 0, 6)
+        (7, 0, 7)
     );
     assert_eq!(count(&node, &stream).await, 6);
     assert!(node.start_election().await);
@@ -711,7 +714,7 @@ async fn compaction_across_a_restart(checkpoint_first: bool) {
 
     // The new entries and the base survive a second restart.
     let node = Arc::new(open().await.unwrap());
-    assert_eq!(node.status().await.log_base, 6);
+    assert_eq!(node.status().await.log_base, 7);
     assert_eq!(count(&node, &stream).await, 7);
     assert!(node.start_election().await);
     let (again, repeated) = append(&node, "evt-7").await;
@@ -754,7 +757,7 @@ async fn a_leader_refuses_to_drop_entries_a_member_has_not_matched() {
     // Once it catches up, the same request goes through and the cluster keeps committing.
     c.network.heal(3).await;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while c.nodes[2].status().await.last_applied < 5 {
+    while c.nodes[2].status().await.last_applied < 6 {
         let _ = c.nodes[0].heartbeat().await;
         assert!(Instant::now() < deadline, "node 3 never caught up");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -852,7 +855,7 @@ async fn without_retain_entries_nothing_is_ever_compacted() {
     let stream = StreamId::new("default", "off");
     assert!(c.nodes[0].start_election().await);
     write(&c, &stream, 0, 20).await;
-    settle(&c, &[0, 1, 2], "all applied", |s| s.last_applied >= 20).await;
+    settle(&c, &[0, 1, 2], "all applied", |s| s.last_applied >= 21).await;
     for _ in 0..10 {
         let _ = c.nodes[0].heartbeat().await;
     }
@@ -872,7 +875,7 @@ async fn every_member_drops_old_entries_and_keeps_the_data() {
     assert!(c.nodes[0].start_election().await);
     write(&c, &stream, 0, 20).await;
     settle(&c, &[0, 1, 2], "every log compacted", |s| {
-        s.last_applied >= 20 && s.log_base > 0
+        s.last_applied >= 21 && s.log_base > 0
     })
     .await;
     for node in &c.nodes {
@@ -910,7 +913,7 @@ async fn a_member_that_is_down_holds_compaction_back_until_it_catches_up() {
     c.network.isolate(3).await;
     write(&c, &stream, 0, 20).await;
     settle(&c, &[0, 1], "applied on the reachable members", |s| {
-        s.last_applied >= 20
+        s.last_applied >= 21
     })
     .await;
     for _ in 0..10 {
@@ -926,15 +929,50 @@ async fn a_member_that_is_down_holds_compaction_back_until_it_catches_up() {
 
     c.network.heal(3).await;
     settle(&c, &[0, 1, 2], "compacted once node 3 caught up", |s| {
-        s.last_applied >= 20 && s.log_base > 0
+        s.last_applied >= 21 && s.log_base > 0
     })
     .await;
     assert_eq!(count(&c.nodes[2], &stream).await, 20);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_can_lead_after_every_log_was_compacted() {
+    let timing = RaftTiming {
+        retain_entries: Some(4),
+        ..RaftTiming::default()
+    };
+    let c = cluster(true, HashMap::new(), timing).await;
+    let stream = StreamId::new("default", "handover");
+    assert!(c.nodes[0].start_election().await);
+    write(&c, &stream, 0, 20).await;
+    settle(&c, &[0, 1, 2], "every log compacted", |s| {
+        s.last_applied >= 21 && s.log_base > 0
+    })
+    .await;
+
+    // The new leader finds where member 3 stands without the entries that are gone.
+    c.network.isolate(1).await;
+    assert!(c.nodes[1].start_election().await);
+    let receipt = c.nodes[1]
+        .propose_append(
+            stream.clone(),
+            0,
+            FsyncPolicy::Always,
+            vec![record("after")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt.first_sequence, 21);
+    c.network.heal(1).await;
+    assert_eq!(c.nodes[1].heartbeat().await.unwrap(), 3);
+    for node in &c.nodes {
+        assert_eq!(count(node, &stream).await, 21);
+    }
+}
+
 #[test]
 fn an_append_entries_message_without_safe_index_still_decodes() {
-    let old = r#"{"term":1,"leader_id":1,"prev_log_index":0,"prev_log_term":0,"entries":[],"leader_commit":0}"#;
+    let old = r#"{"request":{"vote":{"leader_id":{"term":1,"voted_for":1},"committed":true},"prev_log_id":null,"entries":[],"leader_commit":null}}"#;
     let req: AppendEntriesRequest = serde_json::from_str(old).unwrap();
     assert_eq!(req.safe_index, 0);
 }

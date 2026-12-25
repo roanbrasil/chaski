@@ -28,6 +28,7 @@ pub mod inbox_http;
 pub mod ingest_http;
 pub mod mcp_http;
 pub mod memory_http;
+mod ndjson;
 pub mod obs_http;
 pub mod openapi_http;
 mod openapi_ops;
@@ -424,7 +425,9 @@ where
         Arc::new(EventScheduler::new(Arc::clone(&broker)).with_durable(durable("schedules"))?);
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
-    let _ = sagas.rebuild_from_log("default").await;
+    if let Err(err) = sagas.rebuild_all().await {
+        tracing::error!(error = %err, "sagas could not be restored");
+    }
     let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
 
     let actions = if let Some(actions) = cluster_actions {

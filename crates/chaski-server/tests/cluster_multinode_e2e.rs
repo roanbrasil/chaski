@@ -1,7 +1,7 @@
 //! Live 3-Node Multi-Server HTTP Raft Cluster E2E Test (Issue #60).
 //!
 //! Spins up 3 real `chaski-server` instances bound to real TCP sockets, wires them
-//! together via [`HttpRaftTransport`] (`/internal/raft/{vote,append}`), elects a
+//! together via [`HttpRaftTransport`] (`/internal/raft/v2/{vote,append}`), elects a
 //! leader over HTTP, replicates log records across all 3 nodes, and verifies live
 //! leader failover to Node 2.
 
@@ -185,11 +185,12 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
         .json()
         .await
         .unwrap();
-    assert_eq!(st1["commit_index"], 2);
-    assert_eq!(st2["commit_index"], 2);
-    assert_eq!(st3["commit_index"], 2);
-    assert_eq!(st2["last_applied"], 2);
-    assert_eq!(st3["last_applied"], 2);
+    // The entry the leader added when it was elected, and the two records.
+    assert_eq!(st1["commit_index"], 3);
+    assert_eq!(st2["commit_index"], 3);
+    assert_eq!(st3["commit_index"], 3);
+    assert_eq!(st2["last_applied"], 3);
+    assert_eq!(st3["last_applied"], 3);
 
     // 3. Live failover: Node 2 runs election over HTTP -> becomes leader in higher term & replicates record #3
     let elect2: Value = client
@@ -576,14 +577,10 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     let agent_tok_n1 = agent_key_n1["token"].as_str().unwrap().to_owned();
 
     // 1. Unauthenticated / wrong-token internal Raft RPCs are rejected with 401
-    let vote_body = json!({
-        "term": 99,
-        "candidate_id": 99,
-        "last_log_index": 0,
-        "last_log_term": 0
-    });
+    let vote_body =
+        serde_json::to_value(chaski_log::RequestVoteRequest::new(99, 99, 0, 0)).unwrap();
     assert_eq!(
-        http.post(format!("{url1}/internal/raft/vote"))
+        http.post(format!("{url1}/internal/raft/v2/vote"))
             .json(&vote_body)
             .send()
             .await
@@ -592,7 +589,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        http.post(format!("{url1}/internal/raft/vote"))
+        http.post(format!("{url1}/internal/raft/v2/vote"))
             .header("x-chaski-raft-token", "wrong-secret")
             .json(&vote_body)
             .send()

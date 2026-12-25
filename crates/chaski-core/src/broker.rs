@@ -1145,6 +1145,9 @@ impl Broker {
     /// Reads up to `limit` historical events from `(namespace, stream)` starting at `from_sequence`
     /// across all partitions, sorted by `(timestamp_ns, sequence)`.
     ///
+    /// Returns at most 500 events and does not say if there are more. Use [`Broker::scan_events`]
+    /// to read a whole stream.
+    ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
     pub async fn read_events(

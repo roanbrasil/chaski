@@ -5,7 +5,7 @@
 //! drift at the field level, computes a `pass_rate` against `min_pass_rate` for CI/CD
 //! release gating, and records every evaluation run to `_sys.evals`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use chaski_log::StreamConfig;
@@ -117,6 +117,9 @@ pub struct EvalReport {
     pub min_pass_rate: f64,
     /// `true` when `pass_rate >= min_pass_rate`.
     pub gate_passed: bool,
+    /// `false` if `limit` left events out of the comparison. Cases can then look missing or extra.
+    #[serde(default)]
+    pub complete: bool,
     /// Detailed list of drifted, missing, and extra cases.
     pub drifts: Vec<CaseDrift>,
     /// Timestamp (nanoseconds since epoch) when the evaluation completed.
@@ -159,7 +162,7 @@ pub async fn compare_streams(
     let ns = normalize_namespace(&req.namespace);
     let limit = req.limit.clamp(1, 50_000);
 
-    let baseline_map = load_case_map(
+    let (baseline_map, all_baseline) = load_case_map(
         broker,
         &ns,
         &req.baseline_stream,
@@ -167,7 +170,7 @@ pub async fn compare_streams(
         limit,
     )
     .await?;
-    let candidate_map = load_case_map(
+    let (candidate_map, all_candidate) = load_case_map(
         broker,
         &ns,
         &req.candidate_stream,
@@ -256,6 +259,7 @@ pub async fn compare_streams(
         pass_rate,
         min_pass_rate: req.min_pass_rate,
         gate_passed,
+        complete: all_baseline && all_candidate,
         drifts,
         evaluated_at_ns: now_ns(),
     };
@@ -284,7 +288,7 @@ async fn archive_report(broker: &Broker, report: &EvalReport) {
     }
 }
 
-/// Lists historical [`EvalReport`]s persisted on `_sys.evals` (most recent last).
+/// Lists the newest `limit` [`EvalReport`]s persisted on `_sys.evals` (most recent last).
 ///
 /// # Errors
 /// Returns [`BrokerError`] on storage read failure.
@@ -294,36 +298,38 @@ pub async fn list_eval_history(
     limit: usize,
 ) -> BrokerResult<Vec<EvalReport>> {
     let ns = normalize_namespace(namespace);
-    let deliveries = match broker
-        .read_events(&ns, EVALS_AUDIT_STREAM, 1, limit.clamp(1, 1000))
-        .await
-    {
-        Ok(d) => d,
+    let limit = limit.clamp(1, 1000);
+    let mut scan = match broker.scan_events(&ns, EVALS_AUDIT_STREAM, |_| 1).await {
+        Ok(scan) => scan,
         Err(BrokerError::StreamNotFound { .. }) => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
 
-    let mut reports = Vec::new();
-    for d in deliveries {
-        if let Some(env) = d.event
-            && let Ok(rep) = serde_json::from_slice::<EvalReport>(&env.payload)
-        {
-            reports.push(rep);
+    let mut reports = VecDeque::new();
+    while let Some(page) = scan.next_page(broker, usize::MAX).await? {
+        for env in page.into_iter().filter_map(|d| d.event) {
+            if let Ok(rep) = serde_json::from_slice::<EvalReport>(&env.payload) {
+                if reports.len() == limit {
+                    reports.pop_front();
+                }
+                reports.push_back(rep);
+            }
         }
     }
-    Ok(reports)
+    Ok(reports.into())
 }
 
+/// Reads the cases of a stream, and whether `limit` allowed all of them.
 async fn load_case_map(
     broker: &Broker,
     ns: &str,
     stream: &str,
     event_type: Option<&str>,
     limit: usize,
-) -> BrokerResult<BTreeMap<String, serde_json::Value>> {
-    let deliveries = broker.read_events(ns, stream, 1, limit).await?;
+) -> BrokerResult<(BTreeMap<String, serde_json::Value>, bool)> {
+    let stored = broker.read_all_events(ns, stream, limit).await?;
     let mut map = BTreeMap::new();
-    for d in deliveries {
+    for d in stored.events {
         let Some(env) = d.event else {
             continue;
         };
@@ -346,7 +352,7 @@ async fn load_case_map(
             });
         map.insert(key, payload);
     }
-    Ok(map)
+    Ok((map, stored.complete))
 }
 
 fn diff_payloads(

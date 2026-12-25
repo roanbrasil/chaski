@@ -127,3 +127,70 @@ async fn saga_orchestrator_compensation_escalation_and_event_sourced_crash_recov
         .unwrap();
     assert_eq!(events.len(), 10);
 }
+
+#[tokio::test]
+async fn a_restart_brings_back_every_saga_in_its_last_state() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let orch = SagaOrchestrator::new(Arc::clone(&broker));
+    for i in 0..300 {
+        let id = format!("saga-{i}");
+        orch.start(StartSagaRequest {
+            id: Some(id.clone()),
+            namespace: if i % 3 == 0 { "team-b" } else { "default" }.to_owned(),
+            name: "refund_saga".to_owned(),
+            steps: refund_steps(),
+        })
+        .await
+        .unwrap();
+        for step in ["lookup_invoice", "issue_refund"] {
+            orch.complete_step(&id, step, json!({})).await.unwrap();
+        }
+    }
+
+    let recovered = SagaOrchestrator::new(Arc::clone(&broker));
+    assert_eq!(recovered.rebuild_all().await.unwrap(), 300);
+    assert_eq!(
+        serde_json::to_value(recovered.list(None).await).unwrap(),
+        serde_json::to_value(orch.list(None).await).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_namespace_does_not_hold_back_the_others() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let orch = SagaOrchestrator::new(Arc::clone(&broker));
+    for namespace in ["a", "b", "c"] {
+        orch.start(StartSagaRequest {
+            id: Some(namespace.to_owned()),
+            namespace: namespace.to_owned(),
+            name: "refund_saga".to_owned(),
+            steps: refund_steps(),
+        })
+        .await
+        .unwrap();
+    }
+    // Damage the stored event of "b" while the broker has it open.
+    let mut pending = vec![dir.path().to_path_buf()];
+    let mut damaged = 0;
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path()));
+        } else if path.extension().is_some_and(|e| e == "seg")
+            && path.components().any(|c| c.as_os_str() == "b")
+        {
+            let mut bytes = std::fs::read(&path).unwrap();
+            let at = bytes.windows(11).position(|w| w == b"refund_saga").unwrap();
+            bytes[at] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1);
+
+    let recovered = SagaOrchestrator::new(Arc::clone(&broker));
+    assert!(recovered.rebuild_from_log("b").await.is_err());
+    assert_eq!(recovered.rebuild_all().await.unwrap(), 2);
+    assert!(recovered.get("a").await.is_some() && recovered.get("c").await.is_some());
+}

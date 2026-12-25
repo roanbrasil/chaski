@@ -204,7 +204,7 @@ impl StoredRecord {
 }
 
 /// Receipt returned after appending a batch of records to a partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppendReceipt {
     /// Partition index written to.
     pub partition: u32,

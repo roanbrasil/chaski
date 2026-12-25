@@ -33,7 +33,7 @@ pub use proxy::{
 pub use server::{McpGateway, McpGatewayStats};
 pub use ssrf::validate_upstream_url;
 pub use triggers::{
-    EventsPollParams, EventsPollResult, TriggerEventItem, WebhookDeliveryReport,
+    EventsPollParams, EventsPollResult, PollCursor, TriggerEventItem, WebhookDeliveryReport,
     WebhookTriggerConfig, WebhookTriggerManager, WebhookTriggerSummary, poll_stream_events,
     sign_webhook_payload, verify_webhook_signature,
 };
