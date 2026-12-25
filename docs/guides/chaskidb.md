@@ -75,7 +75,9 @@ flowchart LR
 
 1. **`chaski_db_sink` (Streaming RAG)**: automatically indexes incoming stream events into `ChaskiDB` nodes (with optional document chunking and parent edge linking).
 2. **`graph_rag_enricher` (Stream-Graph Join)**: enriches incoming events with live `ChaskiDB` GraphRAG context and publishes the enriched event to a target stream.
-3. **`lakehouse_sink` (Apache Iceberg v2 / Lance / NDJSON)**: buffers micro-batches and flushes partitioned data files + Iceberg/Lance metadata manifests under `<data_dir>/lakehouse/<table>/`.
+3. **`lakehouse_sink` (Apache Iceberg v2 / Lance / NDJSON)**: buffers micro-batches and flushes partitioned data files + Iceberg/Lance metadata manifests under `<data_dir>/lakehouse/<table>/`. File numbers only go up, also after a restart and when a loader takes files away. The `last-batch` file in the table directory keeps the last number. If the table cannot be written, up to 10,000 events wait in memory and later ones are dropped and counted in `error_count`. After a crash during a write, a data file without a manifest can be incomplete.
+
+Connectors see events that are published one at a time over HTTP. Events from other sources, such as gRPC, MCP and schedules, do not reach them yet.
 
 ```python
 client.create_connector({
