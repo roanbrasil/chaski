@@ -73,6 +73,9 @@ def probe(host, image):
                 "CHASKI_ALLOW_INSECURE_LISTEN=true",
                 "-e",
                 "CHASKI_RAFT_SHARED_SECRET=" + raft_secret,
+                # A node without peers would elect itself. Nobody answers at this address.
+                "-e",
+                "CHASKI_CLUSTER_PEERS=2=http://127.0.0.1:9",
                 image,
             )
             if len(sys.argv) == 4:
