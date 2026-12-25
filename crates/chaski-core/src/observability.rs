@@ -68,10 +68,18 @@ pub struct CausationGraph {
     pub orphan_ids: Vec<String>,
     /// Maximum causal chain depth.
     pub max_depth: usize,
+    /// `false` if a stream has events that were not read. Orphans may then have a parent there.
+    pub complete: bool,
 }
+
+/// Events of each stream that a graph may read to find those that match.
+const MAX_GRAPH_SCAN: usize = 50_000;
 
 /// Builds a [`CausationGraph`] across all streams matching optional `namespace`, `task_id`,
 /// and `correlation_id` filters.
+///
+/// Takes the first `per_stream_limit` matching events of each stream, 500 at most, among its first
+/// 50,000 events. [`CausationGraph::complete`] tells whether that covered everything.
 ///
 /// # Errors
 /// Returns [`crate::BrokerError`] on storage failure.
@@ -83,6 +91,8 @@ pub async fn build_causation_graph(
     per_stream_limit: usize,
 ) -> BrokerResult<CausationGraph> {
     let streams = broker.list_streams(namespace).await?;
+    let limit = per_stream_limit.clamp(1, 500);
+    let mut complete = true;
     let mut raw_nodes: Vec<CausationNode> = Vec::new();
 
     for summary in streams {
@@ -91,47 +101,65 @@ pub async fn build_causation_graph(
         if name.starts_with("_sys.") || name.starts_with("_reply.") {
             continue;
         }
-        let Ok(deliveries) = broker
-            .read_events(ns, name, 1, per_stream_limit.clamp(1, 500))
-            .await
-        else {
+        let Ok(mut scan) = broker.scan_events(ns, name, |_| 1).await else {
+            complete = false;
             continue;
         };
-        for d in deliveries {
-            let Some(env) = d.event else {
-                continue;
+        let full = raw_nodes.len() + limit;
+        let mut read = 0;
+        while raw_nodes.len() < full && read < MAX_GRAPH_SCAN {
+            let page = match scan.next_page(broker, usize::MAX).await {
+                Ok(Some(page)) => page,
+                Ok(None) => break,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
             };
-            if let Some(tid) = task_id_filter
-                && !tid.is_empty()
-                && env.task_id != tid
-            {
-                continue;
+            read += page.len();
+            for d in page {
+                let Some(env) = d.event else {
+                    continue;
+                };
+                if let Some(tid) = task_id_filter
+                    && !tid.is_empty()
+                    && env.task_id != tid
+                {
+                    continue;
+                }
+                if let Some(cid) = correlation_id_filter
+                    && !cid.is_empty()
+                    && env.correlation_id != cid
+                {
+                    continue;
+                }
+                if raw_nodes.len() == full {
+                    complete = false;
+                    break;
+                }
+                raw_nodes.push(CausationNode {
+                    event_id: env.id,
+                    namespace: ns.clone(),
+                    stream: name.clone(),
+                    sequence: d.sequence,
+                    event_type: env.event_type,
+                    sender: env.sender,
+                    task_id: env.task_id,
+                    correlation_id: env.correlation_id,
+                    causation_id: env.causation_id,
+                    traceparent: env.traceparent,
+                    timestamp_ns: env.time_ns,
+                    is_root: false,
+                    is_orphan: false,
+                });
             }
-            if let Some(cid) = correlation_id_filter
-                && !cid.is_empty()
-                && env.correlation_id != cid
-            {
-                continue;
-            }
-            raw_nodes.push(CausationNode {
-                event_id: env.id,
-                namespace: ns.clone(),
-                stream: name.clone(),
-                sequence: d.sequence,
-                event_type: env.event_type,
-                sender: env.sender,
-                task_id: env.task_id,
-                correlation_id: env.correlation_id,
-                causation_id: env.causation_id,
-                traceparent: env.traceparent,
-                timestamp_ns: env.time_ns,
-                is_root: false,
-                is_orphan: false,
-            });
         }
+        complete &= scan.is_done();
     }
 
-    Ok(assemble_causation_graph(raw_nodes))
+    let mut graph = assemble_causation_graph(raw_nodes);
+    graph.complete = complete;
+    Ok(graph)
 }
 
 /// Pure function assembling a [`CausationGraph`] from a list of [`CausationNode`]s.
@@ -192,6 +220,7 @@ pub fn assemble_causation_graph(mut nodes: Vec<CausationNode>) -> CausationGraph
         root_ids,
         orphan_ids,
         max_depth,
+        complete: true,
     }
 }
 
@@ -313,8 +342,18 @@ fn diff_json_keys(a: &Value, b: &Value) -> Vec<String> {
     changed
 }
 
+/// Result of [`replay_stream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayOutcome {
+    /// Events copied.
+    pub replayed: usize,
+    /// `false` if the limit left events of the source out.
+    pub complete: bool,
+}
+
 /// Replays events from `source_stream` into `target_stream` (assigning fresh IDs while stamping
-/// `x-chaski-replayed-from` headers) for deterministic shadow/regression testing.
+/// `x-chaski-replayed-from` headers) for deterministic shadow/regression testing. Copies up to
+/// `limit` events, in log order within each partition.
 ///
 /// # Errors
 /// Returns [`crate::BrokerError`] on read/publish failure.
@@ -325,37 +364,40 @@ pub async fn replay_stream(
     target_stream: &str,
     from_sequence: u64,
     limit: usize,
-) -> BrokerResult<usize> {
+) -> BrokerResult<ReplayOutcome> {
     let ns = normalize_namespace(namespace);
-    let deliveries = broker
-        .read_events(
-            &ns,
-            source_stream,
-            from_sequence.max(1),
-            limit.clamp(1, 500),
-        )
+    let limit = limit.max(1);
+    let mut scan = broker
+        .scan_events(&ns, source_stream, |_| from_sequence)
         .await?;
     let mut replayed = 0usize;
-    for d in deliveries {
-        let Some(mut env) = d.event else {
-            continue;
-        };
-        let orig_id = env.id.clone();
-        env.id = Uuid::now_v7().to_string();
-        env.headers.insert(
-            "x-chaski-replayed-from-stream".to_owned(),
-            source_stream.to_owned(),
-        );
-        env.headers
-            .insert("x-chaski-replayed-from-id".to_owned(), orig_id);
-        env.headers.insert(
-            "x-chaski-replayed-from-seq".to_owned(),
-            d.sequence.to_string(),
-        );
-        broker.publish(&ns, target_stream, env).await?;
-        replayed += 1;
+    while replayed < limit
+        && let Some(page) = scan.next_page(broker, limit - replayed).await?
+    {
+        for d in page {
+            let Some(mut env) = d.event else {
+                continue;
+            };
+            let orig_id = env.id.clone();
+            env.id = Uuid::now_v7().to_string();
+            env.headers.insert(
+                "x-chaski-replayed-from-stream".to_owned(),
+                source_stream.to_owned(),
+            );
+            env.headers
+                .insert("x-chaski-replayed-from-id".to_owned(), orig_id);
+            env.headers.insert(
+                "x-chaski-replayed-from-seq".to_owned(),
+                d.sequence.to_string(),
+            );
+            broker.publish(&ns, target_stream, env).await?;
+            replayed += 1;
+        }
     }
-    Ok(replayed)
+    Ok(ReplayOutcome {
+        replayed,
+        complete: scan.is_done(),
+    })
 }
 
 /// Single dead-lettered event summary returned by [`inspect_dlq`].

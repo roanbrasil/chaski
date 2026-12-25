@@ -117,6 +117,9 @@ pub struct EvalReport {
     pub min_pass_rate: f64,
     /// `true` when `pass_rate >= min_pass_rate`.
     pub gate_passed: bool,
+    /// `false` if `limit` left events out of the comparison. Cases can then look missing or extra.
+    #[serde(default)]
+    pub complete: bool,
     /// Detailed list of drifted, missing, and extra cases.
     pub drifts: Vec<CaseDrift>,
     /// Timestamp (nanoseconds since epoch) when the evaluation completed.
@@ -159,7 +162,7 @@ pub async fn compare_streams(
     let ns = normalize_namespace(&req.namespace);
     let limit = req.limit.clamp(1, 50_000);
 
-    let baseline_map = load_case_map(
+    let (baseline_map, all_baseline) = load_case_map(
         broker,
         &ns,
         &req.baseline_stream,
@@ -167,7 +170,7 @@ pub async fn compare_streams(
         limit,
     )
     .await?;
-    let candidate_map = load_case_map(
+    let (candidate_map, all_candidate) = load_case_map(
         broker,
         &ns,
         &req.candidate_stream,
@@ -256,6 +259,7 @@ pub async fn compare_streams(
         pass_rate,
         min_pass_rate: req.min_pass_rate,
         gate_passed,
+        complete: all_baseline && all_candidate,
         drifts,
         evaluated_at_ns: now_ns(),
     };
@@ -315,16 +319,17 @@ pub async fn list_eval_history(
     Ok(reports.into())
 }
 
+/// Reads the cases of a stream, and whether `limit` allowed all of them.
 async fn load_case_map(
     broker: &Broker,
     ns: &str,
     stream: &str,
     event_type: Option<&str>,
     limit: usize,
-) -> BrokerResult<BTreeMap<String, serde_json::Value>> {
-    let deliveries = broker.read_all_events(ns, stream, limit).await?;
+) -> BrokerResult<(BTreeMap<String, serde_json::Value>, bool)> {
+    let stored = broker.read_all_events(ns, stream, limit).await?;
     let mut map = BTreeMap::new();
-    for d in deliveries {
+    for d in stored.events {
         let Some(env) = d.event else {
             continue;
         };
@@ -347,7 +352,7 @@ async fn load_case_map(
             });
         map.insert(key, payload);
     }
-    Ok(map)
+    Ok((map, stored.complete))
 }
 
 fn diff_payloads(

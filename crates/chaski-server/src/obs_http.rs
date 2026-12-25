@@ -288,6 +288,7 @@ async fn get_orphans(
     Query(q): Query<OrphanQuery>,
 ) -> Result<Json<Value>, ObsHttpError> {
     let graph = build_causation_graph(&state.broker, &q.namespace, None, None, 200).await?;
+    let complete = graph.complete;
     let orphan_events: Vec<_> = graph.nodes.into_iter().filter(|n| n.is_orphan).collect();
 
     let now = now_ns();
@@ -300,6 +301,7 @@ async fn get_orphans(
 
     Ok(Json(json!({
         "orphan_events": orphan_events,
+        "complete": complete,
         "stale_tasks": stale_tasks,
         "total_orphans": orphan_events.len() + stale_tasks.len(),
     })))
@@ -399,7 +401,7 @@ async fn run_replay(
     State(state): State<ObsState>,
     Json(body): Json<ReplayRunBody>,
 ) -> Result<Json<Value>, ObsHttpError> {
-    let count = replay_stream(
+    let outcome = replay_stream(
         &state.broker,
         &body.namespace,
         &body.source_stream,
@@ -411,7 +413,8 @@ async fn run_replay(
     Ok(Json(json!({
         "source_stream": body.source_stream,
         "target_stream": body.target_stream,
-        "replayed_count": count,
+        "replayed_count": outcome.replayed,
+        "complete": outcome.complete,
     })))
 }
 
@@ -437,8 +440,10 @@ async fn diff_replay(
         .broker
         .read_all_events(&body.namespace, &body.candidate_stream, body.limit)
         .await?;
-    let report = diff_event_traces(&baseline, &candidate);
-    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+    let report = diff_event_traces(&baseline.events, &candidate.events);
+    let mut report = serde_json::to_value(report).unwrap_or_default();
+    report["complete"] = (baseline.complete && candidate.complete).into();
+    Ok(Json(report))
 }
 
 #[derive(Debug, Deserialize)]

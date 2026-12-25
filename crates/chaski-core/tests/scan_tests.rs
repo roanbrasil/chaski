@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chaski_core::{
-    Broker, EvalCompareRequest, ExecutionJournal, StreamQuery, inspect_dlq, list_eval_history,
-    query_stream, redrive_dlq, run_eval_compare,
+    Broker, EvalCompareRequest, ExecutionJournal, StreamQuery, build_causation_graph, inspect_dlq,
+    list_eval_history, query_stream, redrive_dlq, replay_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -85,8 +85,9 @@ async fn a_scan_passes_pages_of_expired_events() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
     let all = broker.read_all_events("default", "s", 10).await.unwrap();
-    assert_eq!(all.len(), 1);
-    assert_eq!(all[0].sequence, 1_101);
+    assert!(all.complete);
+    assert_eq!(all.events.len(), 1);
+    assert_eq!(all.events[0].sequence, 1_101);
 }
 
 #[tokio::test]
@@ -186,4 +187,45 @@ async fn an_evaluation_sees_drift_past_one_page() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn a_replayed_stream_passes_its_evaluation() {
+    let (_dir, broker) = open(&[("base", 4), ("part", 1), ("copy", 1)]);
+    publish(&broker, "base", (0..EVENTS).map(event)).await;
+    let part = replay_stream(&broker, "default", "base", "part", 1, 700);
+    let part = part.await.unwrap();
+    assert_eq!((part.replayed, part.complete), (700, false));
+    let copy = replay_stream(&broker, "default", "base", "copy", 1, 50_000);
+    let copy = copy.await.unwrap();
+    assert_eq!((copy.replayed, copy.complete), (EVENTS as usize, true));
+
+    let mut request: EvalCompareRequest = serde_json::from_value(json!({
+        "baseline_stream": "base", "candidate_stream": "copy",
+    }))
+    .unwrap();
+    let report = run_eval_compare(&broker, &request).await.unwrap();
+    assert_eq!(report.matched_cases, EVENTS as usize);
+    assert!(report.gate_passed && report.complete);
+
+    // The two streams keep different cases when the limit cuts them. The report says so.
+    request.limit = 700;
+    assert!(!run_eval_compare(&broker, &request).await.unwrap().complete);
+}
+
+#[tokio::test]
+async fn a_causation_graph_finds_a_task_past_one_page() {
+    let (_dir, broker) = open(&[("s", 1)]);
+    let events = (0..EVENTS).map(|i| CloudEventEnvelope {
+        task_id: if i < 1_100 { "old" } else { "new" }.to_owned(),
+        ..event(i)
+    });
+    publish(&broker, "s", events).await;
+
+    let graph = build_causation_graph(&broker, "default", Some("new"), None, 200);
+    let graph = graph.await.unwrap();
+    assert_eq!((graph.nodes.len(), graph.complete), (100, true));
+    let graph = build_causation_graph(&broker, "default", Some("old"), None, 200);
+    let graph = graph.await.unwrap();
+    assert_eq!((graph.nodes.len(), graph.complete), (200, false));
 }

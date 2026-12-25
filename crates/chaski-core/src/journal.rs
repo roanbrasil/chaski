@@ -147,7 +147,7 @@ impl ExecutionJournal {
             .read_all_events("default", &stream, usize::MAX)
             .await
         {
-            Ok(deliveries) => deliveries,
+            Ok(stored) => stored.events,
             Err(BrokerError::StreamNotFound { .. }) => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };

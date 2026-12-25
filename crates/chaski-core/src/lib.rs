@@ -50,8 +50,8 @@ pub use journal::{ExecutionJournal, JournalStep};
 pub use key_shared::KeySharedDispatcher;
 pub use observability::{
     CausationEdge, CausationGraph, CausationNode, DlqEntry, EventDiffItem, RedriveReport,
-    ReplayDiffReport, assemble_causation_graph, build_causation_graph, diff_event_traces,
-    inspect_dlq, redrive_dlq, replay_stream,
+    ReplayDiffReport, ReplayOutcome, assemble_causation_graph, build_causation_graph,
+    diff_event_traces, inspect_dlq, redrive_dlq, replay_stream,
 };
 pub use otlp::{causation_graph_to_otlp_json, event_ndjson};
 pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule, PipeForwardOutcome};
@@ -63,7 +63,7 @@ pub use reflection::{
     REPAIR_ATTEMPT_HEADER, REPAIR_EXHAUSTED_EVENT_TYPE, REPAIR_REQUESTED_EVENT_TYPE,
     ReflectionGuard, ReflectionOutcome, ReflectionPolicy,
 };
-pub use scan::EventScan;
+pub use scan::{EventScan, StoredEvents};
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
     TIMERS_AUDIT_STREAM, parse_schedule_expr,

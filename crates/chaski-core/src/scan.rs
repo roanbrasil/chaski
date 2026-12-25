@@ -103,6 +103,15 @@ impl EventScan {
     }
 }
 
+/// Events read by [`Broker::read_all_events`].
+#[derive(Debug)]
+pub struct StoredEvents {
+    /// The events, sorted by time.
+    pub events: Vec<Delivery>,
+    /// `false` if the limit left events out.
+    pub complete: bool,
+}
+
 impl Broker {
     /// Starts a scan of `(namespace, stream)`. `from` gives the first sequence of each partition.
     ///
@@ -144,7 +153,7 @@ impl Broker {
         namespace: &str,
         stream: &str,
         limit: usize,
-    ) -> BrokerResult<Vec<Delivery>> {
+    ) -> BrokerResult<StoredEvents> {
         let mut scan = self.scan_events(namespace, stream, |_| 1).await?;
         let mut out: Vec<Delivery> = Vec::new();
         let mut bytes = 0;
@@ -160,7 +169,10 @@ impl Broker {
             out.extend(page);
         }
         sort_by_time(&mut out);
-        Ok(out)
+        Ok(StoredEvents {
+            events: out,
+            complete: scan.is_done(),
+        })
     }
 }
 
