@@ -455,7 +455,17 @@ impl Broker {
         }
 
         let mut failure = self.delete_expired_forks().await.err();
-        for stream in self.meta.list_streams("")? {
+        let streams = self.meta.list_streams("")?;
+        // A receipt cannot be rebuilt once its event is gone. Retention runs even if this fails,
+        // because it frees the space that a full disk needs.
+        if streams
+            .iter()
+            .any(|s| s.config.retention_max_age_ms > 0 || s.config.retention_max_bytes > 0)
+            && let Err(e) = self.flush().await
+        {
+            failure = Some(e);
+        }
+        for stream in streams {
             let cfg = stream.config;
             let id = cfg.id();
             for p in 0..cfg.partitions {
@@ -474,13 +484,24 @@ impl Broker {
                     failure = Some(e.into());
                 }
                 if cfg.compaction_enabled
-                    && let Err(e) = self.log.compact_by_key(&id, p).await
+                    && let Err(e) = self.compact_partition(&id, p).await
                 {
-                    failure = Some(e.into());
+                    failure = Some(e);
                 }
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Compacts one partition after storing its receipts, which cannot be rebuilt without the
+    /// events that compaction removes.
+    async fn compact_partition(
+        &self,
+        id: &StreamId,
+        partition: u32,
+    ) -> BrokerResult<CompactionStats> {
+        self.flush().await?;
+        Ok(self.log.compact_by_key(id, partition).await?)
     }
 
     /// Serializes publications of one event ID, once receipts and log are known to agree.
@@ -754,7 +775,7 @@ impl Broker {
 
         let mut total = CompactionStats::default();
         for p in 0..meta.config.partitions {
-            let stats = self.log.compact_by_key(&id, p).await?;
+            let stats = self.compact_partition(&id, p).await?;
             total.records_removed = total.records_removed.saturating_add(stats.records_removed);
             total.bytes_reclaimed = total.bytes_reclaimed.saturating_add(stats.bytes_reclaimed);
         }
