@@ -21,12 +21,13 @@ use chaski_log::{
     RaftTransport, ReplicatedRecord, RequestVoteRequest, RequestVoteResponse, StreamId,
 };
 use tempfile::{TempDir, tempdir};
+use tokio::sync::Semaphore;
 
-/// Delays `AppendEntries` towards chosen peers to model a slow follower.
+/// Holds `AppendEntries` towards chosen peers until their gate closes, to model a slow follower.
 #[derive(Debug)]
 struct SlowTransport {
     inner: InMemoryNodeTransport,
-    delays: HashMap<NodeId, Duration>,
+    gates: HashMap<NodeId, Arc<Semaphore>>,
 }
 
 #[async_trait]
@@ -44,8 +45,9 @@ impl RaftTransport for SlowTransport {
         target: NodeId,
         req: AppendEntriesRequest,
     ) -> LogResult<AppendEntriesResponse> {
-        if let Some(delay) = self.delays.get(&target) {
-            tokio::time::sleep(*delay).await;
+        if let Some(gate) = self.gates.get(&target) {
+            // The gate has no permits, so this ends only when the gate closes.
+            let _ = gate.acquire().await;
         }
         self.inner.append_entries(target, req).await
     }
@@ -68,7 +70,11 @@ struct Cluster {
     nodes: Vec<Arc<RaftNode>>,
 }
 
-async fn cluster(durable: bool, slow: HashMap<NodeId, Duration>, timing: RaftTiming) -> Cluster {
+async fn cluster(
+    durable: bool,
+    gates: HashMap<NodeId, Arc<Semaphore>>,
+    timing: RaftTiming,
+) -> Cluster {
     let network = Arc::new(InMemoryRaftNetwork::new());
     let mut dirs = Vec::new();
     let mut nodes = Vec::new();
@@ -77,7 +83,7 @@ async fn cluster(durable: bool, slow: HashMap<NodeId, Duration>, timing: RaftTim
         let store = Arc::new(EmbeddedLogStore::open(dir.path()).unwrap());
         let transport = Arc::new(SlowTransport {
             inner: InMemoryNodeTransport::new(id, Arc::clone(&network)),
-            delays: slow.clone(),
+            gates: gates.clone(),
         });
         let mut node = RaftNode::new(id, vec![1, 2, 3], store, transport).with_timing(timing);
         if durable {
@@ -105,14 +111,19 @@ async fn count(node: &RaftNode, stream: &StreamId) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_follower_does_not_delay_a_quorum_commit() {
-    let slow = HashMap::from([(3, Duration::from_millis(400))]);
-    let c = cluster(true, slow, RaftTiming::default()).await;
+    // The follower answers nothing until the commits are done, and no call to it times out before.
+    // A commit that waits for it fails at `commit_timeout`, however slow the disk is.
+    let gate = Arc::new(Semaphore::new(0));
+    let timing = RaftTiming {
+        rpc_timeout: Duration::from_secs(120),
+        commit_timeout: Duration::from_secs(30),
+        ..RaftTiming::default()
+    };
+    let c = cluster(true, HashMap::from([(3, Arc::clone(&gate))]), timing).await;
     let stream = StreamId::new("default", "slow");
     assert!(c.nodes[0].start_election().await);
 
-    let mut worst = Duration::ZERO;
     for i in 0..20 {
-        let started = Instant::now();
         let receipt = c.nodes[0]
             .propose_append(
                 stream.clone(),
@@ -121,14 +132,11 @@ async fn slow_follower_does_not_delay_a_quorum_commit() {
                 vec![record(&format!("m{i}"))],
             )
             .await
-            .unwrap();
-        worst = worst.max(started.elapsed());
+            .expect("a commit waited for the slow follower");
         assert_eq!(receipt.first_sequence, i + 1);
     }
-    assert!(
-        worst < Duration::from_millis(300),
-        "a commit waited for the slow follower: {worst:?}"
-    );
+    assert_eq!(count(&c.nodes[2], &stream).await, 0);
+    gate.close();
 
     // The slow follower still converges, receiving the backlog in batches.
     let deadline = Instant::now() + Duration::from_secs(10);
