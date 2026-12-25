@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP `events/poll` and webhook triggers could skip events in streams with several partitions, or when event times were out of order, and stopped for good at a page of expired events. **In a stream with several partitions, `nextCursor` is now text**, such as `"0:12,1:5"`. Send it back unchanged. A number other than 1 is refused there. Streams with one partition keep their numbers. Each event has its `partition`.
 - An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
 - The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
-- Compaction and retention could remove a new event before its deduplication receipt was on disk. If the broker then died, a retry of that event was stored again. Receipts are now written first.
+- Compaction and retention could remove a new event before its deduplication receipt was on disk. If the broker then died, a retry of that event was stored again. Receipts are now written first. Two limits remain: if they cannot be written, such as on a full disk, retention still removes old events; and an event published while a compaction starts can still lose its receipt in a crash.
 - Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
 
 ## [0.10.2] - 2026-12-24 (Pre-GA)
