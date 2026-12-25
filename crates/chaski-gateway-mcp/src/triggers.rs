@@ -1,12 +1,14 @@
 //! MCP Event Triggers: cursor-based `events/poll` and HMAC-SHA256 signed serverless webhooks
 //! with SSRF CIDR protection, retry, DLQ routing, and session context hydration.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chaski_auth::{constant_time_eq, hmac_sha256_hex, outbound_client};
-use chaski_core::{Broker, Durable, Registry, normalize_namespace, now_ns};
+use chaski_core::{
+    Broker, Durable, Positions, Registry, format_positions, normalize_namespace, now_ns,
+    parse_positions,
+};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -191,9 +193,6 @@ fn compute_webhook_hmac(key: &[u8], timestamp_secs: u64, body: &[u8]) -> String 
     hmac_sha256_hex(key, &[timestamp_secs.to_string().as_bytes(), b".", body])
 }
 
-/// Positions of a reader: the next sequence in each partition.
-type Positions = BTreeMap<u32, u64>;
-
 impl PollCursor {
     /// Reads the cursor of a stream with `partitions` partitions. Those it does not name start at
     /// their first event.
@@ -207,22 +206,7 @@ impl PollCursor {
                 "a number cannot name a place in {partitions} partitions; send nextCursor as it was \
                  returned, or 1 to start again. If the stream had one partition until now, send \"0:{next}\""
             ))),
-            Self::Partitions(text) => {
-                let mut positions = Positions::new();
-                for part in text.split(',') {
-                    let (partition, next) = part
-                        .split_once(':')
-                        .and_then(|(p, n)| Some((p.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
-                        .ok_or_else(|| invalid("expected \"partition:sequence,...\""))?;
-                    if partition >= partitions {
-                        return Err(invalid("the stream does not have that partition"));
-                    }
-                    if positions.insert(partition, next.max(1)).is_some() {
-                        return Err(invalid("a partition appears twice"));
-                    }
-                }
-                Ok(positions)
-            }
+            Self::Partitions(text) => parse_positions(text, partitions).map_err(invalid),
         }
     }
 
@@ -233,8 +217,7 @@ impl PollCursor {
         {
             return Self::Sequence(*next);
         }
-        let parts: Vec<String> = positions.iter().map(|(p, n)| format!("{p}:{n}")).collect();
-        Self::Partitions(parts.join(","))
+        Self::Partitions(format_positions(positions))
     }
 }
 

@@ -2,6 +2,7 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from chaski import ChaskiClient
 
@@ -183,6 +184,47 @@ class TestPythonSdkParity(unittest.TestCase):
                 "/admin/v1/streams/default/try-1/promote",
             ],
         )
+
+
+class _PagedHandler(BaseHTTPRequestHandler):
+    pages: dict[str | None, dict] = {}
+    queries: list[dict[str, list[str]]] = []
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def do_GET(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        self.queries.append(query)
+        body = json.dumps(self.pages[query.get("cursor", [None])[0]]).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class TestEventPages(unittest.TestCase):
+    def setUp(self) -> None:
+        srv = HTTPServer(("127.0.0.1", 0), _PagedHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        _PagedHandler.queries.clear()
+        self.client = ChaskiClient(f"http://127.0.0.1:{srv.server_address[1]}")
+
+    def test_iter_events_follows_the_cursor_past_an_empty_page(self) -> None:
+        _PagedHandler.pages = {
+            None: {"events": [{"id": "a"}], "next_cursor": "0:2,1:1", "has_more": True},
+            "0:2,1:1": {"events": [], "next_cursor": "0:9,1:1", "has_more": True},
+            "0:9,1:1": {"events": [{"id": "b"}], "next_cursor": "0:9,1:2", "has_more": False},
+        }
+        events = list(self.client.iter_events("orders", page_size=1))
+        self.assertEqual([e["id"] for e in events], ["a", "b"])
+        self.assertEqual([q["limit"] for q in _PagedHandler.queries], [["1"]] * 3)
+
+    def test_an_older_broker_is_refused(self) -> None:
+        _PagedHandler.pages = {None: {"events": [{"id": "a"}]}}
+        with self.assertRaisesRegex(RuntimeError, "too old"):
+            list(self.client.iter_events("orders"))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,14 @@ test("TypeScript SDK end-to-end against live Chaski server", { skip: !baseUrl },
   const evs = await client.readEvents("ts-sdk-events");
   assert.equal(evs.events.length, 1);
 
+  await client.createStream("ts-sdk-pages", { schemaless: true, partitions: 4 });
+  for (let i = 0; i < 25; i++) {
+    await client.publish("ts-sdk-pages", "ts.page", { i }, { partitionKey: `k${i}` });
+  }
+  const seen = [];
+  for await (const e of client.iterEvents("ts-sdk-pages", { pageSize: 4 })) seen.push(e.payload.i);
+  assert.deepEqual(seen.sort((a, b) => a - b), Array.from({ length: 25 }, (_, i) => i));
+
   const mcp = await client.mcpRpc("server/discover");
   assert.equal(mcp.result.supportedVersions[0], "2026-07-28");
 

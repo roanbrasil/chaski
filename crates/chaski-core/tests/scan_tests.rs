@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chaski_core::{
-    Broker, EvalCompareRequest, ExecutionJournal, StreamQuery, build_causation_graph, inspect_dlq,
-    list_eval_history, query_stream, redrive_dlq, replay_stream, run_eval_compare,
+    Broker, EvalCompareRequest, ExecutionJournal, Positions, StreamQuery, build_causation_graph,
+    inspect_dlq, list_eval_history, query_stream, redrive_dlq, replay_stream, run_eval_compare,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -88,6 +88,89 @@ async fn a_scan_passes_pages_of_expired_events() {
     assert!(all.complete);
     assert_eq!(all.events.len(), 1);
     assert_eq!(all.events[0].sequence, 1_101);
+}
+
+/// Reads on from page to page and checks each one. Returns the events of each partition.
+async fn read_pages(broker: &Broker, stream: &str, limit: usize) -> BTreeMap<u32, BTreeSet<u64>> {
+    let mut seen: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    let mut at = Positions::new();
+    loop {
+        let from = |p| at.get(&p).copied().unwrap_or(1);
+        let page = broker.read_event_page("default", stream, from, limit);
+        let page = page.await.unwrap();
+        assert!(page.events.len() <= limit);
+        let times = page
+            .events
+            .iter()
+            .map(|d| d.event.as_ref().unwrap().time_ns);
+        assert!(times.is_sorted());
+        for d in &page.events {
+            let new = seen.entry(d.partition).or_default().insert(d.sequence);
+            assert!(new, "{}:{} came twice", d.partition, d.sequence);
+        }
+        at = page.next;
+        if !page.has_more {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_return_every_event_once() {
+    let (_dir, broker) = open(&[("back", 4), ("one", 1), ("busy", 4), ("busy-one", 1)]);
+    publish(&broker, "back", (0..EVENTS).map(event)).await;
+    publish(&broker, "one", (0..EVENTS).map(event)).await;
+    let mut writers = Vec::new();
+    for w in 0..16 {
+        let broker = Arc::clone(&broker);
+        writers.push(tokio::spawn(async move {
+            for stream in ["busy", "busy-one"] {
+                let now = |i| CloudEventEnvelope {
+                    time_ns: 0,
+                    ..event(i)
+                };
+                let mine = (0..EVENTS).filter(|i| i % 16 == w).map(now);
+                publish(&broker, stream, mine).await;
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    for (stream, partitions) in [("back", 4), ("one", 1), ("busy", 4), ("busy-one", 1)] {
+        for limit in [7, 100, 500] {
+            let seen = read_pages(&broker, stream, limit).await;
+            assert_eq!(seen.len(), partitions, "{stream}");
+            let total: usize = seen.values().map(BTreeSet::len).sum();
+            assert_eq!(total, EVENTS as usize, "{stream} by {limit}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn pages_go_past_expired_events_and_on_to_new_ones() {
+    let (_dir, broker) = open(&[("s", 1)]);
+    let expired = (0..150).map(|i| CloudEventEnvelope {
+        ttl_ms: 1,
+        time_ns: 1,
+        ..event(i)
+    });
+    publish(&broker, "s", expired).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let page = broker.read_event_page("default", "s", |_| 1, 100);
+    let page = page.await.unwrap();
+    assert!(page.events.is_empty() && page.has_more);
+    assert_eq!(page.next[&0], 101);
+    let page = broker.read_event_page("default", "s", |p| page.next[&p], 100);
+    let page = page.await.unwrap();
+    assert!(page.events.is_empty() && !page.has_more);
+
+    publish(&broker, "s", std::iter::once(event(150))).await;
+    let page = broker.read_event_page("default", "s", |p| page.next[&p], 100);
+    let page = page.await.unwrap();
+    assert_eq!((page.events.len(), page.has_more), (1, false));
+    assert_eq!(page.next[&0], 152);
 }
 
 #[tokio::test]
