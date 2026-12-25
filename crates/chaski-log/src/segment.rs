@@ -2,6 +2,7 @@
 //! timestamp indexes (`.tix`), crash recovery, retention, and key compaction.
 
 pub mod fork;
+mod index;
 mod reserve;
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use tracing::{debug, error, warn};
 
 use crate::error::{LogError, LogResult};
 use crate::types::{CompactionStats, FsyncPolicy, LogRecord, PartitionStats, StoredRecord};
+use index::{Index, OffsetIndexEntry, TimeIndexEntry};
 
 /// 8-byte segment file magic header (`"CHASKILG"`).
 const SEGMENT_MAGIC: [u8; 8] = *b"CHASKILG";
@@ -58,20 +60,10 @@ impl Default for SegmentOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct OffsetIndexEntry {
-    sequence: u64,
-    offset: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct TimeIndexEntry {
-    timestamp_ns: i64,
-    sequence: u64,
-}
-
 #[derive(Debug)]
 struct Segment {
+    /// Sequence of the first record, if there is one.
+    first_sequence: Option<u64>,
     last_sequence: u64,
     min_timestamp_ns: i64,
     max_timestamp_ns: i64,
@@ -81,8 +73,7 @@ struct Segment {
     seg_path: PathBuf,
     idx_path: PathBuf,
     tix_path: PathBuf,
-    offset_index: Vec<OffsetIndexEntry>,
-    time_index: Vec<TimeIndexEntry>,
+    index: Index,
 }
 
 /// Manages all segments (closed + active) for a single `(namespace, stream, partition)`.
@@ -197,7 +188,7 @@ impl PartitionLog {
             None
         };
 
-        let active_index = segments.last().and_then(open_index_files);
+        let active_index = segments.last().and_then(index::open_files);
 
         Ok(Self {
             dir,
@@ -330,9 +321,8 @@ impl PartitionLog {
                 seg.max_timestamp_ns = *ts_ns;
             }
 
-            if seg.offset_index.is_empty()
-                || seg.bytes_since_index >= self.options.index_interval_bytes
-            {
+            seg.first_sequence.get_or_insert(*seq);
+            if seg.record_count == 1 || seg.bytes_since_index >= self.options.index_interval_bytes {
                 let off_entry = OffsetIndexEntry {
                     sequence: *seq,
                     offset: record_offset,
@@ -341,8 +331,7 @@ impl PartitionLog {
                     timestamp_ns: seg.max_timestamp_ns,
                     sequence: *seq,
                 };
-                seg.offset_index.push(off_entry);
-                seg.time_index.push(time_entry);
+                seg.index.push(off_entry, time_entry);
                 new_offset_entries.push(off_entry);
                 new_time_entries.push(time_entry);
                 seg.bytes_since_index = 0;
@@ -354,9 +343,8 @@ impl PartitionLog {
         // The records are stored. Index files are rebuilt from the segment at open, so failing to
         // extend them must not report the append as failed.
         if !new_offset_entries.is_empty()
-            && let Some((offsets, times)) = self.active_index.as_mut()
-            && let Err(err) = append_offset_index(offsets, &new_offset_entries)
-                .and_then(|()| append_time_index(times, &new_time_entries))
+            && let Some(files) = self.active_index.as_mut()
+            && let Err(err) = index::append(files, &new_offset_entries, &new_time_entries)
         {
             warn!(path = %seg.idx_path.display(), %err, "could not extend segment index files");
         }
@@ -538,7 +526,7 @@ impl PartitionLog {
                 continue;
             }
 
-            let start_offset = lookup_offset(&seg.offset_index, from_sequence);
+            let start_offset = seg.start_offset(from_sequence);
             let mut file = File::open(&seg.seg_path)?;
             file.seek(SeekFrom::Start(start_offset))?;
 
@@ -589,8 +577,7 @@ impl PartitionLog {
                 continue;
             }
 
-            let candidate_seq = lookup_sequence_by_time(&seg.time_index, from_timestamp_ns);
-            let start_offset = lookup_offset(&seg.offset_index, candidate_seq);
+            let start_offset = seg.start_offset_by_time(from_timestamp_ns);
             let mut file = File::open(&seg.seg_path)?;
             file.seek(SeekFrom::Start(start_offset))?;
 
@@ -793,6 +780,7 @@ impl PartitionLog {
         }
 
         let seg = Segment {
+            first_sequence: None,
             last_sequence: base_sequence.saturating_sub(1),
             min_timestamp_ns: created_at_ns,
             max_timestamp_ns: created_at_ns,
@@ -802,8 +790,7 @@ impl PartitionLog {
             seg_path,
             idx_path,
             tix_path,
-            offset_index: Vec::new(),
-            time_index: Vec::new(),
+            index: Index::new(),
         };
 
         self.sync_file = Some(
@@ -812,7 +799,10 @@ impl PartitionLog {
                 .open(&seg.seg_path)
                 .inspect_err(|_| self.fenced = true)?,
         );
-        self.active_index = open_index_files(&seg);
+        self.active_index = index::open_files(&seg);
+        if let Some(closed) = self.segments.last_mut() {
+            closed.release_index();
+        }
         self.segments.push(seg);
         self.active_file = Some(file);
         Ok(())
@@ -839,18 +829,6 @@ fn segment_paths(dir: &Path, base_sequence: u64) -> (PathBuf, PathBuf, PathBuf) 
         dir.join(format!("{stem}.idx")),
         dir.join(format!("{stem}.tix")),
     )
-}
-
-/// Opens both index files for appending, so that extending them costs no open and close.
-fn open_index_files(seg: &Segment) -> Option<(File, File)> {
-    let open = |path: &Path| OpenOptions::new().create(true).append(true).open(path);
-    match open(&seg.idx_path).and_then(|offsets| Ok((offsets, open(&seg.tix_path)?))) {
-        Ok(files) => Some(files),
-        Err(err) => {
-            warn!(path = %seg.idx_path.display(), %err, "could not open segment index files");
-            None
-        }
-    }
 }
 
 fn remove_segment_files(seg: &Segment) -> LogResult<()> {
@@ -1193,10 +1171,8 @@ fn recover_segment(
     file.sync_data()?;
 
     // Reconcile index files from recovered segment truth.
-    // They are not read back, so a full disk must not keep the broker from starting.
-    if let Err(err) = rewrite_offset_index(&idx_path, &offset_index)
-        .and_then(|()| rewrite_time_index(&tix_path, &time_index))
-    {
+    // A full disk must not keep the broker from starting.
+    if let Err(err) = index::rewrite(&idx_path, &tix_path, &offset_index, &time_index) {
         warn!(path = %idx_path.display(), %err, "could not rewrite segment index files");
     }
 
@@ -1207,7 +1183,8 @@ fn recover_segment(
         "recovered segment"
     );
 
-    Ok(Segment {
+    let mut segment = Segment {
+        first_sequence: offset_index.first().map(|e| e.sequence),
         last_sequence,
         min_timestamp_ns,
         max_timestamp_ns,
@@ -1217,9 +1194,15 @@ fn recover_segment(
         seg_path,
         idx_path,
         tix_path,
-        offset_index,
-        time_index,
-    })
+        index: Index::Memory {
+            offsets: offset_index,
+            times: time_index,
+        },
+    };
+    if !is_last {
+        segment.release_index();
+    }
+    Ok(segment)
 }
 
 /// Stores the bytes cut from a segment next to it, without replacing an earlier copy.
@@ -1276,72 +1259,6 @@ fn has_intact_record(tail: &[u8], after_sequence: u64) -> LogResult<bool> {
         }
     }
     Ok(false)
-}
-
-fn lookup_offset(index: &[OffsetIndexEntry], target_sequence: u64) -> u64 {
-    if index.is_empty() {
-        return SEGMENT_HEADER_LEN as u64;
-    }
-    let pos = index.partition_point(|e| e.sequence <= target_sequence);
-    if pos == 0 {
-        SEGMENT_HEADER_LEN as u64
-    } else {
-        index[pos - 1].offset
-    }
-}
-
-fn lookup_sequence_by_time(index: &[TimeIndexEntry], target_ts_ns: i64) -> u64 {
-    if index.is_empty() {
-        return 0;
-    }
-    let pos = index.partition_point(|e| e.timestamp_ns < target_ts_ns);
-    if pos == 0 {
-        index[0].sequence
-    } else {
-        index[pos - 1].sequence
-    }
-}
-
-fn append_offset_index(file: &mut File, entries: &[OffsetIndexEntry]) -> LogResult<()> {
-    let mut buf = Vec::with_capacity(entries.len() * 16);
-    for e in entries {
-        buf.extend_from_slice(&e.sequence.to_le_bytes());
-        buf.extend_from_slice(&e.offset.to_le_bytes());
-    }
-    file.write_all(&buf)?;
-    Ok(())
-}
-
-fn append_time_index(file: &mut File, entries: &[TimeIndexEntry]) -> LogResult<()> {
-    let mut buf = Vec::with_capacity(entries.len() * 16);
-    for e in entries {
-        buf.extend_from_slice(&e.timestamp_ns.to_le_bytes());
-        buf.extend_from_slice(&e.sequence.to_le_bytes());
-    }
-    file.write_all(&buf)?;
-    Ok(())
-}
-
-fn rewrite_offset_index(path: &Path, entries: &[OffsetIndexEntry]) -> LogResult<()> {
-    let mut file = File::create(path)?;
-    let mut buf = Vec::with_capacity(entries.len() * 16);
-    for e in entries {
-        buf.extend_from_slice(&e.sequence.to_le_bytes());
-        buf.extend_from_slice(&e.offset.to_le_bytes());
-    }
-    file.write_all(&buf)?;
-    Ok(())
-}
-
-fn rewrite_time_index(path: &Path, entries: &[TimeIndexEntry]) -> LogResult<()> {
-    let mut file = File::create(path)?;
-    let mut buf = Vec::with_capacity(entries.len() * 16);
-    for e in entries {
-        buf.extend_from_slice(&e.timestamp_ns.to_le_bytes());
-        buf.extend_from_slice(&e.sequence.to_le_bytes());
-    }
-    file.write_all(&buf)?;
-    Ok(())
 }
 
 fn read_u32_le(slice: &[u8]) -> LogResult<u32> {

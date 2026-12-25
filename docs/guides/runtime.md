@@ -170,12 +170,15 @@ of the whole process. An invalid value stops startup.
 
 ## Memory for retained data
 
-The broker keeps the index of every retained log segment in memory and loads it
-again at startup. Each entry takes 32 bytes, with one entry for every 4 KiB of
-log or more. With events of 1 KiB, tests with up to 4 GiB of log measured 6 to
-7 MiB of memory per GiB retained. Plan for up to 8 GiB of memory per TiB
-retained, in addition to the metadata cache. This figure is a projection from
-those tests. Set retention limits on streams that grow without bound.
+The broker keeps in memory only the index of the segment that takes new events,
+one per partition. The index of a closed segment stays in its `.idx` and `.tix`
+files and is read when a consumer or a query needs it. Startup writes these
+files again from the events. If one is damaged or missing while the broker
+runs, reads of that segment start at its first event, which is slower, and the
+broker logs a warning. The next start repairs the file.
+
+Up to 0.10.2 the index of all retained data stayed in memory, about 6 to 8 GiB
+per TiB.
 
 ## Storage admission and recovery
 

@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::{PartitionLog, lookup_offset, read_next_record};
+use super::{PartitionLog, read_next_record};
 use crate::LogResult;
 
 /// What remains to be copied once the partition is unlocked.
@@ -49,7 +49,7 @@ impl PartitionLog {
         let mut included: Vec<_> = self
             .segments
             .iter()
-            .filter(|s| s.offset_index.first().is_some_and(|e| e.sequence <= end))
+            .filter(|s| s.first_sequence.is_some_and(|first| first <= end))
             .collect();
         let Some(last) = included.pop() else {
             return Ok(ForkCopy {
@@ -70,7 +70,7 @@ impl PartitionLog {
         let mut file = File::open(&last.seg_path)?;
         let (mut len, mut end_sequence) = (last.size_bytes, last.last_sequence);
         if last.last_sequence > end {
-            len = lookup_offset(&last.offset_index, end);
+            len = last.start_offset(end);
             end_sequence = 0;
             file.seek(SeekFrom::Start(len))?;
             while let Some((record, size)) = read_next_record(&mut file)? {
