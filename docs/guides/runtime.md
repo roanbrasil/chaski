@@ -168,6 +168,15 @@ The broker keeps recently used parts of `meta.redb` in memory, up to 1 GiB.
 reads the disk more often. The limit covers this cache only, not the memory
 of the whole process. An invalid value stops startup.
 
+## Memory for retained data
+
+The broker keeps the index of every retained log segment in memory and loads it
+again at startup. Each entry takes 32 bytes, with one entry for every 4 KiB of
+log or more. With events of 1 KiB, tests with up to 4 GiB of log measured 6 to
+7 MiB of memory per GiB retained. Plan for up to 8 GiB of memory per TiB
+retained, in addition to the metadata cache. This figure is a projection from
+those tests. Set retention limits on streams that grow without bound.
+
 ## Storage admission and recovery
 
 Both profiles use the same embedded segment writer. Inject CHASKI_STORAGE_LIMITS

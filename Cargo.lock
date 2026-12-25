@@ -641,6 +641,7 @@ dependencies = [
  "chaski-core",
  "chaski-log",
  "chaski-proto",
+ "jiff",
  "reqwest",
  "serde",
  "serde_json",

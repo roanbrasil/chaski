@@ -329,7 +329,7 @@ Packages under `chaski.v1`:
 | **Admin REST API** | `/admin/v1/...` | JSON REST (streams, consumers, agents, tasks, approvals, replay, namespaces, RBAC, config) |
 | **Schema Registry REST** | `/subjects/...`, `/schemas/ids/{id}`, `/config/...`, `/compatibility/...` | **Confluent Schema Registry v7-compatible** REST API |
 | **AI Gateway** | `/ai/v1/chat/completions`, `/ai/v1/embeddings`, `/ai/v1/models` | **OpenAI-compatible** HTTP + SSE streaming |
-| **A2A Gateway** | `/.well-known/agent-card.json`, `/a2a/v1/...` | **A2A v1.0** (JSON-RPC 2.0, HTTP+JSON REST, SSE, gRPC) |
+| **A2A Gateway** | `/.well-known/agent-card.json`, `/a2a/v1/...` | **A2A v1.0** (JSON-RPC 2.0, HTTP+JSON REST, SSE) |
 | **MCP Gateway** | `/mcp` | **MCP 2026-07-28** Stateless Streamable HTTP + `subscriptions/listen` |
 | **Observability** | `/metrics`, `/healthz`, `/readyz` | Prometheus exposition format + Kubernetes probes |
 | **Embedded Web Console** | `/ui/*` (and `/` redirect) | React + TypeScript SPA embedded into `chaski-server` binary |
@@ -415,7 +415,7 @@ pub trait SchemaFormat: Send + Sync {
 - **Specification Reference:** `a2aproject/A2A` **v1.0** (`specification/a2a.proto`, `docs/specification.md`).
 - **Server Side (Expose Chaski Agents as A2A):**
   - Serves `/.well-known/agent-card.json` (and per-agent cards at `/a2a/v1/agents/{agent_id}/.well-known/agent-card.json`) with optional JWS signatures.
-  - Supports **JSON-RPC 2.0 over HTTP**, **HTTP+JSON REST**, **SSE streaming**, and **gRPC** bindings.
+  - Supports **JSON-RPC 2.0 over HTTP**, **HTTP+JSON REST** and **SSE streaming**. The gRPC binding is not implemented.
   - Maps A2A v1.0 tasks 1-to-1 onto Chaski's Task FSM (`TASK_STATE_SUBMITTED`, `WORKING`, `INPUT_REQUIRED`, `AUTH_REQUIRED`, `COMPLETED`, `FAILED`, `CANCELED`, `REJECTED`).
   - Push notification webhooks validated against an SSRF allowlist and signed with HMAC/JWS.
 - **Client Side (Federate External A2A Agents):**
