@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::broker::Broker;
+use crate::broker::{Broker, MAX_READ_BYTES};
 use crate::error::BrokerResult;
 
 /// Comparison operator for a JSON payload field predicate.
@@ -148,6 +148,10 @@ pub struct QueriedEvent {
 pub struct StreamQueryResponse {
     /// Total events scanned from the stream.
     pub scanned: usize,
+    /// `true` if the scan reached the end of the stream. Otherwise `matched`, `events` and `groups`
+    /// cover only the scanned events. Raise `scan_limit`, or go on from a later `from_seq`.
+    #[serde(default)]
+    pub complete: bool,
     /// Total events matching all query criteria.
     pub matched: usize,
     /// Up to `query.limit` matching events.
@@ -167,93 +171,149 @@ pub async fn query_stream(
     stream: &str,
     query: &StreamQuery,
 ) -> BrokerResult<StreamQueryResponse> {
-    let scan = query.scan_limit.clamp(1, 50_000);
-    let deliveries = broker
-        .read_events(namespace, stream, query.from_seq.max(1), scan)
+    let budget = query.scan_limit.clamp(1, 50_000);
+    let mut log = broker
+        .scan_events(namespace, stream, |_| query.from_seq)
         .await?;
 
-    let scanned = deliveries.len();
+    let mut scanned = 0usize;
     let mut matched = 0usize;
-    let mut events = Vec::new();
+    let mut events = Earliest::new(query.limit);
     let mut groups: Option<BTreeMap<String, u64>> =
         query.group_by.as_ref().map(|_| BTreeMap::new());
 
-    for d in deliveries {
-        let Some(ev) = d.event else { continue };
-        if let Some(et) = &query.event_type
-            && ev.event_type != *et
-        {
-            continue;
-        }
-        if let Some(sender) = &query.sender
-            && ev.sender != *sender
-        {
-            continue;
-        }
-        if let Some(tid) = &query.task_id
-            && ev.task_id != *tid
-        {
-            continue;
-        }
-        if let Some(cid) = &query.correlation_id
-            && ev.correlation_id != *cid
-        {
-            continue;
-        }
-        if let Some(since) = query.since_ns
-            && ev.time_ns < since
-        {
-            continue;
-        }
-        if let Some(until) = query.until_ns
-            && ev.time_ns > until
-        {
-            continue;
-        }
+    while scanned < budget
+        && let Some(page) = log.next_page(broker, budget - scanned).await?
+    {
+        scanned += page.len();
+        for d in page {
+            let Some(ev) = d.event else { continue };
+            if let Some(et) = &query.event_type
+                && ev.event_type != *et
+            {
+                continue;
+            }
+            if let Some(sender) = &query.sender
+                && ev.sender != *sender
+            {
+                continue;
+            }
+            if let Some(tid) = &query.task_id
+                && ev.task_id != *tid
+            {
+                continue;
+            }
+            if let Some(cid) = &query.correlation_id
+                && ev.correlation_id != *cid
+            {
+                continue;
+            }
+            if let Some(since) = query.since_ns
+                && ev.time_ns < since
+            {
+                continue;
+            }
+            if let Some(until) = query.until_ns
+                && ev.time_ns > until
+            {
+                continue;
+            }
 
-        let payload: Value = serde_json::from_slice(&ev.payload)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&ev.payload).into_owned()));
-
-        if !query.filters.iter().all(|f| eval_field_filter(&payload, f)) {
-            continue;
-        }
-
-        matched = matched.saturating_add(1);
-
-        if let (Some(group_field), Some(buckets)) = (query.group_by.as_deref(), groups.as_mut()) {
-            let key = match group_field {
-                "event_type" | "type" => ev.event_type.clone(),
-                "sender" => ev.sender.clone(),
-                "task_id" => ev.task_id.clone(),
-                "correlation_id" => ev.correlation_id.clone(),
-                other => resolve_path(&payload, other)
-                    .map_or_else(|| "<null>".to_owned(), value_to_bucket_key),
-            };
-            *buckets.entry(key).or_insert(0) += 1;
-        }
-
-        if events.len() < query.limit {
-            events.push(QueriedEvent {
-                partition: d.partition,
-                sequence: d.sequence,
-                id: ev.id,
-                event_type: ev.event_type,
-                sender: ev.sender,
-                task_id: ev.task_id,
-                correlation_id: ev.correlation_id,
-                time_ns: ev.time_ns,
-                schema_id: ev.schema_id,
-                payload,
+            let payload: Value = serde_json::from_slice(&ev.payload).unwrap_or_else(|_| {
+                Value::String(String::from_utf8_lossy(&ev.payload).into_owned())
             });
+
+            if !query.filters.iter().all(|f| eval_field_filter(&payload, f)) {
+                continue;
+            }
+
+            matched = matched.saturating_add(1);
+
+            if let (Some(group_field), Some(buckets)) = (query.group_by.as_deref(), groups.as_mut())
+            {
+                let key = match group_field {
+                    "event_type" | "type" => ev.event_type.clone(),
+                    "sender" => ev.sender.clone(),
+                    "task_id" => ev.task_id.clone(),
+                    "correlation_id" => ev.correlation_id.clone(),
+                    other => resolve_path(&payload, other)
+                        .map_or_else(|| "<null>".to_owned(), value_to_bucket_key),
+                };
+                *buckets.entry(key).or_insert(0) += 1;
+            }
+
+            if query.limit > 0 {
+                let event = QueriedEvent {
+                    partition: d.partition,
+                    sequence: d.sequence,
+                    id: ev.id,
+                    event_type: ev.event_type,
+                    sender: ev.sender,
+                    task_id: ev.task_id,
+                    correlation_id: ev.correlation_id,
+                    time_ns: ev.time_ns,
+                    schema_id: ev.schema_id,
+                    payload,
+                };
+                events.push(event, ev.payload.len());
+            }
         }
     }
 
     Ok(StreamQueryResponse {
         scanned,
+        complete: log.is_done(),
         matched,
-        events,
+        events: events.finish(),
         groups,
     })
+}
+
+/// Keeps the earliest `limit` events, within the payload size of one read.
+struct Earliest {
+    limit: usize,
+    bytes: usize,
+    events: Vec<(usize, QueriedEvent)>,
+}
+
+impl Earliest {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: 0,
+            events: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, event: QueriedEvent, size: usize) {
+        self.bytes += size;
+        self.events.push((size, event));
+        // Trimming at twice the size keeps the sorting cheap.
+        if self.events.len() / 2 >= self.limit || self.bytes / 2 >= MAX_READ_BYTES {
+            self.trim();
+        }
+    }
+
+    fn trim(&mut self) {
+        self.events
+            .sort_by_key(|(_, e)| (e.time_ns, e.partition, e.sequence));
+        let mut bytes = 0;
+        let mut kept = 0;
+        for (size, _) in self.events.iter().take(self.limit) {
+            if bytes >= MAX_READ_BYTES {
+                break;
+            }
+            bytes += size;
+            kept += 1;
+        }
+        self.events.truncate(kept);
+        self.bytes = bytes;
+    }
+
+    fn finish(mut self) -> Vec<QueriedEvent> {
+        self.trim();
+        self.events.into_iter().map(|(_, e)| e).collect()
+    }
 }
 
 fn resolve_path<'a>(root: &'a Value, raw_path: &str) -> Option<&'a Value> {

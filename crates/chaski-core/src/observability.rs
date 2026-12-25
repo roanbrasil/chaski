@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::broker::Broker;
+use crate::broker::{Broker, MAX_READ_BYTES};
 use crate::envelope::normalize_namespace;
-use crate::error::BrokerResult;
+use crate::error::{BrokerError, BrokerResult};
+use crate::scan::{payload_len, sort_by_time};
 
 /// Single event node in a [`CausationGraph`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,12 +405,7 @@ pub async fn inspect_dlq(
 ) -> BrokerResult<Vec<DlqEntry>> {
     let ns = normalize_namespace(namespace);
     let dlq_name = format!("{stream}.dlq");
-    let Ok(deliveries) = broker
-        .read_events(&ns, &dlq_name, 1, limit.clamp(1, 500))
-        .await
-    else {
-        return Ok(Vec::new());
-    };
+    let deliveries = dead_letters(broker, &ns, &dlq_name, consumer_group, &[], limit).await?;
 
     let mut out = Vec::new();
     for d in deliveries {
@@ -421,12 +417,6 @@ pub async fn inspect_dlq(
             .get("x-chaski-dlq-group")
             .cloned()
             .unwrap_or_default();
-        if let Some(filter_group) = consumer_group
-            && !filter_group.is_empty()
-            && group != filter_group
-        {
-            continue;
-        }
         let reason = env
             .headers
             .get("x-chaski-dlq-reason")
@@ -448,6 +438,48 @@ pub async fn inspect_dlq(
     Ok(out)
 }
 
+/// Finds the first `limit` dead-lettered events that match the filters, sorted by time. The whole
+/// DLQ is searched, so an event is found however many came before it.
+async fn dead_letters(
+    broker: &Broker,
+    namespace: &str,
+    dlq: &str,
+    group: Option<&str>,
+    sequences: &[u64],
+    limit: usize,
+) -> BrokerResult<Vec<Delivery>> {
+    let limit = limit.clamp(1, 500);
+    let sequences: HashSet<u64> = sequences.iter().copied().collect();
+    let group = group.filter(|g| !g.is_empty());
+    let mut scan = match broker.scan_events(namespace, dlq, |_| 1).await {
+        Ok(scan) => scan,
+        Err(BrokerError::StreamNotFound { .. }) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut found = Vec::new();
+    let mut bytes = 0;
+    while found.len() < limit
+        && bytes < MAX_READ_BYTES
+        && let Some(page) = scan.next_page(broker, usize::MAX).await?
+    {
+        for d in page {
+            let of_group = group.is_none_or(|g| {
+                let headers = d.event.as_ref().map(|e| &e.headers);
+                headers
+                    .and_then(|h| h.get("x-chaski-dlq-group"))
+                    .is_some_and(|v| v == g)
+            });
+            let wanted = sequences.is_empty() || sequences.contains(&d.sequence);
+            if of_group && wanted && found.len() < limit && bytes < MAX_READ_BYTES {
+                bytes += payload_len(&d);
+                found.push(d);
+            }
+        }
+    }
+    sort_by_time(&mut found);
+    Ok(found)
+}
+
 /// Redrives dead-lettered events from `<stream>.dlq` back into `<stream>`.
 ///
 /// Optionally filters by `consumer_group` and/or specific `dlq_sequences`.
@@ -464,35 +496,15 @@ pub async fn redrive_dlq(
 ) -> BrokerResult<RedriveReport> {
     let ns = normalize_namespace(namespace);
     let dlq_name = format!("{stream}.dlq");
-    let Ok(deliveries) = broker
-        .read_events(&ns, &dlq_name, 1, limit.clamp(1, 500))
-        .await
-    else {
-        return Ok(RedriveReport {
-            target_stream: stream.to_owned(),
-            dlq_stream: dlq_name,
-            redriven_count: 0,
-            message_ids: Vec::new(),
-        });
-    };
+    let deliveries =
+        dead_letters(broker, &ns, &dlq_name, consumer_group, dlq_sequences, limit).await?;
 
-    let seq_filter: HashSet<u64> = dlq_sequences.iter().copied().collect();
     let mut message_ids = Vec::new();
 
     for d in deliveries {
         let Some(env) = d.event else {
             continue;
         };
-        if !seq_filter.is_empty() && !seq_filter.contains(&d.sequence) {
-            continue;
-        }
-        if let Some(filter_group) = consumer_group
-            && !filter_group.is_empty()
-            && env.headers.get("x-chaski-dlq-group").map(String::as_str) != Some(filter_group)
-        {
-            continue;
-        }
-
         let mut clean_headers = env.headers.clone();
         clean_headers.remove("x-chaski-dlq-reason");
         clean_headers.remove("x-chaski-dlq-group");

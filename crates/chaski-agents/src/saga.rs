@@ -14,6 +14,7 @@ use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
+use tracing::warn;
 use uuid::Uuid;
 
 /// System event-sourcing stream where every saga transition is persisted.
@@ -400,6 +401,26 @@ impl SagaOrchestrator {
         Ok(updated)
     }
 
+    /// Rebuilds the sagas of every namespace, and returns how many there are.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError`] if a stream cannot be read.
+    pub async fn rebuild_all(&self) -> BrokerResult<usize> {
+        let mut count = 0;
+        for config in self
+            .broker
+            .list_streams("")
+            .await?
+            .into_iter()
+            .map(|s| s.meta.config)
+        {
+            if config.name == SAGAS_STREAM {
+                count += self.rebuild_from_log(&config.namespace).await?;
+            }
+        }
+        Ok(count)
+    }
+
     /// Rebuilds the in-memory saga state table by folding all persisted events from `_sys.sagas`.
     /// Returns the number of sagas reconstructed.
     ///
@@ -407,61 +428,66 @@ impl SagaOrchestrator {
     /// Returns [`BrokerError`] if reading `_sys.sagas` fails.
     pub async fn rebuild_from_log(&self, namespace: &str) -> BrokerResult<usize> {
         let ns = normalize_namespace(namespace);
-        if self.broker.get_stream(&ns, SAGAS_STREAM).await.is_err() {
-            return Ok(0);
-        }
-        let deliveries = self
-            .broker
-            .read_events(&ns, SAGAS_STREAM, 1, 50_000)
-            .await?;
+        let mut scan = match self.broker.scan_events(&ns, SAGAS_STREAM, |_| 1).await {
+            Ok(scan) => scan,
+            Err(BrokerError::StreamNotFound { .. }) => return Ok(0),
+            Err(err) => return Err(err),
+        };
         let mut rebuilt: HashMap<String, SagaRecord> = HashMap::new();
 
-        for d in deliveries {
-            let Some(ev) = d.event else { continue };
-            let Ok(saga_ev) = serde_json::from_slice::<SagaEvent>(&ev.payload) else {
-                continue;
-            };
-            match saga_ev {
-                SagaEvent::Started { saga } => {
-                    rebuilt.insert(saga.id.clone(), saga);
-                }
-                SagaEvent::StepCompleted {
-                    saga_id,
-                    step_name,
-                    output,
-                    at_ns,
-                } => {
-                    if let Some(s) = rebuilt.get_mut(&saga_id) {
-                        let _ = apply_step_completed(s, &step_name, output, at_ns);
+        // The events of a saga share a partition, so they arrive in the order they were stored.
+        while let Some(page) = scan.next_page(&self.broker, usize::MAX).await? {
+            for ev in page.into_iter().filter_map(|d| d.event) {
+                let saga_ev = match serde_json::from_slice::<SagaEvent>(&ev.payload) {
+                    Ok(saga_ev) => saga_ev,
+                    Err(err) => {
+                        warn!(namespace = %ns, saga_id = %ev.correlation_id, error = %err,
+                        "skipping an unreadable saga event");
+                        continue;
                     }
-                }
-                SagaEvent::StepFailed {
-                    saga_id,
-                    step_name,
-                    reason,
-                    at_ns,
-                } => {
-                    if let Some(s) = rebuilt.get_mut(&saga_id) {
-                        let _ = apply_step_failed(s, &step_name, reason, at_ns);
+                };
+                match saga_ev {
+                    SagaEvent::Started { saga } => {
+                        rebuilt.insert(saga.id.clone(), saga);
                     }
-                }
-                SagaEvent::CompensationCompleted {
-                    saga_id,
-                    step_name,
-                    at_ns,
-                } => {
-                    if let Some(s) = rebuilt.get_mut(&saga_id) {
-                        let _ = apply_compensation_completed(s, &step_name, at_ns);
+                    SagaEvent::StepCompleted {
+                        saga_id,
+                        step_name,
+                        output,
+                        at_ns,
+                    } => {
+                        if let Some(s) = rebuilt.get_mut(&saga_id) {
+                            let _ = apply_step_completed(s, &step_name, output, at_ns);
+                        }
                     }
-                }
-                SagaEvent::CompensationFailed {
-                    saga_id,
-                    step_name,
-                    reason,
-                    at_ns,
-                } => {
-                    if let Some(s) = rebuilt.get_mut(&saga_id) {
-                        let _ = apply_compensation_failed(s, &step_name, &reason, at_ns);
+                    SagaEvent::StepFailed {
+                        saga_id,
+                        step_name,
+                        reason,
+                        at_ns,
+                    } => {
+                        if let Some(s) = rebuilt.get_mut(&saga_id) {
+                            let _ = apply_step_failed(s, &step_name, reason, at_ns);
+                        }
+                    }
+                    SagaEvent::CompensationCompleted {
+                        saga_id,
+                        step_name,
+                        at_ns,
+                    } => {
+                        if let Some(s) = rebuilt.get_mut(&saga_id) {
+                            let _ = apply_compensation_completed(s, &step_name, at_ns);
+                        }
+                    }
+                    SagaEvent::CompensationFailed {
+                        saga_id,
+                        step_name,
+                        reason,
+                        at_ns,
+                    } => {
+                        if let Some(s) = rebuilt.get_mut(&saga_id) {
+                            let _ = apply_compensation_failed(s, &step_name, &reason, at_ns);
+                        }
                     }
                 }
             }

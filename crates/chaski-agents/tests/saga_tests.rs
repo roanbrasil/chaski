@@ -127,3 +127,31 @@ async fn saga_orchestrator_compensation_escalation_and_event_sourced_crash_recov
         .unwrap();
     assert_eq!(events.len(), 10);
 }
+
+#[tokio::test]
+async fn a_restart_brings_back_every_saga_in_its_last_state() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let orch = SagaOrchestrator::new(Arc::clone(&broker));
+    for i in 0..300 {
+        let id = format!("saga-{i}");
+        orch.start(StartSagaRequest {
+            id: Some(id.clone()),
+            namespace: if i % 3 == 0 { "team-b" } else { "default" }.to_owned(),
+            name: "refund_saga".to_owned(),
+            steps: refund_steps(),
+        })
+        .await
+        .unwrap();
+        for step in ["lookup_invoice", "issue_refund"] {
+            orch.complete_step(&id, step, json!({})).await.unwrap();
+        }
+    }
+
+    let recovered = SagaOrchestrator::new(Arc::clone(&broker));
+    assert_eq!(recovered.rebuild_all().await.unwrap(), 300);
+    assert_eq!(
+        serde_json::to_value(recovered.list(None).await).unwrap(),
+        serde_json::to_value(orch.list(None).await).unwrap()
+    );
+}

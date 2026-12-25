@@ -15,7 +15,7 @@ use chaski_agents::{AgentRegistry, TaskManager};
 use chaski_auth::EgressFirewall;
 use chaski_core::{
     Broker, BrokerError, ExecutionJournal, build_causation_graph, causation_graph_to_otlp_json,
-    diff_event_traces, export_stream_ndjson, inspect_dlq, now_ns, redrive_dlq, replay_stream,
+    diff_event_traces, event_ndjson, inspect_dlq, now_ns, redrive_dlq, replay_stream,
 };
 use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
@@ -431,11 +431,11 @@ async fn diff_replay(
 ) -> Result<Json<Value>, ObsHttpError> {
     let baseline = state
         .broker
-        .read_events(&body.namespace, &body.baseline_stream, 1, body.limit)
+        .read_all_events(&body.namespace, &body.baseline_stream, body.limit)
         .await?;
     let candidate = state
         .broker
-        .read_events(&body.namespace, &body.candidate_stream, 1, body.limit)
+        .read_all_events(&body.namespace, &body.candidate_stream, body.limit)
         .await?;
     let report = diff_event_traces(&baseline, &candidate);
     Ok(Json(serde_json::to_value(report).unwrap_or_default()))
@@ -657,8 +657,9 @@ struct AuditExportQuery {
     stream: String,
     #[serde(default = "default_from_seq")]
     from_seq: u64,
-    #[serde(default = "default_otlp_limit")]
-    limit: usize,
+    /// Everything when absent.
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 fn default_audit_stream() -> String {
@@ -669,14 +670,16 @@ async fn export_audit_ndjson(
     State(state): State<ObsState>,
     Query(q): Query<AuditExportQuery>,
 ) -> Result<Response, ObsHttpError> {
-    let ndjson =
-        export_stream_ndjson(&state.broker, &q.namespace, &q.stream, q.from_seq, q.limit).await?;
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
-        ndjson,
-    )
-        .into_response())
+    let scan = state
+        .broker
+        .scan_events(&q.namespace, &q.stream, |_| q.from_seq)
+        .await?;
+    Ok(crate::ndjson::export(
+        Arc::clone(&state.broker),
+        scan,
+        q.limit,
+        event_ndjson,
+    ))
 }
 
 struct ObsHttpError(BrokerError);

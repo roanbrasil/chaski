@@ -6,11 +6,10 @@
 
 use std::fmt::Write as _;
 
+use chaski_proto::v1::Delivery;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::broker::Broker;
-use crate::error::BrokerResult;
 use crate::observability::{CausationGraph, CausationNode};
 
 /// Converts a Chaski [`CausationGraph`] into an OpenTelemetry OTLP/HTTP JSON `TracesData` object.
@@ -96,48 +95,30 @@ pub fn causation_graph_to_otlp_json(graph: &CausationGraph, service_name: &str) 
     })
 }
 
-/// Exports events from `namespace/stream` as newline-delimited JSON (`NDJSON`) suitable for
-/// SIEM ingestion, compliance archives, or analytics pipelines.
-///
-/// # Errors
-/// Returns [`crate::BrokerError`] if the stream does not exist or cannot be read.
-pub async fn export_stream_ndjson(
-    broker: &Broker,
-    namespace: &str,
-    stream: &str,
-    from_seq: u64,
-    limit: usize,
-) -> BrokerResult<String> {
-    let deliveries = broker
-        .read_events(namespace, stream, from_seq.max(1), limit.clamp(1, 10_000))
-        .await?;
-    let mut out = String::new();
-    for d in deliveries {
-        let Some(ev) = d.event else { continue };
-        let payload_json: Value = serde_json::from_slice(&ev.payload)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&ev.payload).into_owned()));
-        let record = json!({
-            "namespace": d.namespace,
-            "stream": d.stream,
-            "partition": d.partition,
-            "sequence": d.sequence,
-            "id": ev.id,
-            "source": ev.source,
-            "type": ev.event_type,
-            "sender": ev.sender,
-            "task_id": ev.task_id,
-            "correlation_id": ev.correlation_id,
-            "causation_id": ev.causation_id,
-            "traceparent": ev.traceparent,
-            "time_ns": ev.time_ns,
-            "payload": payload_json,
-        });
-        if let Ok(line) = serde_json::to_string(&record) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-    }
-    Ok(out)
+/// Formats an event as one line of `NDJSON` for SIEM ingestion, compliance archives, or analytics
+/// pipelines.
+#[must_use]
+pub fn event_ndjson(d: Delivery) -> Option<String> {
+    let ev = d.event?;
+    let payload: Value = serde_json::from_slice(&ev.payload)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&ev.payload).into_owned()));
+    let record = json!({
+        "namespace": d.namespace,
+        "stream": d.stream,
+        "partition": d.partition,
+        "sequence": d.sequence,
+        "id": ev.id,
+        "source": ev.source,
+        "type": ev.event_type,
+        "sender": ev.sender,
+        "task_id": ev.task_id,
+        "correlation_id": ev.correlation_id,
+        "causation_id": ev.causation_id,
+        "traceparent": ev.traceparent,
+        "time_ns": ev.time_ns,
+        "payload": payload,
+    });
+    Some(record.to_string())
 }
 
 fn extract_or_derive_ids(node: &CausationNode) -> (String, String) {

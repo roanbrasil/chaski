@@ -139,11 +139,17 @@ impl ExecutionJournal {
     /// Lists all recorded steps for `task_id` in chronological order.
     ///
     /// # Errors
-    /// Returns [`BrokerError`] on decode failure.
+    /// Returns [`BrokerError`] if the journal cannot be read. A step must not look new then.
     pub async fn list_steps(&self, task_id: &str) -> BrokerResult<Vec<JournalStep>> {
         let stream = Self::stream_name(task_id);
-        let Ok(deliveries) = self.broker.read_events("default", &stream, 1, 500).await else {
-            return Ok(Vec::new());
+        let deliveries = match self
+            .broker
+            .read_all_events("default", &stream, usize::MAX)
+            .await
+        {
+            Ok(deliveries) => deliveries,
+            Err(BrokerError::StreamNotFound { .. }) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
         };
         let mut out = Vec::with_capacity(deliveries.len());
         for d in deliveries {

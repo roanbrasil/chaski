@@ -24,6 +24,7 @@ pub mod pressure;
 pub mod query;
 mod receipts;
 pub mod reflection;
+mod scan;
 pub mod scheduler;
 pub mod volumes;
 pub mod windows;
@@ -52,7 +53,7 @@ pub use observability::{
     ReplayDiffReport, assemble_causation_graph, build_causation_graph, diff_event_traces,
     inspect_dlq, redrive_dlq, replay_stream,
 };
-pub use otlp::{causation_graph_to_otlp_json, export_stream_ndjson};
+pub use otlp::{causation_graph_to_otlp_json, event_ndjson};
 pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule, PipeForwardOutcome};
 pub use query::{
     FieldFilter, FilterOp, QueriedEvent, StreamQuery, StreamQueryResponse, eval_field_filter,
@@ -62,6 +63,7 @@ pub use reflection::{
     REPAIR_ATTEMPT_HEADER, REPAIR_EXHAUSTED_EVENT_TYPE, REPAIR_REQUESTED_EVENT_TYPE,
     ReflectionGuard, ReflectionOutcome, ReflectionPolicy,
 };
+pub use scan::EventScan;
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
     TIMERS_AUDIT_STREAM, parse_schedule_expr,

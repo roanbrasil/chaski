@@ -5,7 +5,7 @@
 //! drift at the field level, computes a `pass_rate` against `min_pass_rate` for CI/CD
 //! release gating, and records every evaluation run to `_sys.evals`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use chaski_log::StreamConfig;
@@ -284,7 +284,7 @@ async fn archive_report(broker: &Broker, report: &EvalReport) {
     }
 }
 
-/// Lists historical [`EvalReport`]s persisted on `_sys.evals` (most recent last).
+/// Lists the newest `limit` [`EvalReport`]s persisted on `_sys.evals` (most recent last).
 ///
 /// # Errors
 /// Returns [`BrokerError`] on storage read failure.
@@ -294,24 +294,25 @@ pub async fn list_eval_history(
     limit: usize,
 ) -> BrokerResult<Vec<EvalReport>> {
     let ns = normalize_namespace(namespace);
-    let deliveries = match broker
-        .read_events(&ns, EVALS_AUDIT_STREAM, 1, limit.clamp(1, 1000))
-        .await
-    {
-        Ok(d) => d,
+    let limit = limit.clamp(1, 1000);
+    let mut scan = match broker.scan_events(&ns, EVALS_AUDIT_STREAM, |_| 1).await {
+        Ok(scan) => scan,
         Err(BrokerError::StreamNotFound { .. }) => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
 
-    let mut reports = Vec::new();
-    for d in deliveries {
-        if let Some(env) = d.event
-            && let Ok(rep) = serde_json::from_slice::<EvalReport>(&env.payload)
-        {
-            reports.push(rep);
+    let mut reports = VecDeque::new();
+    while let Some(page) = scan.next_page(broker, usize::MAX).await? {
+        for env in page.into_iter().filter_map(|d| d.event) {
+            if let Ok(rep) = serde_json::from_slice::<EvalReport>(&env.payload) {
+                if reports.len() == limit {
+                    reports.pop_front();
+                }
+                reports.push_back(rep);
+            }
         }
     }
-    Ok(reports)
+    Ok(reports.into())
 }
 
 async fn load_case_map(
@@ -321,7 +322,7 @@ async fn load_case_map(
     event_type: Option<&str>,
     limit: usize,
 ) -> BrokerResult<BTreeMap<String, serde_json::Value>> {
-    let deliveries = broker.read_events(ns, stream, 1, limit).await?;
+    let deliveries = broker.read_all_events(ns, stream, limit).await?;
     let mut map = BTreeMap::new();
     for d in deliveries {
         let Some(env) = d.event else {
