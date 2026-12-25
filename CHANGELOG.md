@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
 - The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
 - The runtime guide states how much memory the log index needs for retained data, about 6 to 8 GiB per TiB.
-- Compaction and retention could remove a new event before its deduplication receipt was on disk. If the broker then died, a retry of that event was stored again. Receipts are now written first.
+- Compaction and retention could remove a new event before its deduplication receipt was on disk. If the broker then died, a retry of that event was stored again. Receipts are now written first. Two limits remain: if they cannot be written, such as on a full disk, retention still removes old events; and an event published while a compaction starts can still lose its receipt in a crash.
 
 ## [0.10.2] - 2026-12-24 (Pre-GA)
 

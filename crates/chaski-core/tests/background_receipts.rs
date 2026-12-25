@@ -227,3 +227,38 @@ async fn a_compacted_event_is_still_deduplicated_after_a_crash() {
         assert!(again.deduplicated, "{id} was stored twice");
     }
 }
+
+/// A partition that cannot be synced makes every flush fail. The other streams must still expire.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_goes_on_when_receipts_cannot_be_stored() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    for name in ["broken", "orders"] {
+        let mut config = StreamConfig::new("default", name);
+        config.partitions = 1;
+        config.retention_max_age_ms = 1;
+        broker.create_stream(config).unwrap();
+    }
+    broker.publish("", "broken", event("a")).await.unwrap();
+    // Files can be created in a directory without read access, but it cannot be opened to sync it.
+    let stream = dir.path().join("streams/default/broken");
+    let partition = std::fs::read_dir(stream).unwrap().next().unwrap();
+    let partition = partition.unwrap().path();
+    let access = |mode| std::fs::set_permissions(&partition, PermissionsExt::from_mode(mode));
+    access(0o300).unwrap();
+    if std::fs::File::open(&partition).is_ok() {
+        return; // root ignores permissions
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(broker.maintain_streams().await.is_err());
+    access(0o700).unwrap();
+    assert!(broker.flush().await.is_err());
+
+    broker.publish("", "orders", event("old")).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(broker.maintain_streams().await.is_err());
+    let left = broker.read_events("", "orders", 1, 9).await.unwrap();
+    assert_eq!(left.len(), 0);
+}
