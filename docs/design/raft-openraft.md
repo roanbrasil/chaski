@@ -18,7 +18,8 @@ rest of the broker, all in `crates/chaski-log/src/raft/`:
 3. The leader applies the entry after the majority holds it and its own journal does too.
 4. The caller gets the receipt, or `Repeated` or `Conflict` if the deduplication key was known.
 
-Entries waiting for the journal share one commit. A leader serves requests only after it applied the
+Entries waiting for the journal share one commit. A group smaller than the one before it waits up to
+0.3 ms for more entries, so a lone writer never waits. A leader serves requests only after it applied the
 entry that opened its term, so it has applied everything that earlier leaders acknowledged.
 
 ## Differences from the previous engine
@@ -85,8 +86,18 @@ proposal. Seven runs of each engine, alternating, on a shared machine with a loa
 | 16 | 781 | 661 | 19.5 ms | 23.9 ms | 32.7 ms | 38.7 ms |
 | 64 | 2718 | 2414 | 23.2 ms | 26.5 ms | 34.5 ms | 37.2 ms |
 
-A single writer got faster, concurrent writers slower. The load makes the absolute numbers useless as
-a capacity figure.
+The load makes the absolute numbers useless as a capacity figure.
+
+Concurrent writers were slower because each disk sync carried fewer commits: 2.5 instead of 3.0 with
+16 writers. The first caller to come back started a sync alone. The short wait described above fixes
+that. Measured again with it, in memory and with every `fsync` replaced by a 5 ms sleep, so that the
+disk does not vary (medians of 5 alternating runs, 2026-12-24):
+
+| writers | commits/s before | after | p50 before | after | p99 before | after |
+|---|---|---|---|---|---|---|
+| 1 | 133 | 163 | 6.5 ms | 5.5 ms | 15.6 ms | 11.3 ms |
+| 16 | 1624 | 1618 | 9.9 ms | 10.0 ms | 22.0 ms | 18.1 ms |
+| 64 | 5854 | 5838 | 10.7 ms | 10.8 ms | 27.1 ms | 21.7 ms |
 
 ## Tests
 

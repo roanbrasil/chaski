@@ -36,6 +36,10 @@ const OLD_PAGES: TableDefinition<'_, u64, &[u8]> = TableDefinition::new("raft_sn
 pub(super) const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Requests that share one journal commit.
 const MAX_GROUP: usize = 1024;
+
+/// How long a group waits to become as large as the one before it. The callers of the last group
+/// come back one by one, and the first of them would otherwise use up a whole disk sync.
+const GROUP_WAIT: Duration = Duration::from_micros(300);
 /// How long to wait for a node dropped by this process to release the journal.
 const REOPEN_WAIT: Duration = Duration::from_secs(10);
 
@@ -591,6 +595,23 @@ fn create(
     tx.commit().map_err(err)
 }
 
+/// Collects what is queued, and waits briefly while the group is smaller than `expected`.
+fn gather<T>(queue: &mpsc::Receiver<T>, first: T, expected: usize) -> Vec<T> {
+    let until = Instant::now() + GROUP_WAIT;
+    let mut group = vec![first];
+    while group.len() < MAX_GROUP {
+        let next = queue.try_recv().ok().or_else(|| {
+            let left = until.saturating_duration_since(Instant::now());
+            (group.len() < expected && !left.is_zero())
+                .then(|| queue.recv_timeout(left).ok())
+                .flatten()
+        });
+        let Some(next) = next else { break };
+        group.push(next);
+    }
+    group
+}
+
 fn write_loop(
     db: &redb::Database,
     queue: &mpsc::Receiver<(Write, Done)>,
@@ -599,13 +620,10 @@ fn write_loop(
     committed: impl Fn() -> Option<LogId>,
 ) {
     let mut stored = None;
+    let mut expected = 1;
     while let Ok(first) = queue.recv() {
-        let mut group = vec![first];
-        while group.len() < MAX_GROUP
-            && let Ok(next) = queue.try_recv()
-        {
-            group.push(next);
-        }
+        let group = gather(queue, first, expected);
+        expected = group.len();
         let commit = committed().filter(|c| Some(*c) != stored);
         let result = if fault.load(Ordering::Acquire) {
             Err(err("consensus storage fault"))
@@ -849,4 +867,26 @@ pub(super) fn log_id_at(entries: &[RaftEntry], purged: Option<LogId>, index: u64
         .map(openraft::entry::RaftEntry::log_id)
         .or(purged)
         .unwrap_or_else(|| log_id(0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_group_waits_briefly_for_the_writers_of_the_last_one() {
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(gather(&rx, 1, 1), [1]);
+        // Writers that do not come back delay a group once, up to the limit.
+        let started = Instant::now();
+        assert_eq!(gather(&rx, 1, 3), [1]);
+        assert!(started.elapsed() >= GROUP_WAIT);
+        // What is queued already joins, even beyond the expected size.
+        for i in 2..=5 {
+            tx.send(i).unwrap();
+        }
+        assert_eq!(gather(&rx, 1, 3), [1, 2, 3, 4, 5]);
+    }
 }
