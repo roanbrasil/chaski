@@ -1,6 +1,7 @@
 //! Receipts, groups and the log agree after a crash.
 #![allow(clippy::unwrap_used)]
 use std::path::Path;
+use std::time::Duration;
 
 use chaski_core::Broker;
 use chaski_log::{MetaStore, StreamConfig};
@@ -261,4 +262,98 @@ async fn retention_goes_on_when_receipts_cannot_be_stored() {
     assert!(broker.maintain_streams().await.is_err());
     let left = broker.read_events("", "orders", 1, 9).await.unwrap();
     assert_eq!(left.len(), 0);
+}
+
+/// Drops `call` after its first step, as a server does with the request of a client that left.
+/// Returns `false` if the call was already done.
+async fn cancel(call: impl Future) -> bool {
+    let mut call = Box::pin(call);
+    let done = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx))).await;
+    done.is_pending()
+}
+
+/// Compaction removes an event soon after its flush was cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_flush_loses_no_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..10 {
+        let live = dir.path().join(format!("live-{round}"));
+        let crashed = dir.path().join(format!("crashed-{round}"));
+        let broker = Broker::open(&live).unwrap();
+        stream(&broker);
+        let keyed = |id| CloudEventEnvelope {
+            partition_key: "k".into(),
+            ..event(id)
+        };
+        for id in ["first", "second"] {
+            broker.publish("", "orders", keyed(id)).await.unwrap();
+        }
+        assert!(cancel(broker.flush()).await);
+        let stats = broker.compact_stream("", "orders").await.unwrap();
+        assert_eq!(stats.records_removed, 1);
+        copy(&live, &crashed);
+        broker.close(Duration::from_secs(10)).await.unwrap();
+
+        for after in [crashed, live] {
+            let broker = Broker::open(&after).unwrap();
+            let again = broker.publish("", "orders", keyed("first")).await.unwrap();
+            assert!(again.deduplicated, "stored twice in {}", after.display());
+        }
+    }
+}
+
+/// A client that gives up and tries again must not store its event twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_publication_is_recognized_when_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, lanes) in [("lanes", true), ("no-lanes", false)] {
+        let broker = Broker::open(dir.path().join(name)).unwrap();
+        if lanes {
+            broker.segment_writers(2).unwrap();
+        }
+        let mut config = StreamConfig::new("default", "orders");
+        config.partitions = 1;
+        config.schemaless = true;
+        config.fsync_policy = chaski_log::FsyncPolicy::Always;
+        broker.create_stream(config).unwrap();
+        broker.publish("", "orders", event("e0")).await.unwrap();
+        let mut cancelled = 0;
+        for n in 0..20 {
+            let id = format!("one-{n}");
+            cancelled += u32::from(cancel(broker.publish("", "orders", event(&id))).await);
+            broker.publish("", "orders", event(&id)).await.unwrap();
+        }
+        let stored = broker.read_events("", "orders", 1, 200).await.unwrap();
+        assert_eq!(stored.len(), 21, "{name}");
+        assert!(cancelled > 0 || !lanes, "nothing was cancelled");
+        println!("{name}: {cancelled} cancelled");
+    }
+}
+
+/// Clients that leave must not get around the limit. Background work needs this thread, so
+/// nothing completes between the two attempts.
+#[tokio::test]
+async fn a_cancelled_publication_keeps_its_place_until_it_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    broker.segment_writers(1).unwrap();
+    broker.limit_ingress(1).unwrap();
+    let mut config = StreamConfig::new("default", "orders");
+    config.schemaless = true;
+    config.fsync_policy = chaski_log::FsyncPolicy::Always;
+    broker.create_stream(config).unwrap();
+    broker.publish("", "orders", event("e0")).await.unwrap();
+
+    let slot = broker.admit_publish().await.unwrap();
+    assert!(cancel(broker.publish_admitted(slot, "", "orders", event("e1"))).await);
+    assert!(broker.admit_publish().await.is_err());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while broker.admit_publish().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let stored = broker.read_events("", "orders", 1, 9).await.unwrap();
+    assert_eq!(stored.len(), 2);
 }
