@@ -41,16 +41,17 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
     for (path, body) in [
         (
             "vote",
-            json!({ "term": 5, "candidate_id": 2, "last_log_index": 0, "last_log_term": 0 }),
+            serde_json::to_value(chaski_log::RequestVoteRequest::new(5, 2, 0, 0)).unwrap(),
         ),
         (
             "append",
-            json!({ "term": 5, "leader_id": 2, "prev_log_index": 0, "prev_log_term": 0,
-                    "entries": [], "leader_commit": 0 }),
+            json!({ "request": {
+                "vote": { "leader_id": { "term": 5, "voted_for": 2 }, "committed": true },
+                "prev_log_id": null, "entries": [], "leader_commit": null } }),
         ),
     ] {
         let refused = client
-            .post(format!("{base}/internal/raft/{path}"))
+            .post(format!("{base}/internal/raft/v2/{path}"))
             .json(&body)
             .send()
             .await
@@ -69,7 +70,7 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
     assert_eq!(after["role"], "leader");
     assert_eq!(after["current_term"], 1);
 
-    // 3. POST /admin/v1/cluster/elect -> node 1 re-elects itself in term 2
+    // 3. POST /admin/v1/cluster/elect -> node 1 already leads, so it keeps its term
     let elect: Value = client
         .post(format!("{base}/admin/v1/cluster/elect"))
         .send()
@@ -80,7 +81,7 @@ async fn cluster_raft_status_election_and_internal_rpc_endpoints_e2e() {
         .unwrap();
     assert_eq!(elect["elected"], true);
     assert_eq!(elect["status"]["role"], "leader");
-    assert_eq!(elect["status"]["current_term"], 2);
+    assert_eq!(elect["status"]["current_term"], 1);
 
     let _ = tx.send(());
     running.handle.await.unwrap().unwrap();

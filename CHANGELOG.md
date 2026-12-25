@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- Quorum clusters cannot be upgraded member by member, and a cluster log written by an earlier version is refused with an error. The file is not changed. Start the cluster on empty data directories, or stay on the earlier version. Standalone brokers need no action. See [Consensus with openraft](docs/design/raft-openraft.md#upgrade).
+- Peer calls moved from `/internal/raft/{vote,append}` to `/internal/raft/v2/{vote,append}`. Update network rules that name the paths.
+- `POST /admin/v1/cluster/elect` no longer deposes a leader that is alive. On the leader itself it keeps the term.
+
 ### Changed
+- Consensus comes from [openraft](https://github.com/databendlabs/openraft) instead of our own implementation. Chaski keeps the log storage, the state machine and the network. Snapshots still cannot be transferred, so nothing is purged from the log on its own unless `RaftTiming::retain_entries` is set.
+- Each cluster member keeps at most the latest 64 MiB of the replicated log in memory, and reads older entries from disk.
 - Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
 

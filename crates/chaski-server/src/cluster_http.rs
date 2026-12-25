@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 
+// The peer routes carry the version of the protocol. Version 1 belonged to the engine before
+// openraft: a member that still speaks it gets 404 instead of a body it cannot read.
 const RAFT_TOKEN_HEADER: &str = "x-chaski-raft-token";
 
 fn raft_shared_secret_from_env() -> Option<String> {
@@ -186,7 +188,7 @@ impl Default for ClusterConfig {
     }
 }
 
-/// Real HTTP/JSON peer-to-peer [`RaftTransport`] calling `/internal/raft/{vote,append}`.
+/// Real HTTP/JSON peer-to-peer [`RaftTransport`] calling `/internal/raft/v2/{vote,append}`.
 #[derive(Debug)]
 pub struct HttpRaftTransport {
     peers: RwLock<HashMap<NodeId, String>>,
@@ -248,7 +250,7 @@ impl RaftTransport for HttpRaftTransport {
         req: RequestVoteRequest,
     ) -> LogResult<RequestVoteResponse> {
         let base = self.peer_url(target).await?;
-        let mut builder = self.client.post(format!("{base}/internal/raft/vote"));
+        let mut builder = self.client.post(format!("{base}/internal/raft/v2/vote"));
         if let Some(secret) = self.shared_secret.as_deref() {
             builder = builder.header(RAFT_TOKEN_HEADER, secret);
         }
@@ -272,7 +274,7 @@ impl RaftTransport for HttpRaftTransport {
         req: AppendEntriesRequest,
     ) -> LogResult<AppendEntriesResponse> {
         let base = self.peer_url(target).await?;
-        let mut builder = self.client.post(format!("{base}/internal/raft/append"));
+        let mut builder = self.client.post(format!("{base}/internal/raft/v2/append"));
         if let Some(secret) = self.shared_secret.as_deref() {
             builder = builder.header(RAFT_TOKEN_HEADER, secret);
         }
@@ -330,8 +332,8 @@ pub fn build_cluster_router(
             "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
             post(forward_publish_to_leader),
         )
-        .route("/internal/raft/vote", post(handle_vote))
-        .route("/internal/raft/append", post(handle_append))
+        .route("/internal/raft/v2/vote", post(handle_vote))
+        .route("/internal/raft/v2/append", post(handle_append))
         .with_state(state)
 }
 
