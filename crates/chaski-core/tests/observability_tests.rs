@@ -105,7 +105,7 @@ async fn causation_graph_orphan_detection_replay_diff_and_dlq_redrive() {
     let replayed = replay_stream(&broker, "default", "orders", "orders.shadow", 1, 100)
         .await
         .unwrap();
-    assert_eq!(replayed, 4);
+    assert_eq!((replayed.replayed, replayed.complete), (4, true));
 
     let baseline = broker
         .read_events("default", "orders", 1, 100)

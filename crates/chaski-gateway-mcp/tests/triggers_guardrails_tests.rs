@@ -6,8 +6,9 @@ use bytes::Bytes;
 use chaski_agents::{AgentRegistry, TaskManager};
 use chaski_core::Broker;
 use chaski_gateway_mcp::{
-    JsonRpcRequest, McpGateway, PiiMaskingGuard, PromptInjectionGuard, RequestContext,
-    WebhookTriggerConfig, sign_webhook_payload, verify_webhook_signature,
+    EventsPollParams, JsonRpcRequest, McpError, McpGateway, PiiMaskingGuard, PromptInjectionGuard,
+    RequestContext, WebhookTriggerConfig, poll_stream_events, sign_webhook_payload,
+    verify_webhook_signature,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
@@ -147,4 +148,106 @@ async fn mcp_events_poll_cursor_hydration_and_guardrails() {
         })
         .await;
     assert!(ssrf.is_err());
+}
+
+fn numbered(i: u32) -> CloudEventEnvelope {
+    CloudEventEnvelope {
+        id: format!("e{i}"),
+        event_type: "t".to_owned(),
+        partition_key: format!("k{}", i % 50),
+        // Times run backwards: the log order must decide.
+        time_ns: 2_000_000_000_000_000_000 - i64::from(i),
+        payload: Bytes::from_static(b"{}"),
+        ..Default::default()
+    }
+}
+
+fn poll_params(cursor: &serde_json::Value) -> EventsPollParams {
+    serde_json::from_value(json!({ "stream": "s", "cursor": cursor, "limit": 50 })).unwrap()
+}
+
+#[tokio::test]
+async fn polling_returns_every_event_once_in_any_number_of_partitions() {
+    for partitions in [1, 4] {
+        let dir = tempdir().unwrap();
+        let broker = Broker::open(dir.path()).unwrap();
+        let mut cfg = StreamConfig::new("default", "s");
+        cfg.schemaless = true;
+        cfg.partitions = partitions;
+        broker.create_stream(cfg).unwrap();
+        for i in 0..300 {
+            broker.publish("default", "s", numbered(i)).await.unwrap();
+        }
+
+        let mut cursor = json!(1);
+        let mut ids = Vec::new();
+        loop {
+            let page = poll_stream_events(&broker, &poll_params(&cursor))
+                .await
+                .unwrap();
+            ids.extend(page.events.into_iter().map(|e| e.id));
+            cursor = serde_json::to_value(page.next_cursor).unwrap();
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 300, "{partitions} partitions");
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            300
+        );
+        assert_eq!(cursor.is_u64(), partitions == 1);
+
+        // The cursor picks up what comes later.
+        broker.publish("default", "s", numbered(300)).await.unwrap();
+        let page = poll_stream_events(&broker, &poll_params(&cursor))
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].id, "e300");
+    }
+}
+
+#[tokio::test]
+async fn polling_refuses_a_cursor_that_does_not_fit_and_passes_expired_events() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let mut cfg = StreamConfig::new("default", "s");
+    cfg.schemaless = true;
+    broker.create_stream(cfg).unwrap();
+    for i in 0..120 {
+        let expired = CloudEventEnvelope {
+            ttl_ms: 1,
+            time_ns: 1,
+            ..numbered(i)
+        };
+        broker.publish("default", "s", expired).await.unwrap();
+    }
+    broker.publish("default", "s", numbered(120)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let page = poll_stream_events(&broker, &poll_params(&json!(1)))
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(serde_json::to_value(&page.next_cursor).unwrap(), json!(122));
+
+    broker.expand_partitions("default", "s", 2).await.unwrap();
+    for bad in [
+        json!(122),
+        json!("x"),
+        json!("2:1"),
+        json!("0:1,0:2"),
+        json!(""),
+    ] {
+        let refused = poll_stream_events(&broker, &poll_params(&bad)).await;
+        assert!(matches!(refused, Err(McpError::InvalidParams(_))), "{bad}");
+    }
+    let page = poll_stream_events(&broker, &poll_params(&json!("0:122")))
+        .await
+        .unwrap();
+    assert!(page.events.is_empty());
+    assert_eq!(
+        serde_json::to_value(&page.next_cursor).unwrap(),
+        json!("0:122,1:1")
+    );
 }

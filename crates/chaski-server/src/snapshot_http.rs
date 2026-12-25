@@ -8,16 +8,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use chaski_core::{Broker, BrokerError};
 use chaski_log::StreamConfig;
-use chaski_proto::v1::CloudEventEnvelope;
+use chaski_proto::v1::{CloudEventEnvelope, Delivery};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+
+use crate::ndjson;
+
+/// Longest line that a restore accepts.
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 struct SnapshotState {
@@ -43,16 +50,13 @@ pub fn build_snapshot_router(broker: Arc<Broker>) -> Router {
 struct SnapshotQuery {
     #[serde(default = "default_from")]
     from_sequence: u64,
-    #[serde(default = "default_limit")]
-    limit: usize,
+    /// Everything when absent.
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 const fn default_from() -> u64 {
     1
-}
-
-const fn default_limit() -> usize {
-    10_000
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,12 +86,12 @@ async fn export_snapshot(
     Path((ns, name)): Path<(String, String)>,
     Query(q): Query<SnapshotQuery>,
 ) -> Response {
-    let deliveries = match state
+    let scan = match state
         .broker
-        .read_events(&ns, &name, q.from_sequence, q.limit.clamp(1, 50_000))
+        .scan_events(&ns, &name, |_| q.from_sequence)
         .await
     {
-        Ok(d) => d,
+        Ok(scan) => scan,
         Err(BrokerError::StreamNotFound { .. }) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -103,105 +107,127 @@ async fn export_snapshot(
                 .into_response();
         }
     };
-
-    let mut ndjson = String::new();
-    for d in deliveries {
-        let Some(env) = d.event else {
-            continue;
-        };
-        let payload =
-            serde_json::from_slice::<serde_json::Value>(&env.payload).unwrap_or_else(|_| {
-                serde_json::Value::String(String::from_utf8_lossy(&env.payload).into_owned())
-            });
-        let rec = SnapshotRecord {
-            id: env.id,
-            source: env.source,
-            event_type: env.event_type,
-            partition_key: env.partition_key,
-            task_id: env.task_id,
-            correlation_id: env.correlation_id,
-            causation_id: env.causation_id,
-            traceparent: env.traceparent,
-            headers: env.headers,
-            payload,
-        };
-        if let Ok(line) = serde_json::to_string(&rec) {
-            ndjson.push_str(&line);
-            ndjson.push('\n');
-        }
-    }
-
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")],
-        ndjson,
-    )
-        .into_response()
+    ndjson::export(Arc::clone(&state.broker), scan, q.limit, snapshot_line)
 }
 
+fn snapshot_line(d: Delivery) -> Option<String> {
+    let env = d.event?;
+    let payload = serde_json::from_slice(&env.payload).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(&env.payload).into_owned())
+    });
+    serde_json::to_string(&SnapshotRecord {
+        id: env.id,
+        source: env.source,
+        event_type: env.event_type,
+        partition_key: env.partition_key,
+        task_id: env.task_id,
+        correlation_id: env.correlation_id,
+        causation_id: env.causation_id,
+        traceparent: env.traceparent,
+        headers: env.headers,
+        payload,
+    })
+    .ok()
+}
+
+/// Restores the lines as they arrive, so a snapshot can be larger than the memory.
 async fn restore_snapshot(
     State(state): State<SnapshotState>,
     Path((ns, name)): Path<(String, String)>,
-    body: String,
+    body: Body,
 ) -> (StatusCode, Json<serde_json::Value>) {
     // Ensure target stream exists (schemaless) so restore works seamlessly on fresh nodes.
     let mut cfg = StreamConfig::new(ns.clone(), name.clone());
     cfg.schemaless = true;
     let _ = state.broker.create_stream(cfg);
 
-    let mut restored = 0usize;
-    let mut deduplicated = 0usize;
-    let mut failed = 0usize;
-
-    for raw_line in body.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+    let mut report = RestoreReport::default();
+    let mut chunks = body.into_data_stream();
+    let mut buffer = BytesMut::new();
+    let mut problem = None;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                problem = Some((StatusCode::BAD_REQUEST, format!("upload failed: {err}")));
+                break;
+            }
+        };
+        // Only the new bytes can hold the end of the line that is still open.
+        let mut searched = buffer.len();
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = buffer[searched..].iter().position(|b| *b == b'\n') {
+            let line = buffer.split_to(searched + end + 1);
+            searched = 0;
+            restore_line(&state.broker, &ns, &name, &line, &mut report).await;
         }
-        let Ok(rec) = serde_json::from_str::<SnapshotRecord>(line) else {
-            failed = failed.saturating_add(1);
-            continue;
-        };
-        let Ok(payload_bytes) = serde_json::to_vec(&rec.payload) else {
-            failed = failed.saturating_add(1);
-            continue;
-        };
-        let env = CloudEventEnvelope {
-            id: rec.id,
-            source: rec.source,
-            event_type: rec.event_type,
-            datacontenttype: "application/json".to_owned(),
-            partition_key: rec.partition_key,
-            task_id: rec.task_id,
-            correlation_id: rec.correlation_id,
-            causation_id: rec.causation_id,
-            traceparent: rec.traceparent,
-            headers: rec.headers,
-            payload: Bytes::from(payload_bytes),
-            ..Default::default()
-        };
-        match state.broker.publish(&ns, &name, env).await {
-            Ok(out) => {
-                if out.deduplicated {
-                    deduplicated = deduplicated.saturating_add(1);
-                } else {
-                    restored = restored.saturating_add(1);
-                }
-            }
-            Err(_) => {
-                failed = failed.saturating_add(1);
-            }
+        if buffer.len() > MAX_LINE_BYTES {
+            let text = format!("a line is longer than {MAX_LINE_BYTES} bytes");
+            problem = Some((StatusCode::PAYLOAD_TOO_LARGE, text));
+            break;
         }
     }
+    if problem.is_none() {
+        restore_line(&state.broker, &ns, &name, &buffer, &mut report).await;
+    }
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "namespace": ns,
-            "stream": name,
-            "restored": restored,
-            "deduplicated": deduplicated,
-            "failed": failed,
-        })),
-    )
+    let mut answer = serde_json::json!({
+        "namespace": ns,
+        "stream": name,
+        "restored": report.restored,
+        "deduplicated": report.deduplicated,
+        "failed": report.failed,
+    });
+    let status = problem.map_or(StatusCode::OK, |(status, text)| {
+        answer["error"] = text.into();
+        status
+    });
+    (status, Json(answer))
+}
+
+#[derive(Debug, Default)]
+struct RestoreReport {
+    restored: usize,
+    deduplicated: usize,
+    failed: usize,
+}
+
+async fn restore_line(
+    broker: &Broker,
+    ns: &str,
+    name: &str,
+    line: &[u8],
+    report: &mut RestoreReport,
+) {
+    let line = line.trim_ascii();
+    if line.is_empty() {
+        return;
+    }
+    let Ok(rec) = serde_json::from_slice::<SnapshotRecord>(line) else {
+        report.failed += 1;
+        return;
+    };
+    let Ok(payload) = serde_json::to_vec(&rec.payload) else {
+        report.failed += 1;
+        return;
+    };
+    let env = CloudEventEnvelope {
+        id: rec.id,
+        source: rec.source,
+        event_type: rec.event_type,
+        datacontenttype: "application/json".to_owned(),
+        partition_key: rec.partition_key,
+        task_id: rec.task_id,
+        correlation_id: rec.correlation_id,
+        causation_id: rec.causation_id,
+        traceparent: rec.traceparent,
+        headers: rec.headers,
+        payload: Bytes::from(payload),
+        ..Default::default()
+    };
+    match broker.publish(ns, name, env).await {
+        Ok(out) if out.deduplicated => report.deduplicated += 1,
+        Ok(_) => report.restored += 1,
+        Err(_) => report.failed += 1,
+    }
 }

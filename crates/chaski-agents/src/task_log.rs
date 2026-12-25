@@ -22,7 +22,6 @@ pub const TASKS_STREAM: &str = "_sys.tasks";
 const SOURCE: &str = "chaski://tasks";
 /// Agents bridged to another broker receive their work over A2A.
 const REMOTE_AGENT: &str = "a2a-remote:";
-const PAGE: usize = 500;
 
 /// Stream on which `agent_id` receives its tasks. Characters that a stream name cannot hold are
 /// percent-encoded, so `spiffe://corp/a` reads `agent.spiffe:%2F%2Fcorp%2Fa.tasks`.
@@ -149,15 +148,11 @@ pub(crate) async fn restore(broker: &Broker) -> AgentResult<State> {
         if config.name != TASKS_STREAM {
             continue;
         }
-        let mut next = 1;
-        loop {
-            let mut page = broker
-                .read_events(&config.namespace, TASKS_STREAM, next, PAGE)
-                .await
-                .map_err(store)?;
-            page.sort_by_key(|d| d.sequence);
-            let Some(last) = page.last() else { break };
-            next = last.sequence + 1;
+        let mut scan = broker
+            .scan_events(&config.namespace, TASKS_STREAM, |_| 1)
+            .await
+            .map_err(store)?;
+        while let Some(page) = scan.next_page(broker, usize::MAX).await.map_err(store)? {
             for event in page.into_iter().filter_map(|d| d.event) {
                 if event.source != SOURCE {
                     continue;

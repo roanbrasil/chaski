@@ -1,6 +1,7 @@
 //! MCP Event Triggers: cursor-based `events/poll` and HMAC-SHA256 signed serverless webhooks
 //! with SSRF CIDR protection, retry, DLQ routing, and session context hydration.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +17,19 @@ use uuid::Uuid;
 use crate::error::{McpError, McpResult};
 use crate::ssrf::validate_upstream_url;
 
+/// Pages that one poll may read. A page holds at most 200 records.
+const MAX_POLL_PAGES: usize = 64;
+
+/// Place in a stream where `events/poll` goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PollCursor {
+    /// Next sequence of a stream with one partition. `1` starts any stream.
+    Sequence(u64),
+    /// Next sequence of each partition, as `partition:sequence,...`. Clients send it back as is.
+    Partitions(String),
+}
+
 /// Parameters for MCP `events/poll` (cursor-based event pull).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,9 +39,9 @@ pub struct EventsPollParams {
     pub namespace: String,
     /// Target stream name.
     pub stream: String,
-    /// Inclusive starting sequence cursor (1-based).
+    /// `nextCursor` of the last poll. The default, `1`, starts at the first event.
     #[serde(default = "default_cursor")]
-    pub cursor: u64,
+    pub cursor: PollCursor,
     /// Maximum events to return (`1..=200`, default `50`).
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -40,8 +54,8 @@ fn default_ns() -> String {
     "default".to_owned()
 }
 
-const fn default_cursor() -> u64 {
-    1
+const fn default_cursor() -> PollCursor {
+    PollCursor::Sequence(1)
 }
 
 const fn default_limit() -> usize {
@@ -52,6 +66,9 @@ const fn default_limit() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerEventItem {
+    /// Partition of the event. Sequences count within it.
+    #[serde(default)]
+    pub partition: u32,
     /// Log sequence number.
     pub sequence: u64,
     /// `CloudEvents` ID.
@@ -72,10 +89,10 @@ pub struct TriggerEventItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventsPollResult {
-    /// Matched events in sequence order.
+    /// Matched events, in log order within each partition.
     pub events: Vec<TriggerEventItem>,
     /// Cursor to pass on the next `events/poll` request.
-    pub next_cursor: u64,
+    pub next_cursor: PollCursor,
     /// `true` if more events may be available immediately.
     pub has_more: bool,
 }
@@ -123,8 +140,8 @@ pub struct WebhookTriggerSummary {
     pub event_type_filter: Vec<String>,
     /// Destination URL.
     pub url: String,
-    /// Next sequence cursor awaiting delivery.
-    pub next_cursor: u64,
+    /// Next event awaiting delivery.
+    pub next_cursor: PollCursor,
     /// Total successfully delivered events.
     pub delivered_total: u64,
     /// Total permanently failed deliveries sent to DLQ.
@@ -141,7 +158,7 @@ pub struct WebhookDeliveryReport {
     /// Permanently failed events routed to `<stream>.webhook.dlq`.
     pub dlq_count: usize,
     /// Updated cursor after this batch.
-    pub next_cursor: u64,
+    pub next_cursor: PollCursor,
 }
 
 /// Computes `X-Chaski-Signature-256` header (`t=<timestamp_secs>,v1=<hmac_sha256_hex>`).
@@ -217,65 +234,130 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Positions of a reader: the next sequence in each partition.
+type Positions = BTreeMap<u32, u64>;
+
+impl PollCursor {
+    /// Reads the cursor of a stream with `partitions` partitions. Those it does not name start at
+    /// their first event.
+    fn positions(&self, partitions: u32) -> McpResult<Positions> {
+        let invalid = |why: &str| McpError::InvalidParams(format!("invalid cursor: {why}"));
+        match self {
+            Self::Sequence(next) if partitions == 1 || *next <= 1 => {
+                Ok(Positions::from([(0, (*next).max(1))]))
+            }
+            Self::Sequence(next) => Err(invalid(&format!(
+                "a number cannot name a place in {partitions} partitions; send nextCursor as it was \
+                 returned, or 1 to start again. If the stream had one partition until now, send \"0:{next}\""
+            ))),
+            Self::Partitions(text) => {
+                let mut positions = Positions::new();
+                for part in text.split(',') {
+                    let (partition, next) = part
+                        .split_once(':')
+                        .and_then(|(p, n)| Some((p.parse::<u32>().ok()?, n.parse::<u64>().ok()?)))
+                        .ok_or_else(|| invalid("expected \"partition:sequence,...\""))?;
+                    if partition >= partitions {
+                        return Err(invalid("the stream does not have that partition"));
+                    }
+                    if positions.insert(partition, next.max(1)).is_some() {
+                        return Err(invalid("a partition appears twice"));
+                    }
+                }
+                Ok(positions)
+            }
+        }
+    }
+
+    /// One partition keeps the number that clients already know.
+    fn new(positions: &Positions) -> Self {
+        if positions.len() == 1
+            && let Some(next) = positions.get(&0)
+        {
+            return Self::Sequence(*next);
+        }
+        let parts: Vec<String> = positions.iter().map(|(p, n)| format!("{p}:{n}")).collect();
+        Self::Partitions(parts.join(","))
+    }
+}
+
 /// Polls events from `broker` starting at `params.cursor` with optional wildcard filtering
 /// and session context hydration.
 ///
 /// # Errors
-/// Returns [`McpError::Broker`] if the stream does not exist or cannot be read.
+/// Returns [`McpError::InvalidParams`] if the cursor does not fit the stream, or
+/// [`McpError::Broker`] if the stream does not exist or cannot be read.
 pub async fn poll_stream_events(
     broker: &Broker,
     params: &EventsPollParams,
 ) -> McpResult<EventsPollResult> {
+    let meta = broker.stream_metadata(&params.namespace, &params.stream)?;
+    let start = params.cursor.positions(meta.config.partitions)?;
+    let (result, _) = poll_from(broker, params, &start, 1).await?;
+    Ok(result)
+}
+
+/// Polls from `start`. Partitions that it does not name start at `other`.
+async fn poll_from(
+    broker: &Broker,
+    params: &EventsPollParams,
+    start: &Positions,
+    other: u64,
+) -> McpResult<(EventsPollResult, Positions)> {
     let ns = normalize_namespace(&params.namespace);
     let limit = params.limit.clamp(1, 200);
-    let cursor = params.cursor.max(1);
-
-    let deliveries = broker
-        .read_events(&ns, &params.stream, cursor, limit + 1)
+    let mut scan = broker
+        .scan_events(&ns, &params.stream, |p| {
+            start.get(&p).copied().unwrap_or(other)
+        })
         .await?;
-    let has_more = deliveries.len() > limit;
-    let slice = if has_more {
-        &deliveries[..limit]
-    } else {
-        &deliveries[..]
-    };
 
-    let mut next_cursor = cursor;
+    let mut seen = 0;
     let mut events = Vec::new();
-    for d in slice {
-        next_cursor = next_cursor.max(d.sequence.saturating_add(1));
-        let Some(env) = &d.event else {
-            continue;
-        };
-        if !matches_any_glob(&params.event_type_filter, &env.event_type) {
-            continue;
+    // Expired events fill pages without being seen. The cursor still moves past them.
+    for _ in 0..MAX_POLL_PAGES {
+        if seen >= limit {
+            break;
         }
-        let payload: Value = serde_json::from_slice(&env.payload)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&env.payload).into()));
-        events.push(TriggerEventItem {
-            sequence: d.sequence,
-            id: env.id.clone(),
-            event_type: env.event_type.clone(),
-            source: env.source.clone(),
-            payload,
-            session_context: json!({
-                "namespace": ns,
-                "stream": params.stream,
-                "task_id": env.task_id,
-                "correlation_id": env.correlation_id,
-                "causation_id": env.causation_id,
-                "sender": env.sender,
-                "traceparent": env.traceparent,
-            }),
-            timestamp_ns: env.time_ns,
-        });
+        let Some(page) = scan.next_page(broker, limit - seen).await? else {
+            break;
+        };
+        seen += page.len();
+        for d in page {
+            let Some(env) = d.event else { continue };
+            if !matches_any_glob(&params.event_type_filter, &env.event_type) {
+                continue;
+            }
+            let payload = serde_json::from_slice(&env.payload)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&env.payload).into()));
+            events.push(TriggerEventItem {
+                partition: d.partition,
+                sequence: d.sequence,
+                session_context: json!({
+                    "namespace": ns,
+                    "stream": params.stream,
+                    "task_id": env.task_id,
+                    "correlation_id": env.correlation_id,
+                    "causation_id": env.causation_id,
+                    "sender": env.sender,
+                    "traceparent": env.traceparent,
+                }),
+                id: env.id,
+                event_type: env.event_type,
+                source: env.source,
+                payload,
+                timestamp_ns: env.time_ns,
+            });
+        }
     }
 
-    Ok(EventsPollResult {
+    let positions: Positions = scan.positions().collect();
+    let result = EventsPollResult {
         events,
-        next_cursor,
-        has_more,
-    })
+        next_cursor: PollCursor::new(&positions),
+        has_more: !scan.is_done(),
+    };
+    Ok((result, positions))
 }
 
 /// Saved form of a trigger. The secret is a separate field because `config` never serializes it.
@@ -283,7 +365,12 @@ pub async fn poll_stream_events(
 struct TriggerState {
     config: WebhookTriggerConfig,
     signing_secret: String,
+    /// The lowest of `positions`. Versions up to 0.10.2 know only this field, so after a downgrade
+    /// they repeat events and do not lose any.
     next_cursor: u64,
+    /// Empty in triggers saved by those versions.
+    #[serde(default)]
+    positions: Positions,
     delivered_total: u64,
     dlq_total: u64,
 }
@@ -339,6 +426,7 @@ impl WebhookTriggerManager {
             signing_secret: config.signing_secret.clone(),
             config: config.clone(),
             next_cursor: 1,
+            positions: Positions::new(),
             delivered_total: 0,
             dlq_total: 0,
         };
@@ -379,17 +467,31 @@ impl WebhookTriggerManager {
             .get(trigger_id)
             .ok_or_else(|| McpError::NotFound(format!("webhook trigger '{trigger_id}'")))?;
 
-        let poll = poll_stream_events(
+        let (poll, positions) = poll_from(
             &self.broker,
             &EventsPollParams {
                 namespace: snapshot.config.namespace.clone(),
                 stream: snapshot.config.stream.clone(),
-                cursor: snapshot.next_cursor,
+                cursor: default_cursor(),
                 limit: 100,
                 event_type_filter: snapshot.config.event_type_filter.clone(),
             },
+            &snapshot.positions,
+            // A partition added later starts at its first event.
+            if snapshot.positions.is_empty() {
+                snapshot.next_cursor
+            } else {
+                1
+            },
         )
         .await?;
+
+        if snapshot.positions.is_empty() && snapshot.next_cursor > 1 && positions.len() > 1 {
+            tracing::warn!(trigger = trigger_id, stream = %snapshot.config.stream,
+                sequence = snapshot.next_cursor,
+                "an earlier version saved one position for all partitions and may have skipped events; \
+                 register the trigger again to deliver the stream from its start");
+        }
 
         let client = outbound_client(Duration::from_secs(5), snapshot.config.allow_private_urls)
             .map_err(|e| McpError::Upstream {
@@ -434,7 +536,8 @@ impl WebhookTriggerManager {
         self.triggers
             .change(|map| {
                 if let Some(st) = map.get_mut(trigger_id) {
-                    st.next_cursor = poll.next_cursor;
+                    st.next_cursor = positions.values().copied().min().unwrap_or(1);
+                    st.positions = positions;
                     st.delivered_total = st.delivered_total.saturating_add(delivered_count as u64);
                     st.dlq_total = st.dlq_total.saturating_add(dlq_count as u64);
                 }
@@ -484,7 +587,11 @@ fn to_summary(st: &TriggerState) -> WebhookTriggerSummary {
         stream: st.config.stream.clone(),
         event_type_filter: st.config.event_type_filter.clone(),
         url: st.config.url.clone(),
-        next_cursor: st.next_cursor,
+        next_cursor: if st.positions.is_empty() {
+            PollCursor::Sequence(st.next_cursor)
+        } else {
+            PollCursor::new(&st.positions)
+        },
         delivered_total: st.delivered_total,
         dlq_total: st.dlq_total,
     }
@@ -522,4 +629,24 @@ fn glob_match(pattern: &str, value: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trigger_saved_by_an_earlier_version_keeps_its_place() {
+        let saved = json!({
+            "config": { "id": "t", "stream": "s", "url": "https://example.com" },
+            "signing_secret": "k", "next_cursor": 7, "delivered_total": 6, "dlq_total": 0,
+        });
+        let mut state: TriggerState = serde_json::from_value(saved).unwrap();
+        assert_eq!(to_summary(&state).next_cursor, PollCursor::Sequence(7));
+        state.positions = Positions::from([(0, 9), (1, 4)]);
+        let text = PollCursor::Partitions("0:9,1:4".to_owned());
+        assert_eq!(to_summary(&state).next_cursor, text);
+        assert_eq!(text.positions(2).unwrap(), state.positions);
+    }
 }

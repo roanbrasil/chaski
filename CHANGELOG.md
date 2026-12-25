@@ -10,6 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.10.3] - 2026-12-25 (Pre-GA)
 
 ### Fixed
+- Several features read at most 500 events of a stream, or 8 MiB, and did not say so. The events were stored, but these features did not see them:
+  - **Sagas:** after a restart, newer sagas were missing and others came back in an earlier state. Sagas outside the `default` namespace never came back. All are restored now.
+  - **`chaski snapshot export` and `GET /admin/v1/streams/{ns}/{name}/snapshot`:** the export is now the whole stream unless `limit` is given. **Repeat the exports of streams with more than 500 events that you keep as backups.** Events are in log order within each partition, no longer in time order.
+  - **`GET /admin/v1/audit/export`:** same change. The default was 500 events.
+  - **Stream queries** (`chaski_query_stream` and the HTTP query) scan up to `scan_limit` events, as documented. The new `complete` field is `false` when the scan stopped before the end of the stream.
+  - **Replays, replay comparisons and evaluations** go up to their `limit`, and `complete` says whether that covered the streams. **A CI job must check `complete` as well as `gate_passed`:** the gate judges only the events that were read. Replayed events keep the log order of their partition. The evaluation history returns the newest reports.
+  - **The causation graph** looks for a task or correlation in the first 50,000 events of each stream. `complete` is `false` when events were left out.
+  - **The execution journal** finds steps after the 500th. Before, such a step ran again. A read error is reported and no longer looks like an empty journal.
+  - **DLQ inspection and redrive** apply the group and sequence filters to the whole DLQ.
+- A snapshot restore accepts files over 2 MiB.
+- MCP `events/poll` and webhook triggers could skip events in streams with several partitions, or when event times were out of order, and stopped for good at a page of expired events. **In a stream with several partitions, `nextCursor` is now text**, such as `"0:12,1:5"`. Send it back unchanged. A number other than 1 is refused there. Streams with one partition keep their numbers. Each event has its `partition`.
 - An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
 - The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
 - The runtime guide states how much memory the log index needs for retained data, about 6 to 8 GiB per TiB.
