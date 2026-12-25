@@ -946,8 +946,14 @@ async fn stalled_delivery(scenario: Scenario) {
         next
     } else {
         if scenario == Scenario::Disconnect {
-            drop(rx);
-            rx = broker.subscribe(options()).await.unwrap();
+            // The limit is one delivery, so a single lost attempt would dead-letter the record.
+            for _ in 0..5 {
+                drop(rx);
+                rx = broker.subscribe(options()).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .unwrap();
+            }
         }
         broker
     };
@@ -989,7 +995,7 @@ async fn stalled_quorum_allows_immediate_ack() {
 }
 
 #[tokio::test]
-async fn stalled_quorum_disconnect_does_not_consume_an_attempt() {
+async fn stalled_quorum_repeated_disconnects_do_not_consume_an_attempt() {
     stalled_delivery(Scenario::Disconnect).await;
 }
 
