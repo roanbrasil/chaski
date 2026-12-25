@@ -455,7 +455,14 @@ impl Broker {
         }
 
         let mut failure = self.delete_expired_forks().await.err();
-        for stream in self.meta.list_streams("")? {
+        let streams = self.meta.list_streams("")?;
+        if streams.iter().map(|s| &s.config).any(|c| {
+            c.retention_max_age_ms > 0 || c.retention_max_bytes > 0 || c.compaction_enabled
+        }) {
+            // A receipt cannot be rebuilt once its event is gone.
+            self.flush().await?;
+        }
+        for stream in streams {
             let cfg = stream.config;
             let id = cfg.id();
             for p in 0..cfg.partitions {
@@ -752,6 +759,8 @@ impl Broker {
                 name: id.name.clone(),
             })?;
 
+        // A receipt cannot be rebuilt once its event is gone.
+        self.flush().await?;
         let mut total = CompactionStats::default();
         for p in 0..meta.config.partitions {
             let stats = self.log.compact_by_key(&id, p).await?;

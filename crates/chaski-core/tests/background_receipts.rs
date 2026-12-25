@@ -199,4 +199,31 @@ async fn a_stream_whose_events_expired_accepts_new_ones_after_a_restart() {
     assert_eq!(left.len(), 0);
     let sent = broker.publish("", "orders", event("new")).await.unwrap();
     assert_eq!(sent.sequence, 2);
+    let again = broker.publish("", "orders", event("old")).await.unwrap();
+    assert!(again.deduplicated, "the receipt went with the event");
+}
+
+/// Compaction removes events that the log could otherwise rebuild receipts from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compacted_event_is_still_deduplicated_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, crashed) = (dir.path().join("live"), dir.path().join("crashed"));
+    let broker = Broker::open(&live).unwrap();
+    stream(&broker);
+    let keyed = |id| CloudEventEnvelope {
+        partition_key: "k".into(),
+        ..event(id)
+    };
+    for id in ["first", "second"] {
+        broker.publish("", "orders", keyed(id)).await.unwrap();
+    }
+    let stats = broker.compact_stream("", "orders").await.unwrap();
+    assert_eq!(stats.records_removed, 1);
+    copy(&live, &crashed);
+
+    let broker = Broker::open(&crashed).unwrap();
+    for id in ["first", "second"] {
+        let again = broker.publish("", "orders", keyed(id)).await.unwrap();
+        assert!(again.deduplicated, "{id} was stored twice");
+    }
 }
