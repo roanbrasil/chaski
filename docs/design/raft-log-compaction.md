@@ -1,5 +1,9 @@
 # Raft log compaction and snapshot transfer
 
+> **Superseded.** This describes the engine Chaski had before openraft. Its measurements and the
+> reasoning about snapshots are kept for reference. For the current state see
+> [Consensus with openraft](raft-openraft.md).
+
 Status: steps 1 and 2 implemented (#246, and the compaction PR stacked on it); 3 to 5 are proposals. Items marked **[medido]** were measured on this code; **[código]** were read in
 `crates/chaski-log/src/raft.rs` and `raft/{durable,snapshot}.rs`; **[proposta]** are design choices.
 

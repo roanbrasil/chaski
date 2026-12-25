@@ -43,6 +43,7 @@ hmac = "0.13"
 jiff = { version = "1.1", default-features = false, features = ["std"] }
 jsonschema = "0.67"
 proptest = "1.12"
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 prost = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.10"
