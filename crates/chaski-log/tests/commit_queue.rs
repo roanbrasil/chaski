@@ -175,3 +175,49 @@ async fn recreated_stream_cannot_inherit_pending_receipts() {
         .unwrap();
     assert!(db.get_idempotency(&stream, "late").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn held_receipts_are_visible_until_stored_and_end_with_their_stream() {
+    use chaski_log::{IdempotencyRecord, StreamConfig, meta::settle::partition_key};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(MetaStore::open(&dir.path().join("meta.redb")).unwrap());
+    let queue = CommitQueue::start(&db).unwrap();
+    let config = StreamConfig::new("default", "held");
+    let stream = config.id();
+    let key = partition_key(&stream, 0);
+    let first = db.create_stream(config.clone(), 1).unwrap().stream_id;
+    let receipt = |sequence| IdempotencyRecord {
+        partition: 0,
+        sequence,
+        timestamp_ns: 1,
+        payload_sha256: "00".repeat(32),
+    };
+    let get = |id: &str| db.get_idempotency(&stream, id).unwrap();
+
+    let epoch = db.stream_epoch();
+    assert!(db.hold_receipts(&stream, &first, &[("a".into(), receipt(1))], epoch));
+    assert!(db.hold_receipts(&stream, &first, &[("b".into(), receipt(2))], epoch));
+    assert_eq!(get("a").unwrap().sequence, 1);
+    // A failed sync gives them back.
+    let held = db.take_held();
+    assert_eq!(held.len(), 2);
+    db.keep_held(held);
+    assert_eq!(db.settled(&key).unwrap(), Some(0));
+    queue.store(db.take_held()).await.unwrap();
+    assert_eq!(db.settled(&key).unwrap(), Some(2));
+    assert_eq!(get("b").unwrap().sequence, 2);
+    assert_eq!(db.take_held().len(), 0);
+    assert_eq!(db.unsettled_partitions().unwrap(), Vec::<String>::new());
+
+    // Receipts of a deleted stream never reach the one that takes its name.
+    assert!(db.hold_receipts(&stream, &first, &[("c".into(), receipt(3))], epoch));
+    let late = db.take_held();
+    db.delete_stream(&stream).unwrap();
+    assert!(!db.hold_receipts(&stream, &first, &[("d".into(), receipt(4))], epoch));
+    db.create_stream(config, 2).unwrap();
+    queue.store(late).await.unwrap();
+    for id in ["a", "b", "c", "d"] {
+        assert!(get(id).is_none(), "{id}");
+    }
+    assert_eq!(db.settled(&key).unwrap(), Some(0));
+}

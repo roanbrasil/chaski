@@ -38,6 +38,7 @@ crc32fast = "1.5"
 criterion = { version = "0.8", features = ["async_tokio"] }
 croner = { version = "5.1", default-features = false, features = ["std", "jiff"] }
 ed25519-compact = "2.6"
+aho-corasick = "1.1"
 futures = "0.3"
 hmac = "0.13"
 jiff = { version = "1.1", default-features = false, features = ["std"] }

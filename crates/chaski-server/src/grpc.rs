@@ -2,10 +2,13 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::boundary::{Boundary, Caller, auth_error_status};
 use chaski_auth::{Action, IngestError, SecurityManager};
-use chaski_core::{Broker, BrokerError, StreamSummary, SubscriptionOptions, normalize_namespace};
+use chaski_core::{
+    Broker, BrokerError, PublishOutcome, StreamSummary, SubscriptionOptions, normalize_namespace,
+};
 use chaski_log::{FsyncPolicy, StreamConfig};
 use chaski_proto::v1::admin_service_server::AdminService;
 use chaski_proto::v1::broker_service_server::BrokerService;
@@ -17,9 +20,8 @@ use chaski_proto::v1::{
     PublishRequest, PublishResponse, RequestMessage, ResetCursorRequest, ResetCursorResponse,
     ResponseMessage, StartPosition, StreamInfo, SubscribeRequest,
 };
-use futures::Stream;
+use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -81,6 +83,131 @@ async fn admit(
     }
 }
 
+/// Limits of the events of one `PublishStream` that are stored and answered together.
+const MAX_GROUP: usize = 64;
+const MAX_GROUP_BYTES: usize = 1024 * 1024;
+/// The first event of a group waits at most this long for others, plus the checks of the last one.
+const MAX_GROUP_DELAY: Duration = Duration::from_micros(500);
+
+/// Admitted events for one stream.
+struct Group {
+    started: Instant,
+    namespace: String,
+    stream: String,
+    events: Vec<v1::CloudEventEnvelope>,
+    bytes: usize,
+    /// Why the event after `events` was refused.
+    refused: Option<Status>,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            namespace: String::new(),
+            stream: String::new(),
+            events: Vec::new(),
+            bytes: 0,
+            refused: None,
+        }
+    }
+}
+
+impl Group {
+    /// Returns the request if it belongs to another stream.
+    async fn add(
+        &mut self,
+        item: Result<PublishRequest, Status>,
+        security: &SecurityManager,
+        caller: &Caller,
+    ) -> Option<PublishRequest> {
+        let mut req = match item {
+            Ok(req) => req,
+            Err(status) => {
+                self.refused = Some(status);
+                return None;
+            }
+        };
+        if self.events.is_empty() {
+            self.namespace = std::mem::take(&mut req.namespace);
+            self.stream = std::mem::take(&mut req.stream);
+        } else if req.namespace != self.namespace || req.stream != self.stream {
+            return Some(req);
+        }
+        let Some(mut event) = req.event else {
+            self.refused = Some(Status::invalid_argument("missing event envelope"));
+            return None;
+        };
+        match admit(security, caller, &self.namespace, &self.stream, &mut event).await {
+            Ok(()) => {
+                self.bytes += event.payload.len();
+                self.events.push(event);
+            }
+            Err(status) => self.refused = Some(status),
+        }
+        None
+    }
+
+    fn has_room(&self) -> bool {
+        self.refused.is_none()
+            && self.events.len() < MAX_GROUP
+            && self.bytes < MAX_GROUP_BYTES
+            && self.started.elapsed() < MAX_GROUP_DELAY
+    }
+
+    /// Stores the events. Only the last reply can be an error.
+    async fn publish(self, broker: &Broker) -> Vec<Result<PublishResponse, Status>> {
+        let mut replies = Vec::with_capacity(self.events.len() + 1);
+        let mut error = self.refused;
+        if !self.events.is_empty() {
+            // The group is one bounded piece of work, so it takes one place.
+            let Ok(slot) = broker.admit_publish().await else {
+                return vec![Err(Status::resource_exhausted("publish capacity reached"))];
+            };
+            let done = broker
+                .publish_batch_admitted(slot, &self.namespace, &self.stream, self.events)
+                .await;
+            replies.extend(done.confirmed.into_iter().map(|out| Ok(reply(out))));
+            if let Some(err) = done.error {
+                error = Some(map_broker_err(err));
+            }
+        }
+        replies.extend(error.map(Err));
+        replies
+    }
+}
+
+fn reply(out: PublishOutcome) -> PublishResponse {
+    PublishResponse {
+        message_id: out.message_id,
+        partition: out.partition,
+        sequence: out.sequence,
+        timestamp_ns: out.timestamp_ns,
+        deduplicated: out.deduplicated,
+    }
+}
+
+async fn publish_one(
+    broker: &Broker,
+    security: &SecurityManager,
+    caller: &Caller,
+    req: PublishRequest,
+) -> Result<PublishResponse, Status> {
+    let mut event = req
+        .event
+        .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
+    admit(security, caller, &req.namespace, &req.stream, &mut event).await?;
+    let slot = broker
+        .admit_publish()
+        .await
+        .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
+    broker
+        .publish_admitted(slot, &req.namespace, &req.stream, event)
+        .await
+        .map(reply)
+        .map_err(map_broker_err)
+}
+
 /// Checked on every control message: a bidirectional stream may outlive its credential.
 async fn check_consume(caller: &Caller, ns: &str, stream: &str, group: &str) -> Result<(), Status> {
     if !caller.is_active().await {
@@ -106,36 +233,9 @@ impl BrokerService for GrpcBrokerService {
         request: Request<PublishRequest>,
     ) -> Result<Response<PublishResponse>, Status> {
         let caller = self.boundary.grpc(&request).await?;
-        let req = request.into_inner();
-        let mut event = req
-            .event
-            .ok_or_else(|| Status::invalid_argument("missing event envelope"))?;
-        admit(
-            &self.security,
-            &caller,
-            &req.namespace,
-            &req.stream,
-            &mut event,
-        )
-        .await?;
-        let slot = self
-            .broker
-            .admit_publish()
+        publish_one(&self.broker, &self.security, &caller, request.into_inner())
             .await
-            .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
-        let out = self
-            .broker
-            .publish_admitted(slot, &req.namespace, &req.stream, event)
-            .await
-            .map_err(map_broker_err)?;
-
-        Ok(Response::new(PublishResponse {
-            message_id: out.message_id,
-            partition: out.partition,
-            sequence: out.sequence,
-            timestamp_ns: out.timestamp_ns,
-            deduplicated: out.deduplicated,
-        }))
+            .map(Response::new)
     }
 
     async fn publish_stream(
@@ -146,61 +246,36 @@ impl BrokerService for GrpcBrokerService {
         let mut inbound = request.into_inner();
         let broker = Arc::clone(&self.broker);
         let security = Arc::clone(&self.security);
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::channel(8);
 
         tokio::spawn(async move {
-            while let Some(item) = inbound.next().await {
-                match item {
-                    Ok(req) => {
-                        let Some(mut event) = req.event else {
-                            let _ = tx
-                                .send(Err(Status::invalid_argument("missing event envelope")))
-                                .await;
-                            break;
-                        };
-                        if let Err(err) =
-                            admit(&security, &caller, &req.namespace, &req.stream, &mut event).await
-                        {
-                            let _ = tx.send(Err(err)).await;
-                            break;
-                        }
-                        let Ok(slot) = broker.admit_publish().await else {
-                            let _ = tx
-                                .send(Err(Status::resource_exhausted("publish capacity reached")))
-                                .await;
-                            break;
-                        };
-                        let result = broker
-                            .publish_admitted(slot, &req.namespace, &req.stream, event)
-                            .await;
-                        match result {
-                            Ok(out) => {
-                                let resp = PublishResponse {
-                                    message_id: out.message_id,
-                                    partition: out.partition,
-                                    sequence: out.sequence,
-                                    timestamp_ns: out.timestamp_ns,
-                                    deduplicated: out.deduplicated,
-                                };
-                                if tx.send(Ok(resp)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = tx.send(Err(map_broker_err(err))).await;
-                                break;
-                            }
-                        }
+            let mut waiting = None;
+            loop {
+                let first = match waiting.take() {
+                    Some(req) => Some(Ok(req)),
+                    None => inbound.next().await,
+                };
+                let Some(first) = first else { return };
+                let mut group = Group::default();
+                // Take what has arrived. One write and one wake-up per event would cost more than
+                // the event itself.
+                let mut next = Some(first);
+                while let Some(item) = next.take() {
+                    waiting = group.add(item, &security, &caller).await;
+                    if waiting.is_none() && group.has_room() {
+                        next = inbound.next().now_or_never().flatten();
                     }
-                    Err(status) => {
-                        let _ = tx.send(Err(status)).await;
-                        break;
-                    }
+                }
+                let replies = group.publish(&broker).await;
+                let failed = replies.last().is_some_and(Result::is_err);
+                if tx.send(replies).await.is_err() || failed {
+                    return;
                 }
             }
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+        let replies = ReceiverStream::new(rx).flat_map(futures::stream::iter);
+        Ok(Response::new(Box::pin(replies)))
     }
 
     async fn subscribe(

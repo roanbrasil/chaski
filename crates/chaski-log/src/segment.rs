@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crc32fast::Hasher;
@@ -31,6 +32,23 @@ const RECORD_META_LEN: usize = 56;
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 /// Default segment roll threshold (64 MiB).
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+/// Unsynced bytes that may be written out while publishers wait for the next segment.
+const MAX_CLOSING_SYNC: u64 = 4 * 1024 * 1024;
+/// The same once publishers are slowed down, so that they catch up sooner.
+const MAX_PACED_CLOSING_SYNC: u64 = 32 * 1024 * 1024;
+/// Publishers slow down when a segment outgrows its limit this many times because the disk is
+/// behind, at 1 GiB by default.
+const PACED_SEGMENT_STRETCH: u64 = 16;
+/// They stop until everything is synced at this many times the limit, 3 GiB by default.
+const MAX_SEGMENT_STRETCH: u64 = 48;
+/// Share of the disk's speed that slowed publishers get, in percent. The rest reduces the backlog.
+const PACED_SHARE: u64 = 60;
+/// Syncs below this size say little about the speed of the disk.
+const MIN_MEASURED_SYNC: u64 = 16 * 1024 * 1024;
+/// Assumed bytes per second when no sync was large enough to measure.
+const DEFAULT_DISK_SPEED: u64 = 64 * 1024 * 1024;
+/// Shorter waits are saved up, because timers are not that precise.
+const MIN_PACE: Duration = Duration::from_millis(5);
 /// Default sparse index interval in bytes.
 pub const DEFAULT_INDEX_INTERVAL_BYTES: u64 = 4096;
 
@@ -90,6 +108,12 @@ pub struct PartitionLog {
     dirty_since_sync: bool,
     /// Counts unsynced appends, so a sync outside the lock knows whether it covered them all.
     unsynced_appends: u64,
+    /// Bytes of the active file known to be synced.
+    synced_to: u64,
+    /// Bytes per second of the last large background sync.
+    disk_speed: u64,
+    /// Waiting time that slowed publishers have not served yet.
+    owed: Duration,
     /// End of the zeros written ahead in the active file, `0` if there are none.
     reserved_until: u64,
     /// Synced appends since the last unsynced one.
@@ -119,6 +143,10 @@ enum Fault {
 pub struct PendingSync {
     file: File,
     appends: u64,
+    /// The segment and its size at the start.
+    path: PathBuf,
+    size: u64,
+    started: Instant,
     #[cfg(test)]
     fail: bool,
 }
@@ -203,6 +231,9 @@ impl PartitionLog {
             next_sequence: max_seq.saturating_add(1),
             dirty_since_sync: false,
             unsynced_appends: 0,
+            synced_to: 0,
+            disk_speed: DEFAULT_DISK_SPEED,
+            owed: Duration::ZERO,
             reserved_until: 0,
             synced_streak: 0,
             torn: false,
@@ -267,12 +298,7 @@ impl PartitionLog {
             encoded_frames.push((seq, rec.timestamp_ns, frame));
         }
 
-        let need_roll = self.segments.last().is_none_or(|seg| {
-            seg.size_bytes > SEGMENT_HEADER_LEN as u64
-                && seg.size_bytes.saturating_add(batch_bytes) > self.options.max_segment_bytes
-        });
-
-        if need_roll {
+        if self.needs_roll(batch_bytes) {
             self.roll_segment(first_sequence, records[0].timestamp_ns)?;
         }
 
@@ -407,6 +433,7 @@ impl PartitionLog {
         match result {
             Ok(()) => {
                 self.dirty_since_sync = false;
+                self.synced_to = self.segments.last().map_or(0, |seg| seg.size_bytes);
                 Ok(())
             }
             Err(err) => {
@@ -454,6 +481,44 @@ impl PartitionLog {
         Ok(())
     }
 
+    /// Whether `batch_bytes` more bytes belong in a new segment.
+    fn needs_roll(&self, batch_bytes: u64) -> bool {
+        self.segments.last().is_none_or(|seg| {
+            let size = seg.size_bytes.saturating_add(batch_bytes);
+            // Closing a segment syncs it while publishers wait. Under load that waits for the
+            // background sync to catch up, up to a limit.
+            let limit = self.options.max_segment_bytes;
+            let small = if self.is_paced(seg) {
+                MAX_PACED_CLOSING_SYNC
+            } else {
+                MAX_CLOSING_SYNC
+            };
+            let quick =
+                !self.dirty_since_sync || seg.size_bytes.saturating_sub(self.synced_to) <= small;
+            seg.size_bytes > SEGMENT_HEADER_LEN as u64
+                && size > limit
+                && (quick || size > limit.saturating_mul(MAX_SEGMENT_STRETCH))
+        })
+    }
+
+    fn is_paced(&self, active: &Segment) -> bool {
+        let limit = self.options.max_segment_bytes;
+        active.size_bytes > limit.saturating_mul(PACED_SEGMENT_STRETCH)
+    }
+
+    /// How long the next publisher, with `bytes`, has to hold this partition before it appends, so
+    /// that the disk catches up and no long stop is needed.
+    pub fn pace(&mut self, bytes: u64) -> Option<Duration> {
+        if !self.dirty_since_sync || !self.segments.last().is_some_and(|s| self.is_paced(s)) {
+            self.owed = Duration::ZERO;
+            return None;
+        }
+        let speed = (self.disk_speed / 100).saturating_mul(PACED_SHARE).max(1);
+        let micros = bytes.saturating_mul(1_000_000) / speed;
+        self.owed += Duration::from_micros(micros);
+        (self.owed >= MIN_PACE).then(|| std::mem::take(&mut self.owed))
+    }
+
     /// Prepares a sync that runs without holding this partition, so appends go on meanwhile. Pass
     /// the outcome to [`Self::finish_sync`]. Returns `None` if everything is synced.
     ///
@@ -466,6 +531,10 @@ impl PartitionLog {
         if !self.dirty_since_sync {
             return Ok(None);
         }
+        let active = self
+            .segments
+            .last()
+            .ok_or_else(|| LogError::Corruption("missing active segment metadata".into()))?;
         // Keep an independent writeback error cursor open before the first append.
         let file = self
             .sync_file
@@ -475,6 +544,9 @@ impl PartitionLog {
         Ok(Some(PendingSync {
             file,
             appends: self.unsynced_appends,
+            path: active.seg_path.clone(),
+            size: active.size_bytes,
+            started: Instant::now(),
             #[cfg(test)]
             fail: matches!(self.fault, Some(Fault::Sync)),
         }))
@@ -493,6 +565,19 @@ impl PartitionLog {
             Ok(()) => {
                 if self.unsynced_appends == sync.appends {
                     self.dirty_since_sync = false;
+                }
+                if self
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.seg_path == sync.path)
+                {
+                    let bytes = sync.size.saturating_sub(self.synced_to);
+                    if bytes >= MIN_MEASURED_SYNC {
+                        let micros = sync.started.elapsed().as_micros().max(1);
+                        let speed = u128::from(bytes) * 1_000_000 / micros;
+                        self.disk_speed = u64::try_from(speed).unwrap_or(u64::MAX).max(1);
+                    }
+                    self.synced_to = self.synced_to.max(sync.size);
                 }
                 Ok(())
             }
@@ -804,6 +889,7 @@ impl PartitionLog {
             closed.release_index();
         }
         self.segments.push(seg);
+        self.synced_to = 0;
         self.active_file = Some(file);
         Ok(())
     }
@@ -1448,6 +1534,89 @@ mod storage_failure_tests {
                 .is_err()
         );
         assert!(log.begin_sync().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_segment_outgrows_its_limit_only_while_the_disk_is_behind() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let options = SegmentOptions {
+            max_segment_bytes: 1024 * 1024,
+            ..SegmentOptions::default()
+        };
+        let mut log = PartitionLog::open(dir.path().join("p"), options)?;
+        let mebibyte = "x".repeat(1024 * 1024);
+        let mut next = 1;
+        let mut append = |log: &mut PartitionLog, policy| {
+            let done = log.append_batch(1, next, policy, &records(&[&mebibyte]));
+            next += 1;
+            done.map(|_| log.segments.len())
+        };
+        // A small rest is synced on the spot.
+        for segments in 1..4 {
+            assert_eq!(append(&mut log, FsyncPolicy::Os)?, segments);
+        }
+
+        log.options.max_segment_bytes = 8 * 1024 * 1024;
+        while log.segments.last().is_none_or(|s| s.record_count < 8) {
+            append(&mut log, FsyncPolicy::Os)?;
+        }
+        let behind = log.segments.len();
+        for _ in 0..10 {
+            assert_eq!(append(&mut log, FsyncPolicy::Os)?, behind);
+        }
+        // The background sync caught up, so the next append starts a segment.
+        let Some(sync) = log.begin_sync()? else {
+            return Err(LogError::InvalidArgument("nothing to sync".into()));
+        };
+        log.finish_sync(&sync, sync.run())?;
+        assert_eq!(append(&mut log, FsyncPolicy::Os)?, behind + 1);
+
+        // Without any sync the limit is final.
+        for _ in 0..=8 * MAX_SEGMENT_STRETCH {
+            append(&mut log, FsyncPolicy::Os)?;
+        }
+        assert_eq!(log.segments.len(), behind + 2);
+        let stored = log.read(1, 1_000, usize::MAX)?;
+        assert!((1..).zip(&stored).all(|(n, record)| record.sequence == n));
+        Ok(())
+    }
+
+    #[test]
+    fn publishers_slow_down_only_while_the_disk_is_far_behind() -> LogResult<()> {
+        let dir = tempfile::tempdir()?;
+        let options = SegmentOptions {
+            max_segment_bytes: 8 * 1024 * 1024,
+            ..SegmentOptions::default()
+        };
+        let mut log = PartitionLog::open(dir.path().join("p"), options)?;
+        let mebibyte = "x".repeat(1024 * 1024);
+        let mut next = 1;
+        let mut append = |log: &mut PartitionLog| {
+            next += 1;
+            log.append_batch(1, next - 1, FsyncPolicy::Os, &records(&[&mebibyte]))
+        };
+        for _ in 0..8 * PACED_SEGMENT_STRETCH - 1 {
+            append(&mut log)?;
+            assert_eq!(log.pace(1024 * 1024), None);
+        }
+        append(&mut log)?;
+        log.disk_speed = 100 * 1024 * 1024;
+        // 60 % of the disk's speed. Short waits add up to one that a timer can keep.
+        let wait = log.pace(6 * 1024 * 1024);
+        assert!(wait.is_some_and(|w| w.abs_diff(Duration::from_millis(100)).as_millis() < 2));
+        let waits: Vec<_> = (0..10).filter_map(|_| log.pace(64 * 1024)).collect();
+        assert_eq!(waits.len(), 2);
+
+        // Once the disk caught up, the next segment starts and nobody waits.
+        let Some(sync) = log.begin_sync()? else {
+            return Err(LogError::InvalidArgument("nothing to sync".into()));
+        };
+        log.finish_sync(&sync, sync.run())?;
+        assert_eq!(log.pace(1024 * 1024), None);
+        append(&mut log)?;
+        assert_eq!(log.segments.len(), 2);
+        assert_eq!(log.pace(1024 * 1024), None);
         Ok(())
     }
 

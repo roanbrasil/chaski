@@ -82,7 +82,7 @@ impl Generations {
 
 /// More than this in one partition means that the missing receipt will not come. A restart then
 /// reads the log from there.
-const MAX_AHEAD: usize = 100_000;
+const MAX_AHEAD: usize = 1_000_000;
 
 pub(super) fn settle(
     tx: &WriteTransaction,
@@ -90,8 +90,8 @@ pub(super) fn settle(
     ahead: &mut Ahead,
 ) -> LogResult<()> {
     let mut rows = tx.open_table(UNSETTLED).map_err(meta_error)?;
-    let mut touched = BTreeSet::new();
     let mut generations = Generations::default();
+    let mut known = Vec::with_capacity(items.len());
     for item in items {
         // Check before removing a row. A replacement can reuse the same sequence.
         if !generations.matches(tx, item)? {
@@ -100,10 +100,22 @@ pub(super) fn settle(
         if rows
             .remove(item.row().as_str())
             .map_err(meta_error)?
-            .is_none()
+            .is_some()
         {
-            continue;
+            known.push(item);
         }
+    }
+    advance(tx, known, ahead)
+}
+
+/// Moves `SETTLED` forward over events that are synced and have their receipt.
+pub(super) fn advance<'a>(
+    tx: &WriteTransaction,
+    items: impl IntoIterator<Item = &'a Unsettled>,
+    ahead: &mut Ahead,
+) -> LogResult<()> {
+    let mut touched = BTreeSet::new();
+    for item in items {
         touched.insert(item.partition.as_str());
         let (generation, sequences) = ahead.entry(item.partition.clone()).or_default();
         if *generation != item.stream_id {

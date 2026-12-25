@@ -5,7 +5,9 @@
 
 mod audit;
 pub mod batch;
+pub mod held;
 pub mod settle;
+mod streams;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -26,12 +28,14 @@ const DELAYED_TABLE: TableDefinition<'_, &str, &str> = TableDefinition::new("del
 
 const CACHE_VAR: &str = "CHASKI_META_CACHE_MIB";
 
+/// Default limit. The operating system also caches the file, outside this process.
+const CACHE_MIB: &str = "256";
+
 /// Opener for `meta.redb`. Without a limit, `redb` caches up to 1 GiB of the file.
 fn builder() -> LogResult<redb::Builder> {
     let mut builder = redb::Builder::new();
-    if let Some(value) = std::env::var_os(CACHE_VAR) {
-        builder.set_cache_size(cache_bytes(&value.to_string_lossy())?);
-    }
+    let limit = std::env::var_os(CACHE_VAR).unwrap_or_else(|| CACHE_MIB.into());
+    builder.set_cache_size(cache_bytes(&limit.to_string_lossy())?);
     Ok(builder)
 }
 
@@ -47,6 +51,8 @@ fn cache_bytes(mib: &str) -> LogResult<usize> {
 #[derive(Debug)]
 pub struct MetaStore {
     db: Database,
+    held: held::Receipts,
+    streams: streams::Streams,
 }
 
 impl MetaStore {
@@ -173,7 +179,11 @@ impl MetaStore {
             .commit()
             .map_err(|e| LogError::Meta(e.to_string()))?;
 
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            held: held::Receipts::default(),
+            streams: streams::Streams::default(),
+        })
     }
 
     // --- Streams ---
@@ -186,6 +196,7 @@ impl MetaStore {
     /// # Errors
     /// Returns [`LogError::Meta`] on storage failure.
     pub fn adopt_stream(&self, adopted: &StreamMetadata) -> LogResult<()> {
+        self.held.stream_changes();
         let tx = self.db.begin_write().map_err(meta_error)?;
         {
             let mut streams = tx.open_table(STREAMS_TABLE).map_err(meta_error)?;
@@ -209,7 +220,9 @@ impl MetaStore {
                 .insert(key.as_str(), encoded.as_str())
                 .map_err(meta_error)?;
         }
-        tx.commit().map_err(meta_error)
+        let done = tx.commit().map_err(meta_error);
+        self.streams.changed(&adopted.config.id());
+        done
     }
 
     /// Persists a new stream configuration. Fails if the stream already exists.
@@ -284,6 +297,10 @@ impl MetaStore {
     /// # Errors
     /// Returns [`LogError::Meta`] or [`LogError::Serialization`].
     pub fn get_stream(&self, id: &StreamId) -> LogResult<Option<StreamMetadata>> {
+        let changes = match self.streams.get(id) {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(changes) => changes,
+        };
         let key = id.key();
         let read_txn = self
             .db
@@ -296,7 +313,11 @@ impl MetaStore {
             .get(key.as_str())
             .map_err(|e| LogError::Meta(e.to_string()))?;
         match val {
-            Some(guard) => Ok(Some(serde_json::from_str(guard.value())?)),
+            Some(guard) => {
+                let stream = serde_json::from_str(guard.value())?;
+                self.streams.keep(id, &stream, changes);
+                Ok(Some(stream))
+            }
             None => Ok(None),
         }
     }
@@ -330,6 +351,7 @@ impl MetaStore {
     /// # Errors
     /// Returns [`LogError::Meta`].
     pub fn delete_stream(&self, id: &StreamId) -> LogResult<bool> {
+        self.held.stream_changes();
         let key = id.key();
         let write_txn = self
             .db
@@ -370,9 +392,12 @@ impl MetaStore {
                 })
                 .map_err(meta_error)?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
+        let done = write_txn.commit();
+        self.streams.changed(id);
+        done.map_err(|e| LogError::Meta(e.to_string()))?;
+        if existed {
+            self.held.forget(&format!("{key}/"));
+        }
         Ok(existed)
     }
 
@@ -400,7 +425,9 @@ impl MetaStore {
                 .insert(key.as_str(), serde_json::to_string(&stream)?.as_str())
                 .map_err(meta_error)?;
         }
-        tx.commit().map_err(meta_error)?;
+        let done = tx.commit().map_err(meta_error);
+        self.streams.changed(id);
+        done?;
         Ok(true)
     }
 
@@ -415,21 +442,42 @@ impl MetaStore {
         stream: &StreamId,
         message_id: &str,
     ) -> LogResult<Option<IdempotencyRecord>> {
-        let key = format!("{}/{message_id}", stream.key());
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
-        let table = read_txn
-            .open_table(IDEMPOTENCY_TABLE)
-            .map_err(|e| LogError::Meta(e.to_string()))?;
-        let val = table
-            .get(key.as_str())
-            .map_err(|e| LogError::Meta(e.to_string()))?;
-        match val {
-            Some(guard) => Ok(Some(serde_json::from_str(guard.value())?)),
-            None => Ok(None),
-        }
+        let found = self.get_receipts(stream, std::iter::once(message_id))?;
+        Ok(found.into_iter().next().flatten())
+    }
+
+    /// Looks up several messages of `stream`, in order.
+    ///
+    /// # Errors
+    /// Returns [`LogError::Meta`] or [`LogError::Serialization`].
+    pub fn get_receipts<'a>(
+        &self,
+        stream: &StreamId,
+        message_ids: impl Iterator<Item = &'a str>,
+    ) -> LogResult<Vec<Option<IdempotencyRecord>>> {
+        let prefix = stream.key();
+        let keys: Vec<_> = message_ids.map(|id| format!("{prefix}/{id}")).collect();
+        // Memory first: a receipt leaves it only after the database has it.
+        let held = self.held.get(keys.iter().map(String::as_str));
+        let current = if held.iter().any(Option::is_some) {
+            self.get_stream(stream)?.map(|meta| meta.stream_id)
+        } else {
+            None
+        };
+        let read_txn = self.db.begin_read().map_err(meta_error)?;
+        let table = read_txn.open_table(IDEMPOTENCY_TABLE).map_err(meta_error)?;
+        keys.iter()
+            .zip(held)
+            .map(|(key, held)| {
+                if let Some(held) = held.filter(|h| Some(h.stream_id()) == current.as_deref()) {
+                    return Ok(Some(held.receipt()));
+                }
+                match table.get(key.as_str()).map_err(meta_error)? {
+                    Some(stored) => Ok(Some(serde_json::from_str(stored.value())?)),
+                    None => Ok(None),
+                }
+            })
+            .collect()
     }
 
     /// Records a committed `(stream, message_id)` for idempotent publish deduplication.

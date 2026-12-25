@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each cluster member keeps at most the latest 64 MiB of the replicated log in memory, and reads older entries from disk.
 - Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
+- A publication that does not wait for a disk sync no longer waits for its deduplication receipt either. The receipt stays in memory until the event is synced. After a crash, receipts are still rebuilt from the log.
+- `PublishStream` stores and answers events that arrived together at once.
+- When the disk falls far behind, publications slow down instead of stopping. See [durability levels](docs/guides/runtime.md#durability-levels).
+- The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
 - A client that disconnected during a publication and then repeated it could have the event stored twice, mostly in streams with `sync_on_publish`. The broker now completes what it began. The event keeps its place in `CHASKI_MAX_INFLIGHT_PUBLISH` until then, and at most 64 MiB of events are on their way to the log.

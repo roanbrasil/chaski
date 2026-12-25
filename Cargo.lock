@@ -534,6 +534,7 @@ name = "chaski-auth"
 version = "0.10.3"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
@@ -598,6 +599,7 @@ dependencies = [
  "chaski-log",
  "chaski-proto",
  "croner",
+ "futures",
  "jiff",
  "prost",
  "redb",

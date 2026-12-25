@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,17 +20,19 @@ use twox_hash::XxHash3_64;
 use uuid::Uuid;
 
 use crate::envelope::{
-    envelope_to_log_record, normalize_envelope, normalize_namespace, now_ns,
+    envelope_to_log_record, into_log_record, normalize_envelope, normalize_namespace, now_ns,
     stored_record_to_envelope,
 };
 use crate::error::{BrokerError, BrokerResult};
 use crate::finish::finish;
 use crate::pressure::Admission;
-use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
+use crate::receipts::SETTLE_TICKS;
 
+mod batch;
 mod close;
 mod consumer;
 mod replication;
+pub use batch::BatchOutcome;
 pub use replication::ControlHandler;
 
 /// Stream that holds the security audit chain.
@@ -160,9 +162,9 @@ pub struct Broker {
     pub(crate) quorum: std::sync::OnceLock<Arc<chaski_log::RaftNode>>,
     replication: replication::Replication,
     pub(crate) meta: Arc<MetaStore>,
-    /// Held while receipts move to `meta.redb`.
+    /// Held while receipts move from memory to `meta.redb`.
     sync_round: Arc<tokio::sync::Mutex<()>>,
-    publish_locks: [Arc<tokio::sync::Mutex<()>>; 128],
+    publish_locks: Box<[Arc<tokio::sync::Mutex<()>>]>,
     /// Set once receipts and log agree again after a restart.
     pub(crate) receipts_checked:
         tokio::sync::OnceCell<HashMap<StreamId, tokio::sync::OnceCell<()>>>,
@@ -170,6 +172,8 @@ pub struct Broker {
     delivery_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
+    /// Receipts stored since the last durable commit.
+    pub(crate) stored: AtomicUsize,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
     schema_validator: RwLock<Option<Arc<dyn SchemaValidator>>>,
 }
@@ -182,8 +186,16 @@ impl std::fmt::Debug for Broker {
     }
 }
 
+/// A batch holds one lock per event, so there are many more locks than events in flight.
+const PUBLISH_LOCKS: usize = 1 << 14;
+
 /// The lock that serializes publications of an event ID.
 pub(crate) fn publish_slot(id: &str) -> usize {
+    let [low, high, ..] = XxHash3_64::oneshot(id.as_bytes()).to_le_bytes();
+    usize::from(u16::from_le_bytes([low, high])) % PUBLISH_LOCKS
+}
+
+fn delivery_slot(id: &str) -> usize {
     usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128
 }
 
@@ -356,11 +368,12 @@ impl Broker {
             replication: replication::Replication::default(),
             log,
             meta,
-            publish_locks: std::array::from_fn(|_| Arc::default()),
+            publish_locks: (0..PUBLISH_LOCKS).map(|_| Arc::default()).collect(),
             receipts_checked: tokio::sync::OnceCell::new(),
             delivery_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
+            stored: AtomicUsize::new(0),
             notifiers: RwLock::new(HashMap::new()),
             schema_validator: RwLock::new(None),
         });
@@ -419,20 +432,19 @@ impl Broker {
                 let Ok(_round) = broker.sync_round.try_lock() else {
                     continue;
                 };
-                // Warn once per failure period: at this rate, repeated warnings would fill a disk.
+                tick += 1;
                 // Publications queue behind this disk commit, so it is rare. The receipts it covers
                 // are the ones a restart compares with the log.
-                tick += 1;
-                let synced =
-                    if tick >= SETTLE_TICKS || broker.commits.unsettled_len() >= MAX_UNSETTLED {
-                        tick = 0;
-                        broker.sync_and_settle().await
-                    } else {
-                        broker.log.sync_all_dirty().await.map_err(Into::into)
-                    };
+                let synced = if tick >= SETTLE_TICKS || broker.many_unsettled() {
+                    tick = 0;
+                    broker.sync_and_settle().await
+                } else {
+                    broker.sync_and_store().await
+                };
                 match synced {
                     Ok(()) => failing = false,
                     Err(err) => {
+                        // Once per failure period: repeated warnings would fill a disk.
                         if !failing {
                             warn!(error = %err, "interval fsync failed");
                         }
@@ -873,7 +885,7 @@ impl Broker {
         stream: &str,
         event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
-        self.publish_admitted(Admission::default(), namespace, stream, event)
+        self.publish_with(Arc::default(), namespace, stream, event)
             .await
     }
 
@@ -883,10 +895,21 @@ impl Broker {
     ///
     /// # Errors
     /// Same as [`Self::publish`].
-    #[allow(clippy::too_many_lines)]
     pub async fn publish_admitted(
         &self,
         admission: Admission,
+        namespace: &str,
+        stream: &str,
+        event: CloudEventEnvelope,
+    ) -> BrokerResult<PublishOutcome> {
+        self.publish_with(Arc::new(admission), namespace, stream, event)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_with(
+        &self,
+        admission: Arc<Admission>,
         namespace: &str,
         stream: &str,
         mut event: CloudEventEnvelope,
@@ -894,6 +917,7 @@ impl Broker {
         self.ready_leader().await?;
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
+        let epoch = self.meta.stream_epoch();
         let meta = self
             .meta
             .get_stream(&id)?
@@ -938,33 +962,36 @@ impl Broker {
         }
 
         let current_ns = now_ns();
-        let record = envelope_to_log_record(&event);
+        let event_time_ns = event.time_ns;
+        let deliver_at_ns = event.deliver_at_ns;
+        let partition_key = event.partition_key.clone();
+        let record = into_log_record(event);
 
-        if self.raft().is_some() && event.deliver_at_ns > current_ns {
+        if self.raft().is_some() && deliver_at_ns > current_ns {
             return Err(BrokerError::InvalidArgument(
                 "delayed quorum writes are unsupported".into(),
             ));
         }
         // Delayed / scheduled delivery path.
-        if event.deliver_at_ns > current_ns {
+        if deliver_at_ns > current_ns {
             let delayed = DelayedRecord {
                 id: message_id.clone(),
                 namespace: ns,
                 stream: stream.to_owned(),
-                deliver_at_ns: event.deliver_at_ns,
+                deliver_at_ns,
                 key: record.key.to_vec(),
                 headers: record.headers.to_vec(),
                 payload: record.payload.to_vec(),
                 timestamp_ns: record.timestamp_ns,
                 ttl_ms: record.ttl_ms,
             };
-            let partition = self.select_partition(&event.partition_key, meta.config.partitions);
+            let partition = self.select_partition(&partition_key, meta.config.partitions);
             self.meta.schedule(
                 &delayed,
                 Some(&chaski_log::IdempotencyRecord {
                     partition,
                     sequence: 0,
-                    timestamp_ns: event.time_ns,
+                    timestamp_ns: event_time_ns,
                     payload_sha256,
                 }),
             )?;
@@ -972,12 +999,12 @@ impl Broker {
                 message_id,
                 partition,
                 sequence: 0,
-                timestamp_ns: event.time_ns,
+                timestamp_ns: event_time_ns,
                 deduplicated: false,
             });
         }
 
-        let partition = self.select_partition(&event.partition_key, meta.config.partitions);
+        let partition = self.select_partition(&partition_key, meta.config.partitions);
         if self.raft().is_some() {
             // A quorum round can take seconds. Holding the bucket would queue unrelated
             // events behind it. Apply decides repetitions from the log, so the lock is not needed.
@@ -1001,11 +1028,20 @@ impl Broker {
             let bytes = record.key.len() + record.headers.len() + record.payload.len();
             let room = self.started.room(bytes).await;
             let broker = self.shared()?;
-            let message_id = message_id.clone();
+            let target = batch::Target::new(&meta, epoch, admission);
+            let mut stored = vec![(
+                message_id.clone(),
+                chaski_log::IdempotencyRecord {
+                    partition,
+                    sequence: 0,
+                    timestamp_ns: event_time_ns,
+                    payload_sha256,
+                },
+            )];
             let receipt = finish(async move {
-                let _held = (admission, guard, room);
+                let _held = (guard, room);
                 broker
-                    .append_new(&id, &meta, partition, record, &message_id, payload_sha256)
+                    .append_new(&target, partition, vec![record], &mut stored)
                     .await
             })
             .await?;
@@ -1089,49 +1125,17 @@ impl Broker {
             .map_err(|_| BrokerError::InvalidArgument("segment lanes already configured".into()))
     }
 
-    /// Appends a new event, stores its receipt and wakes subscribers. Run it with [`finish`] and
-    /// hold the lock of the event ID meanwhile, or a repeated publication is stored twice.
-    async fn append_new(
-        &self,
-        id: &StreamId,
-        meta: &StreamMetadata,
-        partition: u32,
-        record: chaski_log::LogRecord,
-        message_id: &str,
-        payload_sha256: String,
-    ) -> BrokerResult<chaski_log::AppendReceipt> {
-        let receipt = self
-            .append_publish(id, partition, meta.config.fsync_policy, record)
-            .await?;
-        self.commits
-            .publish_for(
-                id,
-                message_id,
-                &chaski_log::IdempotencyRecord {
-                    partition,
-                    sequence: receipt.first_sequence,
-                    timestamp_ns: receipt.timestamp_ns,
-                    payload_sha256,
-                },
-                // A standalone log can rebuild the receipt, so only the event needs a sync.
-                Some(&meta.stream_id),
-            )
-            .await?;
-        self.notify_stream(id).await;
-        Ok(receipt)
-    }
-
-    async fn append_publish(
+    async fn append_records(
         &self,
         id: &StreamId,
         partition: u32,
         policy: chaski_log::FsyncPolicy,
-        record: chaski_log::LogRecord,
+        records: Vec<chaski_log::LogRecord>,
     ) -> BrokerResult<chaski_log::AppendReceipt> {
         if matches!(policy, chaski_log::FsyncPolicy::Always)
             && let Some(writers) = self.writers.get()
         {
-            return Ok(writers.append(id, partition, record).await?);
+            return Ok(writers.append(id, partition, records).await?);
         }
         if let Some(node) = self.raft() {
             Ok(node
@@ -1139,11 +1143,11 @@ impl Broker {
                     id.clone(),
                     partition,
                     chaski_log::FsyncPolicy::Always,
-                    vec![record],
+                    records,
                 )
                 .await?)
         } else {
-            Ok(self.log.append(id, partition, policy, vec![record]).await?)
+            Ok(self.log.append(id, partition, policy, records).await?)
         }
     }
 
@@ -1433,7 +1437,7 @@ impl Broker {
     ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.raft()?;
         // Groups of the same name on other streams have nothing to wait for.
-        let slot = publish_slot(&format!("{id}\0{group}"));
+        let slot = delivery_slot(&format!("{id}\0{group}"));
         Some(self.delivery_locks[slot].lock().await)
     }
 
@@ -2164,13 +2168,7 @@ impl Broker {
 /// SHA-256 of `data` as lowercase hexadecimal digits.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    chaski_log::meta::held::to_hex(&Sha256::digest(data))
 }
 
 impl Broker {

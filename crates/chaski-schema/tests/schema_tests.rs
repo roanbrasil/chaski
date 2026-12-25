@@ -338,3 +338,30 @@ fn producer_cannot_substitute_a_schema_from_another_subject() {
             .is_ok()
     );
 }
+
+#[test]
+fn the_latest_version_follows_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = SchemaRegistry::open(&dir.path().join("schemas.redb")).unwrap();
+    let register = |title: &str| {
+        let schema = format!(r#"{{"type":"object","title":"{title}"}}"#);
+        reg.register(
+            "s-value",
+            SchemaType::Json,
+            &schema,
+            vec![],
+            ContractMetadata::default(),
+        )
+        .unwrap()
+    };
+    assert!(reg.get_latest("s-value").is_err());
+    let first = register("one");
+    assert_eq!(reg.get_latest("s-value").unwrap().id, first.id);
+    let second = register("two");
+    assert_eq!(reg.get_latest("s-value").unwrap().id, second.id);
+    reg.delete_version("s-value", second.version, false)
+        .unwrap();
+    assert_eq!(reg.get_latest("s-value").unwrap().id, first.id);
+    reg.delete_subject("s-value", true).unwrap();
+    assert!(reg.get_latest("s-value").is_err());
+}
