@@ -19,6 +19,14 @@ export interface PublishOptions {
   source?: string;
 }
 
+export interface EventPage {
+  events: Record<string, unknown>[];
+  /** Pass it back as `cursor`. It stays valid after the last page, for events published later. */
+  next_cursor: string;
+  /** A page can be empty and still have more after it, when its events have expired. */
+  has_more: boolean;
+}
+
 export class ChaskiError extends Error {
   constructor(
     public readonly status: number,
@@ -115,18 +123,38 @@ export class ChaskiClient {
     });
   }
 
+  /** Returns one page of at most 500 events. Use `iterEvents` to read a whole stream. */
   readEvents(
     stream: string,
-    opts: { namespace?: string; fromSequence?: number; limit?: number } = {}
-  ): Promise<{ events: Record<string, unknown>[] }> {
+    opts: { namespace?: string; cursor?: string; fromSequence?: number; limit?: number } = {}
+  ): Promise<EventPage> {
     const ns = encodeURIComponent(opts.namespace ?? this.namespace);
     const st = encodeURIComponent(stream);
-    const fromSeq = opts.fromSequence ?? 1;
-    const limit = opts.limit ?? 100;
-    return this.request(
-      "GET",
-      `/v1/namespaces/${ns}/streams/${st}/events?from_sequence=${fromSeq}&limit=${limit}`
-    );
+    const query = new URLSearchParams({ limit: String(opts.limit ?? 100) });
+    if (opts.cursor !== undefined) query.set("cursor", opts.cursor);
+    if (opts.fromSequence !== undefined) query.set("from_sequence", String(opts.fromSequence));
+    return this.request("GET", `/v1/namespaces/${ns}/streams/${st}/events?${query}`);
+  }
+
+  /** Yields every stored event of a stream once. Each page is sorted by time. */
+  async *iterEvents(
+    stream: string,
+    opts: { namespace?: string; cursor?: string; pageSize?: number } = {}
+  ): AsyncGenerator<Record<string, unknown>> {
+    let cursor = opts.cursor;
+    for (;;) {
+      const page = await this.readEvents(stream, {
+        namespace: opts.namespace,
+        cursor,
+        limit: opts.pageSize ?? 500,
+      });
+      if (page.next_cursor === undefined) {
+        throw new Error("this broker is too old to page through events; upgrade it");
+      }
+      yield* page.events;
+      if (!page.has_more) return;
+      cursor = page.next_cursor;
+    }
   }
 
   aiChat(

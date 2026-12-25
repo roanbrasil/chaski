@@ -63,7 +63,7 @@ pub use reflection::{
     REPAIR_ATTEMPT_HEADER, REPAIR_EXHAUSTED_EVENT_TYPE, REPAIR_REQUESTED_EVENT_TYPE,
     ReflectionGuard, ReflectionOutcome, ReflectionPolicy,
 };
-pub use scan::{EventScan, StoredEvents};
+pub use scan::{EventPage, EventScan, Positions, StoredEvents, format_positions, parse_positions};
 pub use scheduler::{
     CreateScheduleRequest, EventScheduler, FireResult, MIN_INTERVAL_MS, ScheduleRecord,
     TIMERS_AUDIT_STREAM, parse_schedule_expr,

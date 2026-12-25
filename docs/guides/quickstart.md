@@ -75,6 +75,35 @@ Built-in endpoints immediately available:
 
 ---
 
+### Read a whole stream
+
+One request returns at most 500 events. To read on, follow the cursor. The SDKs do it for you:
+
+=== "Python SDK"
+
+    ```python
+    for event in client.iter_events("orders"):
+        print(event["id"])
+    ```
+
+=== "TypeScript SDK"
+
+    ```ts
+    for await (const event of client.iterEvents("orders")) {
+      console.log(event.id);
+    }
+    ```
+
+=== "curl"
+
+    ```bash
+    curl "http://127.0.0.1:8080/v1/namespaces/default/streams/orders/events?limit=500"
+    # {"events":[...],"next_cursor":"0:12,1:5","has_more":true}
+    curl "http://127.0.0.1:8080/v1/namespaces/default/streams/orders/events?limit=500&cursor=0:12,1:5"
+    ```
+
+Go on while `has_more` is true, even after an empty page: its events may have expired. After the last page, the same cursor returns the events published later. Do not compute `from_sequence` from a page. Sequences count within each partition, so events would be missed or repeated.
+
 ## 3. Native MCP & A2A Discovery
 
 Chaski exposes **25 native MCP tools** over stateless Streamable HTTP (`/mcp`) and an **A2A v1.0 Agent Card** (`/.well-known/agent-card.json`):

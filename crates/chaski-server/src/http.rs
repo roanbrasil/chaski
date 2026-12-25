@@ -18,9 +18,10 @@ use chaski_auth::{
     extract_pii_fields_from_json_schema,
 };
 use chaski_core::{
-    Broker, BrokerError, CoalescingWindowEngine, EventPipeEngine, MessageSplitterEngine,
-    REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
-    normalize_namespace, query_stream,
+    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, EventPipeEngine,
+    MessageSplitterEngine, REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery,
+    SubscriptionOptions, WireTapEngine, format_positions, normalize_namespace, parse_positions,
+    query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -715,16 +716,14 @@ fn query_to_opts(ns: String, stream: String, q: SubscribeQuery) -> SubscriptionO
 
 #[derive(Debug, Deserialize)]
 struct ListEventsQuery {
-    #[serde(default = "default_from_seq")]
-    from_sequence: u64,
+    /// First sequence of every partition. `cursor` replaces it from the second page on.
+    from_sequence: Option<u64>,
+    /// `next_cursor` of the last page.
+    cursor: Option<String>,
     #[serde(default = "default_limit")]
     limit: usize,
     #[serde(default)]
     decrypt_pii: bool,
-}
-
-const fn default_from_seq() -> u64 {
-    1
 }
 
 const fn default_limit() -> usize {
@@ -745,12 +744,10 @@ async fn list_events(
     if q.decrypt_pii && !caller.may_decrypt() {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let deliveries = state
-        .broker
-        .read_events(&ns, &stream, q.from_sequence, q.limit)
+    let page = read_page(&state.broker, &ns, &stream, &q)
         .await
         .map_err(|err| HttpError(err).into_response())?;
-    let mut events: Vec<serde_json::Value> = deliveries.iter().map(delivery_to_json).collect();
+    let mut events: Vec<serde_json::Value> = page.events.iter().map(delivery_to_json).collect();
     if q.decrypt_pii {
         let privacy = state.security.privacy();
         for ev in &mut events {
@@ -759,7 +756,35 @@ async fn list_events(
             }
         }
     }
-    Ok(Json(serde_json::json!({ "events": events })))
+    Ok(Json(serde_json::json!({
+        "events": events,
+        "next_cursor": format_positions(&page.next),
+        "has_more": page.has_more,
+    })))
+}
+
+async fn read_page(
+    broker: &Broker,
+    ns: &str,
+    stream: &str,
+    q: &ListEventsQuery,
+) -> BrokerResult<EventPage> {
+    let Some(cursor) = &q.cursor else {
+        let from = q.from_sequence.unwrap_or(1);
+        return broker.read_event_page(ns, stream, |_| from, q.limit).await;
+    };
+    if q.from_sequence.is_some() {
+        return Err(BrokerError::InvalidArgument(
+            "send cursor or from_sequence, not both".into(),
+        ));
+    }
+    let partitions = broker.stream_metadata(ns, stream)?.config.partitions;
+    let start = parse_positions(cursor, partitions)
+        .map_err(|why| BrokerError::InvalidArgument(format!("invalid cursor: {why}")))?;
+    // A partition that the cursor does not name was added after it.
+    broker
+        .read_event_page(ns, stream, |p| start.get(&p).copied().unwrap_or(1), q.limit)
+        .await
 }
 
 fn delivery_to_json(d: &Delivery) -> serde_json::Value {

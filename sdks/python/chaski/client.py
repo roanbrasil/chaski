@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -231,6 +232,7 @@ class ChaskiClient:
         from_sequence: int = 1,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
+        """Return one page of at most 500 events. Use ``iter_events`` to read a whole stream."""
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
         res = self._request(
@@ -238,6 +240,48 @@ class ChaskiClient:
             f"/v1/namespaces/{ns}/streams/{st}/events?from_sequence={from_sequence}&limit={limit}",
         )
         return res.get("events", [])
+
+    def read_event_page(
+        self,
+        stream: str,
+        *,
+        namespace: str | None = None,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Return ``events``, ``next_cursor`` and ``has_more``.
+
+        Pass ``next_cursor`` back as ``cursor`` for the next page. It stays valid after the last
+        page, for the events published later.
+        """
+        ns = urllib.parse.quote(namespace or self.namespace, safe="")
+        st = urllib.parse.quote(stream, safe="")
+        query: dict[str, Any] = {"limit": limit}
+        if cursor is not None:
+            query["cursor"] = cursor
+        page = self._request(
+            "GET",
+            f"/v1/namespaces/{ns}/streams/{st}/events?{urllib.parse.urlencode(query)}",
+        )
+        if "next_cursor" not in page:
+            raise RuntimeError("this broker is too old to page through events; upgrade it")
+        return page
+
+    def iter_events(
+        self,
+        stream: str,
+        *,
+        namespace: str | None = None,
+        cursor: str | None = None,
+        page_size: int = 500,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield every stored event of a stream once. Each page is sorted by time."""
+        while True:
+            page = self.read_event_page(stream, namespace=namespace, cursor=cursor, limit=page_size)
+            yield from page["events"]
+            if not page["has_more"]:
+                return
+            cursor = page["next_cursor"]
 
     # --- Schema Registry ---
 

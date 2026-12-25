@@ -1237,6 +1237,7 @@ async fn openapi_spec() -> Json<Value> {
         "responses": {"200":{"description":"Available"}, "503":{"description":"Storage unavailable or probe timed out"}}
     }}));
     if let Some(route) = paths.get_mut("/v1/namespaces/{ns}/streams/{stream}/events") {
+        describe_event_pages(&mut route["get"]);
         route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Retry with backoff and the same event ID."});
     }
     if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/deliver") {
@@ -1281,6 +1282,35 @@ async fn openapi_spec() -> Json<Value> {
         }}},
         "paths": Value::Object(paths)
     }))
+}
+
+fn describe_event_pages(op: &mut Value) {
+    op["description"] = json!(
+        "Returns one page, sorted by time. To read on, send next_cursor back unchanged as cursor while has_more is true. A page can be empty and still have more after it, when its events have expired. When has_more is false, the same cursor returns the events published later. Do not compute from_sequence from a page: sequences count within each partition, so events would be missed or repeated."
+    );
+    if let Some(parameters) = op["parameters"].as_array_mut() {
+        parameters.extend([
+            json!({"name":"cursor","in":"query","required":false,"schema":{"type":"string"},"example":"0:12,1:5",
+                "description":"next_cursor of the last page. Cannot be sent with from_sequence."}),
+            json!({"name":"from_sequence","in":"query","required":false,"schema":{"type":"integer","minimum":1,"default":1},
+                "description":"First sequence to read in every partition"}),
+            json!({"name":"limit","in":"query","required":false,"schema":{"type":"integer","minimum":1,"maximum":500,"default":100}}),
+            json!({"name":"decrypt_pii","in":"query","required":false,"schema":{"type":"boolean","default":false},
+                "description":"Needs a credential that may decrypt"}),
+        ]);
+    }
+    op["responses"]["200"]["content"] = json!({"application/json":{"schema":{
+        "type":"object",
+        "required":["events","next_cursor","has_more"],
+        "properties":{
+            "events":{"type":"array","items":{"type":"object"}},
+            "next_cursor":{"type":"string"},
+            "has_more":{"type":"boolean"}
+        }
+    }}});
+    op["responses"]["400"] =
+        json!({"description":"The cursor does not fit the stream, or came with from_sequence"});
+    op["responses"]["404"] = json!({"description":"Stream missing"});
 }
 
 /// Marks the operations that take no bearer credential and documents the refusals of the others.
