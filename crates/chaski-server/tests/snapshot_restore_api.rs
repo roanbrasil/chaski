@@ -101,3 +101,71 @@ async fn stream_snapshot_and_idempotent_restore_roundtrip() {
     let _ = tx.send(());
     srv.handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_large_stream_comes_back_whole() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        data_dir: dir.path().to_path_buf(),
+        grpc_addr: "127.0.0.1:0".parse().unwrap(),
+        http_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    let (_stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = spawn_server(cfg, async move {
+        let _ = rx.await;
+    })
+    .await
+    .unwrap();
+    let streams = format!("http://{}/admin/v1/streams", srv.http_addr);
+    let client = reqwest::Client::new();
+
+    // About 3 MiB, more than the 2 MiB that axum accepts by default.
+    let lines: Vec<String> = (0..1_500)
+        .map(|i| {
+            let payload = serde_json::json!({ "i": i, "text": "é".repeat(1_000) });
+            let line =
+                serde_json::json!({ "id": format!("e{i}"), "type": "t", "payload": payload });
+            format!("{line}\r\n")
+        })
+        .collect();
+    let mut lines = lines.concat();
+    lines.push_str("not json\n\n{\"id\":\"last\",\"type\":\"t\",\"payload\":1}");
+    let restore = |name: &str, body: String| {
+        let request = client.post(format!("{streams}/default/{name}/restore"));
+        async move {
+            let answer = request.body(body).send().await.unwrap();
+            assert_eq!(answer.status(), 200);
+            answer.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let first = restore("big", lines).await;
+    assert_eq!(
+        (&first["restored"], &first["failed"]),
+        (&1_501.into(), &1.into())
+    );
+
+    let export = |query: &str| {
+        let request = client.get(format!("{streams}/default/big/snapshot{query}"));
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+    let whole = export("").await;
+    assert_eq!(whole.lines().count(), 1_501);
+    assert_eq!(export("?limit=700").await.lines().count(), 700);
+    assert_eq!(export("?from_sequence=1501").await.lines().count(), 1);
+    let copy = restore("copy", whole).await;
+    assert_eq!(
+        (&copy["restored"], &copy["failed"]),
+        (&1_501.into(), &0.into())
+    );
+
+    let audit = format!("http://{}/admin/v1/audit/export?stream=big", srv.http_addr);
+    let audit = client
+        .get(audit)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(audit.lines().count(), 1_501);
+}

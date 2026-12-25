@@ -90,8 +90,8 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let diff_ok = diff_event_traces(&base, &shadow);
     println!(
-        "2. Replayed {replayed} events -> identical={} matched={}",
-        diff_ok.identical, diff_ok.matched_count
+        "2. Replayed {} events -> identical={} matched={}",
+        replayed.replayed, diff_ok.identical, diff_ok.matched_count
     );
 
     broker
