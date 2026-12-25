@@ -1166,8 +1166,9 @@ impl Broker {
     /// Reads up to `limit` historical events from `(namespace, stream)` starting at `from_sequence`
     /// across all partitions, sorted by `(timestamp_ns, sequence)`.
     ///
-    /// Returns at most 500 events and does not say if there are more. Use [`Broker::scan_events`]
-    /// to read a whole stream.
+    /// Returns at most 500 events and does not say if there are more. Use
+    /// [`Broker::read_event_page`] to go on from page to page, or [`Broker::scan_events`] to read
+    /// a whole stream.
     ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
@@ -1178,62 +1179,10 @@ impl Broker {
         from_sequence: u64,
         limit: usize,
     ) -> BrokerResult<Vec<Delivery>> {
-        let ns = normalize_namespace(namespace);
-        let id = StreamId::new(&ns, stream);
-        let meta = self
-            .meta
-            .get_stream(&id)?
-            .ok_or_else(|| BrokerError::StreamNotFound {
-                namespace: ns.clone(),
-                name: stream.to_owned(),
-            })?;
-
-        let cap = limit.clamp(1, 500);
-        let current_ns = now_ns();
-        let mut out = Vec::new();
-
-        for p in 0..meta.config.partitions {
-            let records = self
-                .log
-                .read(&id, p, from_sequence.max(1), cap, MAX_READ_BYTES)
-                .await?;
-            for rec in records {
-                if rec.is_expired(current_ns) {
-                    continue;
-                }
-                if let Ok(env) = stored_record_to_envelope(&rec) {
-                    out.push(Delivery {
-                        delivery_id: format!("hist-{p}-{}", rec.sequence),
-                        namespace: ns.clone(),
-                        stream: stream.to_owned(),
-                        partition: p,
-                        sequence: rec.sequence,
-                        delivery_attempt: 1,
-                        event: Some(env),
-                    });
-                }
-            }
-            // Trim after each partition: a stream can have thousands of them.
-            out.sort_by_key(|d| {
-                (
-                    d.event.as_ref().map_or(0, |e| e.time_ns),
-                    d.partition,
-                    d.sequence,
-                )
-            });
-            let mut bytes = 0;
-            let fits = out
-                .iter()
-                .take(cap)
-                .take_while(|d| {
-                    let within = bytes < MAX_READ_BYTES;
-                    bytes += d.event.as_ref().map_or(0, |e| e.payload.len());
-                    within
-                })
-                .count();
-            out.truncate(fits);
-        }
-        Ok(out)
+        let page = self
+            .read_event_page(namespace, stream, |_| from_sequence, limit)
+            .await?;
+        Ok(page.events)
     }
 
     // --- Subscribe (Ephemeral & Durable Consumer Groups) ---
