@@ -526,8 +526,8 @@ impl PartitionLog {
                 continue;
             }
 
-            let start_offset = seg.start_offset(from_sequence);
             let mut file = File::open(&seg.seg_path)?;
+            let start_offset = seg.start_offset(&mut file, from_sequence);
             file.seek(SeekFrom::Start(start_offset))?;
 
             let mut offset = start_offset;
@@ -577,8 +577,8 @@ impl PartitionLog {
                 continue;
             }
 
-            let start_offset = seg.start_offset_by_time(from_timestamp_ns);
             let mut file = File::open(&seg.seg_path)?;
+            let start_offset = seg.start_offset_by_time(&mut file, from_timestamp_ns);
             file.seek(SeekFrom::Start(start_offset))?;
 
             let mut offset = start_offset;

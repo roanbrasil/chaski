@@ -175,7 +175,8 @@ one per partition. The index of a closed segment stays in its `.idx` and `.tix`
 files and is read when a consumer or a query needs it. Startup writes these
 files again from the events. If one is damaged or missing while the broker
 runs, reads of that segment start at its first event, which is slower, and the
-broker logs a warning. The next start repairs the file.
+broker logs a warning. The next start repairs the file. If the disk is full when
+a segment closes, its index stays in memory until the next start.
 
 Up to 0.10.2 the index of all retained data stayed in memory, about 6 to 8 GiB
 per TiB.

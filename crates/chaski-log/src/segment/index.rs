@@ -155,6 +155,20 @@ fn search_offsets(
     Ok(lookup_offset(&chunk, target_sequence))
 }
 
+/// Checks that the record an entry names is where it says, and not after `target`.
+fn confirm(file: &mut File, entry: OffsetIndexEntry, target: u64) -> LogResult<()> {
+    let mut frame = [0; 8 + RECORD_META_LEN];
+    file.seek(SeekFrom::Start(entry.offset))?;
+    file.read_exact(&mut frame)?;
+    let stored = read_u64_le(&frame[SEQUENCE_AT..SEQUENCE_AT + 8])?;
+    if stored == entry.sequence && stored <= target {
+        return Ok(());
+    }
+    Err(LogError::Corruption(
+        "offset index does not match its segment".to_owned(),
+    ))
+}
+
 impl Segment {
     /// Moves the index of a closed segment out of memory, if its files are complete or can be
     /// written again.
@@ -178,14 +192,18 @@ impl Segment {
         };
     }
 
-    /// Where to start reading for `sequence`. No later record comes before this place.
-    pub(super) fn start_offset(&self, sequence: u64) -> u64 {
+    /// Where to start reading `file`, this segment, for `sequence`. Everything before this place
+    /// is earlier.
+    pub(super) fn start_offset(&self, file: &mut File, sequence: u64) -> u64 {
+        if self.first_sequence.is_none_or(|first| first >= sequence) {
+            return SEGMENT_HEADER_LEN as u64;
+        }
         let found = match &self.index {
             Index::Memory { offsets, .. } => lookup_offset(offsets, sequence),
             Index::Disk { entries, .. } => search_offsets(&self.idx_path, *entries, sequence)
                 .and_then(|found| {
                     if let Some(entry) = found {
-                        self.confirm(entry, sequence)?;
+                        confirm(file, entry, sequence)?;
                     }
                     Ok(found)
                 })
@@ -198,7 +216,10 @@ impl Segment {
     }
 
     /// Where to start reading for records from `timestamp_ns` on.
-    pub(super) fn start_offset_by_time(&self, timestamp_ns: i64) -> u64 {
+    pub(super) fn start_offset_by_time(&self, file: &mut File, timestamp_ns: i64) -> u64 {
+        if self.min_timestamp_ns >= timestamp_ns {
+            return SEGMENT_HEADER_LEN as u64;
+        }
         let sequence = match &self.index {
             Index::Memory { times, .. } => lookup_sequence_by_time(times, timestamp_ns),
             Index::Disk {
@@ -211,22 +232,7 @@ impl Segment {
                 }
             },
         };
-        self.start_offset(sequence)
-    }
-
-    /// Checks that the record an entry names is where it says, and not after `target`.
-    fn confirm(&self, entry: OffsetIndexEntry, target: u64) -> LogResult<()> {
-        let mut frame = [0; 8 + RECORD_META_LEN];
-        let mut file = File::open(&self.seg_path)?;
-        file.seek(SeekFrom::Start(entry.offset))?;
-        file.read_exact(&mut frame)?;
-        let stored = read_u64_le(&frame[SEQUENCE_AT..SEQUENCE_AT + 8])?;
-        if stored == entry.sequence && stored <= target {
-            return Ok(());
-        }
-        Err(LogError::Corruption(
-            "offset index does not match its segment".to_owned(),
-        ))
+        self.start_offset(file, sequence)
     }
 
     /// The times cannot be checked against one record, so the whole file is.
@@ -254,7 +260,7 @@ impl Segment {
         {
             warn!(
                 path = %self.idx_path.display(), %err,
-                "segment index is unusable; reads scan the segment until the next start"
+                "segment index could not be used; such reads scan the segment"
             );
         }
     }

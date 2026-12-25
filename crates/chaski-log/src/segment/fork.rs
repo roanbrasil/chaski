@@ -70,7 +70,7 @@ impl PartitionLog {
         let mut file = File::open(&last.seg_path)?;
         let (mut len, mut end_sequence) = (last.size_bytes, last.last_sequence);
         if last.last_sequence > end {
-            len = last.start_offset(end);
+            len = last.start_offset(&mut file, end);
             end_sequence = 0;
             file.seek(SeekFrom::Start(len))?;
             while let Some((record, size)) = read_next_record(&mut file)? {
