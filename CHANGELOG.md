@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Schedules accept any five-field cron expression, such as `0 9 * * MON`, through the `croner` crate. Times are in UTC. `*/5 * * * *`, `@hourly` and `@daily` now fire at calendar times (12:00, 12:05) instead of a fixed distance after the schedule was created. Use `@every 5m` for the old behaviour. Saved schedules follow the new rule from their next firing. When a request has both `interval_ms` and `cron`, the interval still wins and the expression is no longer saved.
 
 ### Fixed
+- Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
 
 ## [0.10.3] - 2026-12-25 (Pre-GA)
@@ -35,7 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **DLQ inspection and redrive** apply the group and sequence filters to the whole DLQ.
 - A snapshot restore accepts files over 2 MiB.
 - MCP `events/poll` and webhook triggers could skip events in streams with several partitions, or when event times were out of order, and stopped for good at a page of expired events. **In a stream with several partitions, `nextCursor` is now text**, such as `"0:12,1:5"`. Send it back unchanged. A number other than 1 is refused there. Streams with one partition keep their numbers. Each event has its `partition`.
-- Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - An A2A task status carries its time in `timestamp`, as RFC 3339 text, the way A2A 1.0 defines it. Earlier versions sent `timestampNs`, which clients that check the format refuse. Chaski still reads that field from other brokers. **Clients that read `timestampNs` must switch to `timestamp`.**
 - The guides state the right number of MCP tools, 25, and no longer promise an A2A gRPC binding.
 - The runtime guide states how much memory the log index needs for retained data, about 6 to 8 GiB per TiB.
