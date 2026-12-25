@@ -3,7 +3,7 @@
 
 services:
   chaski-1:
-    image: ghcr.io/roanbrasil/chaski:v0.10.3
+    image: ghcr.io/roanbrasil/chaski:v0.10.4
     build:
       context: ..
       dockerfile: Dockerfile
@@ -27,7 +27,7 @@ services:
     restart: unless-stopped
 
   chaski-2:
-    image: ghcr.io/roanbrasil/chaski:v0.10.3
+    image: ghcr.io/roanbrasil/chaski:v0.10.4
     build:
       context: ..
       dockerfile: Dockerfile
@@ -51,7 +51,7 @@ services:
     restart: unless-stopped
 
   chaski-3:
-    image: ghcr.io/roanbrasil/chaski:v0.10.3
+    image: ghcr.io/roanbrasil/chaski:v0.10.4
     build:
       context: ..
       dockerfile: Dockerfile
