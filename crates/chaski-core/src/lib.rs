@@ -26,6 +26,7 @@ pub mod pressure;
 pub mod query;
 mod receipts;
 pub mod reflection;
+pub mod runner;
 mod scan;
 pub mod scheduler;
 pub mod volumes;
@@ -58,7 +59,7 @@ pub use observability::{
     diff_event_traces, inspect_dlq, redrive_dlq, replay_stream,
 };
 pub use otlp::{causation_graph_to_otlp_json, event_ndjson};
-pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule, PipeForwardOutcome};
+pub use pipes::{CreatePipeRequest, EventPipeEngine, EventPipeRule};
 pub use query::{
     FieldFilter, FilterOp, QueriedEvent, StreamQuery, StreamQueryResponse, eval_field_filter,
     query_stream,

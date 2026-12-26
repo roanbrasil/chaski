@@ -9,6 +9,29 @@ Chaski implements both classic **Enterprise Integration Patterns (EIP)** and **A
 - **Priority Channel with Anti-Starvation Aging** (`POST /v1/priority/{queue}/enqueue` & `/dequeue`): orders tasks by `priority` (`1..=10`) while dynamically boosting waiting low-priority tasks (`aging_interval_secs`) so normal traffic is never starved during urgent spikes.
 - **Event Pipes, Coalescing Windows & Scatter-Gather**: declarative stream transforms, debouncing/micro-batching windows, and fan-in barriers.
 
+### Event pipes
+
+A pipe copies the matching events of one stream to another. This one keeps large orders apart:
+
+```python
+client.create_pipe(
+    "orders", "orders.large",
+    pipe_id="large-orders",
+    event_type_filter="order.*",
+    filters=[{"path": "amount", "op": "gt", "value": 500}],
+)
+```
+
+- A pipe reads the log of its source stream. It sees every event, published over HTTP, gRPC, MCP or by a schedule, and works after the producer has its answer.
+- It starts with the events stored after its creation. If the source stream does not exist yet, it starts at the first event.
+- The consumer group `pipe:<id>` keeps its position. After a restart the pipe goes on there, and `GET /admin/v1/streams/{namespace}/{stream}/consumers` shows how far behind it is.
+- Copies have the ID `pipe:<pipe id>:<event id>`. The broker stores a repeated copy once.
+- If a copy cannot be stored now, the pipe tries again with pauses of up to 30 seconds. The later events of that partition wait, so the order stays. `last_error` in the list of pipes shows the reason.
+- If the target can never accept a copy, for example because of its schema, the event goes to `<source stream>.dlq` with the group `pipe:<id>`. `rejected_count` counts these events.
+- If retention removes events before the pipe reads them, `missed_count` counts them. Keep events longer than the longest stop that you expect. It also counts events that cannot be read.
+- A pipe that copies everything slows down publishing to a very busy stream. It can also fall behind there and catch up later. Make sure that retention keeps the events until then.
+- After you delete a pipe, its consumer group stays in the list of consumers.
+
 ---
 
 ## Agentic Orchestration & Reliability

@@ -84,7 +84,7 @@ flowchart LR
 flowchart LR
     Stream["Source Stream (e.g. kb.updates / orders)"] --> Sink1["chaski_db_sink\nAuto-Index + Chunking"]
     Stream --> Enrich["graph_rag_enricher\nStream-Graph Join"]
-    Stream --> Lake["lakehouse_sink\nMicro-Batch Buffer"]
+    Stream --> Lake["lakehouse_sink\nMicro-Batches"]
 
     Sink1 --> ChaskiDB["ChaskiDB"]
     ChaskiDB -.->|Live Context| Enrich

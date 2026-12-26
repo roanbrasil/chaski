@@ -287,7 +287,7 @@ export function DagsPromptsConnectV8View() {
             <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 8px", background: "#090d16", borderRadius: 6, fontSize: 12 }}>
               <div>
                 <strong>{c.id}</strong> ({c.config.kind}) · {c.source_stream} · processed={c.processed_events}
-                {c.config.kind === "lakehouse_sink" ? ` · buffered=${c.buffered_events}` : ""}
+                {c.config.kind === "lakehouse_sink" ? ` · waiting=${c.buffered_events}` : ""}
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 {c.config.kind === "lakehouse_sink" && (

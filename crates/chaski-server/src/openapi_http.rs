@@ -707,7 +707,7 @@ async fn openapi_spec() -> Json<Value> {
             "/admin/v1/connectors/{id}/flush",
             "post",
             "Chaski Connect",
-            "Force-flush a lakehouse sink micro-batch and write Iceberg/Lance metadata manifest",
+            "Write the waiting events of a lakehouse sink now, with an Iceberg/Lance metadata manifest",
             "200",
         ),
         (

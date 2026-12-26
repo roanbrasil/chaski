@@ -18,10 +18,9 @@ use chaski_auth::{
     extract_pii_fields_from_json_schema,
 };
 use chaski_core::{
-    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, EventPipeEngine,
-    MessageSplitterEngine, REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery,
-    SubscriptionOptions, WireTapEngine, format_positions, normalize_namespace, parse_positions,
-    query_stream,
+    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, MessageSplitterEngine,
+    REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
+    format_positions, normalize_namespace, parse_positions, query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -31,7 +30,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::boundary::{Caller, auth_error_response};
 type RequestCaller = Option<axum::Extension<Caller>>;
-use crate::connect_http::ConnectorEngine;
 use crate::webhooks_http::OutboundWebhookEngine;
 
 #[derive(Clone)]
@@ -45,11 +43,9 @@ struct AppState {
 
 #[derive(Clone)]
 struct Extensions {
-    pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
-    connectors: Arc<ConnectorEngine>,
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
 }
@@ -60,11 +56,9 @@ pub fn build_router(
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
     security: Arc<SecurityManager>,
-    pipes: Arc<EventPipeEngine>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
     webhooks: Arc<OutboundWebhookEngine>,
-    connectors: Arc<ConnectorEngine>,
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
 ) -> Router {
@@ -73,11 +67,9 @@ pub fn build_router(
         schema_registry,
         security,
         extensions: Some(Extensions {
-            pipes,
             windows,
             reflection,
             webhooks,
-            connectors,
             wiretaps,
             splitters,
         }),
@@ -620,10 +612,8 @@ async fn publish_event(
         let _extensions = crate::publish_timing::EXTENSIONS.start();
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
-        let _ = ext.pipes.route_event(&ns, &stream, &routed_env).await;
         let _ = ext.windows.ingest_event(&ns, &stream, &routed_env).await;
         ext.webhooks.dispatch_event(&ns, &stream, &routed_env).await;
-        ext.connectors.on_event(&ns, &stream, &routed_env).await;
         ext.wiretaps.tap_event(&ns, &stream, &routed_env).await;
         ext.splitters.split_event(&ns, &stream, &routed_env).await;
     }

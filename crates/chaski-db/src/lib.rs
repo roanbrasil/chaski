@@ -1110,7 +1110,8 @@ impl ChaskiDb {
             .await?;
 
             self.upsert_edge(UpsertEdgeRequest {
-                id: String::new(),
+                // Fixed IDs, so that ingesting the document again replaces its edges.
+                id: format!("{cid}/part-of"),
                 namespace: ns.clone(),
                 from_id: cid.clone(),
                 to_id: doc_id.clone(),
@@ -1125,7 +1126,7 @@ impl ChaskiDb {
 
             if let Some(prev) = prev_chunk_id {
                 self.upsert_edge(UpsertEdgeRequest {
-                    id: String::new(),
+                    id: format!("{prev}/next"),
                     namespace: ns.clone(),
                     from_id: prev,
                     to_id: cid.clone(),

@@ -117,7 +117,7 @@ pub struct SubscriptionOptions {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LiveEvent;
+pub(crate) struct LiveEvent;
 
 /// Result of broker-side schema validation on publish.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1217,7 +1217,7 @@ impl Broker {
         }
     }
 
-    async fn get_notifier(&self, id: &StreamId) -> broadcast::Sender<LiveEvent> {
+    pub(crate) async fn get_notifier(&self, id: &StreamId) -> broadcast::Sender<LiveEvent> {
         {
             let map = self.notifiers.read().await;
             if let Some(tx) = map.get(id) {
@@ -1859,7 +1859,7 @@ impl Broker {
         })
     }
 
-    async fn send_to_dlq(
+    pub(crate) async fn send_to_dlq(
         &self,
         source_stream: &StreamId,
         group: &str,

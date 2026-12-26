@@ -75,9 +75,20 @@ flowchart LR
 
 1. **`chaski_db_sink` (Streaming RAG)**: automatically indexes incoming stream events into `ChaskiDB` nodes (with optional document chunking and parent edge linking).
 2. **`graph_rag_enricher` (Stream-Graph Join)**: enriches incoming events with live `ChaskiDB` GraphRAG context and publishes the enriched event to a target stream.
-3. **`lakehouse_sink` (Apache Iceberg v2 / Lance / NDJSON)**: buffers micro-batches and flushes partitioned data files + Iceberg/Lance metadata manifests under `<data_dir>/lakehouse/<table>/`. File numbers only go up, also after a restart and when a loader takes files away. The `last-batch` file in the table directory keeps the last number. If the table cannot be written, up to 10,000 events wait in memory and later ones are dropped and counted in `error_count`. After a crash during a write, a data file without a manifest can be incomplete.
+3. **`lakehouse_sink` (Apache Iceberg v2 / Lance / NDJSON)**: writes a data file and an Iceberg/Lance metadata manifest under `<data_dir>/lakehouse/<namespace>/<table>/` once `batch_size` events wait. File numbers only go up, also after a restart and when a loader takes files away. The `last-batch` file in the table directory keeps the last number. After a crash during a write, a data file without a manifest can be incomplete.
 
-Connectors see events that are published one at a time over HTTP. Events from other sources, such as gRPC, MCP and schedules, do not reach them yet.
+How connectors work:
+
+- A connector reads the log of its source stream, from the events stored after it was created. It sees every event, published over HTTP, gRPC, MCP or by a schedule, and works after the producer has its answer.
+- The consumer group `connect:<id>` keeps its position. Connectors are saved, and go on there after a restart.
+- `buffered_events` counts the events that the connector has not read yet. They wait in the log, not in memory. `POST /admin/v1/connectors/{id}/flush` writes the waiting events of a `lakehouse_sink` now. If nothing matches, `records_written` is `0` and there is no new file.
+- If the work fails, for example because the disk is full, the connector tries again with pauses of up to 30 seconds. `last_error` shows the reason.
+- An event that can never be worked on goes to `<source stream>.dlq`. `rejected_count` counts these events.
+- If retention removes events before the connector reads them, `missed_count` counts them. Keep events longer than the longest stop that you expect. It also counts events that cannot be read.
+- After you delete a connector, its consumer group stays in the list of consumers.
+- After a crash, some events are read again. Nodes, edges and enriched events are stored once even so. **A `lakehouse_sink` can write the same events into two files. Remove repetitions by `event_id` when you load them.**
+- An event goes through at most 8 pipes and enrichers, so that a loop ends.
+- In a cluster, the leader does the work. Lakehouse files and `ChaskiDB` stay on the disk of the member that was the leader then. When the leader changes during a batch, the same events can be in files on two members.
 
 ```python
 client.create_connector({

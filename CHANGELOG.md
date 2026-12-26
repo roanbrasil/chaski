@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For embedders: `ControlHandler`, `ApplyHook` and `RegistryStore` have an `export` method. Without an implementation, everything works as before except snapshots, which fail.
 
 ### Changed
+- Event pipes read the log of their source stream and keep their position. They now also forward events published over gRPC, MCP and schedules, and lose no event when the broker stops. **The copy is stored after the publication was answered, no longer before.** Pipes from earlier versions start with the events stored after the upgrade. See [event pipes](docs/guides/agentic-patterns.md#event-pipes).
+- Connectors read the log of their source stream, are saved and keep their position. Before, they were forgotten at every restart and saw only events published one at a time over HTTP. **Results are stored after the publication was answered, no longer before.** Events for a `lakehouse_sink` wait in the log instead of in memory, so a stop loses none. After a crash the same events can be in two files; remove repetitions by `event_id`. A flush without events writes no file. Create your connectors once more after the upgrade. See [Chaski Connect](docs/guides/chaskidb.md#chaski-connect-streaming-rag--lakehouse-sinks).
 - Consensus comes from [openraft](https://github.com/databendlabs/openraft) instead of our own implementation. Chaski keeps the log storage, the state machine and the network. Snapshots still cannot be transferred, so nothing is purged from the log on its own unless `RaftTiming::retain_entries` is set.
 - Each cluster member keeps at most the latest 64 MiB of the replicated log in memory, and reads older entries from disk.
 - Webhook signatures, HS256 tokens and Agent Card signatures use the `hmac`, `subtle` and `base64` crates instead of three local implementations. Formats and keys are the same.
@@ -32,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pages of `GET /v1/namespaces/{ns}/streams/{stream}/events` were sorted by event time, so events of one partition could come in another order than in the log. They now follow the log. Partitions are still mixed by time.
 - Publishing no longer waits while a consumer, a pipe or a history request reads events of the same partition from the log.
 - Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
-- `lakehouse_sink` started again at the first batch after a restart and replaced the files of the earlier run. Two connectors with the same table replaced each other's files as well. Batch numbers now only go up, even if a loader takes files away. Events of a batch that cannot be written stay in memory for the next attempt, up to 10,000. There is at most one attempt per second. Events that are still in memory are lost when the broker stops, as before.
+- `lakehouse_sink` started again at the first batch after a restart and replaced the files of the earlier run. Two connectors with the same table replaced each other's files as well. Batch numbers now only go up, even if a loader takes files away.
 
 ## [0.10.4] - 2026-12-26 (Pre-GA)
 
