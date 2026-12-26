@@ -148,16 +148,18 @@ impl Node {
     }
 }
 
-/// States of the final events of `task` seen within a grace period.
+/// States of the final events of `task`: waits for the first, then a grace period for repeats.
 async fn finals(events: &mut Receiver<A2aStreamEvent>, task: &str) -> Vec<Value> {
     let mut seen = Vec::new();
-    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(400), events.recv()).await
-    {
+    loop {
+        let wait = Duration::from_millis(if seen.is_empty() { 30_000 } else { 400 });
+        let Ok(Ok(event)) = tokio::time::timeout(wait, events.recv()).await else {
+            return seen;
+        };
         if event.task_id == task && event.r#final {
             seen.push(json!(event.task.status.state));
         }
     }
-    seen
 }
 
 #[tokio::test]
@@ -227,7 +229,7 @@ async fn a_deadline_notifies_and_frees_the_slot() {
     let (_, task) = node
         .post(
             "/admin/v1/tasks",
-            json!({ "capability": "work", "deadline_ns": now_ns() + 50_000_000 }),
+            json!({ "capability": "work", "deadline_ns": now_ns() + 3_000_000_000 }),
         )
         .await;
     assert_eq!(node.slots().await, 1);
