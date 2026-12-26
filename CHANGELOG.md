@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.4] - 2026-12-25 (Pre-GA)
+## [0.10.4] - 2026-12-26 (Pre-GA)
 
 ### Fixed
 - A client that disconnected during a publication and then repeated it could have the event stored twice, mostly in streams with `sync_on_publish`. The broker now completes what it began. The event keeps its place in `CHASKI_MAX_INFLIGHT_PUBLISH` until then, and at most 64 MiB of events are on their way to the log.
