@@ -3,11 +3,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chaski_gateway_ai::{
-    AiGateway, CallContext, ChatCompletionRequest, ChatMessage, InMemorySemanticCache,
-    MockEchoProvider,
+    AiGateway, CallContext, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    EmbeddingRequest, EmbeddingResponse, GatewayResult, InMemorySemanticCache, LlmProvider,
+    MockEchoProvider, SemanticCache,
 };
 
 fn req(prompt: &str) -> ChatCompletionRequest {
@@ -213,4 +215,151 @@ async fn expired_entries_and_non_user_turns_cannot_hit() {
         .await
         .unwrap();
     assert_eq!(cache.stats().await.entries, 0);
+}
+
+/// Answers only when the test lets it, so that knowledge can change during a call.
+#[derive(Debug, Default)]
+struct SlowProvider {
+    called: tokio::sync::Notify,
+    answer: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for SlowProvider {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn models(&self) -> Vec<String> {
+        vec!["chaski-echo".into()]
+    }
+    async fn chat_completion(
+        &self,
+        req: &ChatCompletionRequest,
+    ) -> GatewayResult<ChatCompletionResponse> {
+        self.called.notify_one();
+        self.answer.notified().await;
+        MockEchoProvider::new("echo", self.models())
+            .chat_completion(req)
+            .await
+    }
+    async fn embeddings(&self, req: &EmbeddingRequest) -> GatewayResult<EmbeddingResponse> {
+        MockEchoProvider::new("echo", self.models())
+            .embeddings(req)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_write_during_inference_is_never_hidden_and_stale_answers_are_counted() {
+    // Zero goes to the exact cache, the other temperature only to the approximate one.
+    for temperature in [0.0, 0.2] {
+        let gw = Arc::new(AiGateway::new(None));
+        let provider = Arc::new(SlowProvider::default());
+        gw.register_provider(provider.clone()).await;
+        gw.set_semantic_cache(Arc::new(InMemorySemanticCache::default()))
+            .await;
+        let revision = Arc::new(AtomicU64::new(0));
+        let source = Arc::clone(&revision);
+        gw.set_revision_source(Arc::new(move |_| {
+            Some(source.load(Ordering::SeqCst).to_string())
+        }))
+        .await;
+        let ask = || {
+            let (gw, mut input) = (Arc::clone(&gw), req("rank nearby hotels"));
+            input.temperature = Some(temperature);
+            tokio::spawn(async move {
+                let answer = gw.chat_completion(CallContext::default(), input).await;
+                answer.unwrap().id
+            })
+        };
+        let counts = || async {
+            let s = gw.stats().await;
+            (
+                s.cache_hits,
+                s.cache_misses,
+                s.cache_stale,
+                s.cache_fills_refused,
+            )
+        };
+
+        // The fact is written after the model was asked.
+        let first = ask();
+        provider.called.notified().await;
+        revision.fetch_add(1, Ordering::SeqCst);
+        provider.answer.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(counts().await, (0, 1, 0, 1));
+
+        // The answer was not kept, so the model is asked again.
+        provider.answer.notify_one();
+        let second = ask().await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ask().await.unwrap(), second);
+        assert_eq!(counts().await, (1, 2, 0, 1));
+
+        // The kept answer is found, but it is from before the next write.
+        revision.fetch_add(1, Ordering::SeqCst);
+        provider.answer.notify_one();
+        let third = ask().await.unwrap();
+        assert_ne!(second, third);
+        assert_eq!(ask().await.unwrap(), third);
+        assert_eq!(counts().await, (2, 2, 1, 1));
+
+        // So does a change of policy.
+        gw.invalidate_responses();
+        provider.answer.notify_one();
+        assert_ne!(ask().await.unwrap(), third);
+        assert_eq!(counts().await, (2, 2, 2, 1));
+    }
+}
+
+/// A plugin written before versions existed.
+struct ScopedOnly(InMemorySemanticCache);
+
+#[async_trait::async_trait]
+impl SemanticCache for ScopedOnly {
+    async fn lookup(&self, req: &ChatCompletionRequest) -> Option<ChatCompletionResponse> {
+        self.0.lookup(req).await
+    }
+    async fn store(&self, req: &ChatCompletionRequest, resp: &ChatCompletionResponse) {
+        self.0.store(req, resp).await;
+    }
+    async fn lookup_scoped(
+        &self,
+        scope: &str,
+        req: &ChatCompletionRequest,
+    ) -> Option<ChatCompletionResponse> {
+        self.0.lookup_scoped(scope, req).await
+    }
+    async fn store_scoped(
+        &self,
+        scope: &str,
+        req: &ChatCompletionRequest,
+        resp: &ChatCompletionResponse,
+    ) {
+        self.0.store_scoped(scope, req, resp).await;
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_without_versions_never_serves_an_outdated_answer() {
+    let gw = AiGateway::new(None);
+    gw.register_provider(Arc::new(MockEchoProvider::new(
+        "echo",
+        vec!["chaski-echo".into()],
+    )))
+    .await;
+    gw.set_semantic_cache(Arc::new(ScopedOnly(InMemorySemanticCache::default())))
+        .await;
+    let ask = || gw.chat_completion(CallContext::default(), req("rank nearby hotels"));
+    let first = ask().await.unwrap().id;
+    assert_eq!(ask().await.unwrap().id, first);
+    gw.invalidate_responses();
+    assert_ne!(ask().await.unwrap().id, first);
+    let stats = gw.stats().await;
+    // Such a plugin cannot tell an outdated answer from a missing one.
+    assert_eq!(
+        (stats.cache_hits, stats.cache_misses, stats.cache_stale),
+        (1, 2, 0)
+    );
 }

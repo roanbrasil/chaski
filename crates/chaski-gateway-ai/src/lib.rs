@@ -11,7 +11,7 @@ pub mod types;
 
 pub use burst::{PriorityLane, TokenBurnSnapshot, TokenStormConfig, TokenStormLimiter};
 pub use error::{GatewayError, GatewayResult};
-pub use gateway::{AiGateway, GatewayStats, ProviderHealth, SemanticCache};
+pub use gateway::{AiGateway, CacheLookup, GatewayStats, ProviderHealth, SemanticCache};
 pub use guardrails::{
     JsonOutputGuardrail, PiiRedactionGuardrail, PostCallGuardrail, PreCallGuardrail,
     PromptInjectionGuardrail,

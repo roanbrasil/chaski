@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use tokio::sync::RwLock;
 
-use crate::gateway::SemanticCache;
+use crate::gateway::{CacheLookup, SemanticCache};
 use crate::types::{ChatCompletionRequest, ChatCompletionResponse};
 
 /// Default feature-hash vector dimensionality.
@@ -39,6 +39,7 @@ pub struct SemanticCacheStats {
 #[derive(Debug, Clone)]
 struct CacheEntry {
     scope: String,
+    version: String,
     model: String,
     embedding: Vec<f32>,
     response: ChatCompletionResponse,
@@ -129,6 +130,17 @@ impl SemanticCache for InMemorySemanticCache {
         scope: &str,
         req: &ChatCompletionRequest,
     ) -> Option<ChatCompletionResponse> {
+        match self.lookup_versioned(scope, "", req).await {
+            CacheLookup::Hit(response) => Some(response),
+            CacheLookup::Stale | CacheLookup::Miss => None,
+        }
+    }
+    async fn lookup_versioned(
+        &self,
+        scope: &str,
+        version: &str,
+        req: &ChatCompletionRequest,
+    ) -> CacheLookup {
         let prompt = if scope.is_empty() {
             prompt_text(req)
         } else {
@@ -140,6 +152,7 @@ impl SemanticCache for InMemorySemanticCache {
         let qvec = (self.embedder)(&prompt);
         let entries = self.entries.read().await;
         let mut best: Option<(f32, &ChatCompletionResponse)> = None;
+        let mut stale = false;
 
         for entry in entries.iter() {
             if entry.scope != scope
@@ -149,20 +162,26 @@ impl SemanticCache for InMemorySemanticCache {
                 continue;
             }
             let similarity = cosine_similarity(&qvec, &entry.embedding);
-            if similarity > 0.0
-                && similarity >= self.similarity_threshold
-                && best.is_none_or(|(best_score, _)| similarity > best_score)
-            {
+            if similarity <= 0.0 || similarity < self.similarity_threshold {
+                continue;
+            }
+            if entry.version != version {
+                stale = true;
+            } else if best.is_none_or(|(best_score, _)| similarity > best_score) {
                 best = Some((similarity, &entry.response));
             }
         }
 
         if let Some((_, resp)) = best {
             self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(resp.clone())
+            CacheLookup::Hit(resp.clone())
         } else {
             self.misses.fetch_add(1, Ordering::Relaxed);
-            None
+            if stale {
+                CacheLookup::Stale
+            } else {
+                CacheLookup::Miss
+            }
         }
     }
 
@@ -172,6 +191,15 @@ impl SemanticCache for InMemorySemanticCache {
     async fn store_scoped(
         &self,
         scope: &str,
+        req: &ChatCompletionRequest,
+        resp: &ChatCompletionResponse,
+    ) {
+        self.store_versioned(scope, "", req, resp).await;
+    }
+    async fn store_versioned(
+        &self,
+        scope: &str,
+        version: &str,
         req: &ChatCompletionRequest,
         resp: &ChatCompletionResponse,
     ) {
@@ -185,12 +213,16 @@ impl SemanticCache for InMemorySemanticCache {
         };
         let embedding = (self.embedder)(&prompt);
         let mut entries = self.entries.write().await;
-        entries.retain(|e| e.inserted_at.elapsed() < self.ttl);
+        // Outdated answers of this scope can never be used again.
+        entries.retain(|e| {
+            e.inserted_at.elapsed() < self.ttl && (e.scope != scope || e.version == version)
+        });
         while entries.len() >= self.max_entries {
             entries.pop_front();
         }
         entries.push_back(CacheEntry {
             scope: scope.to_owned(),
+            version: version.to_owned(),
             model: req.model.clone(),
             embedding,
             response: resp.clone(),

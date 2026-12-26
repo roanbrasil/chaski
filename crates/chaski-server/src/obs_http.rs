@@ -207,6 +207,14 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let _ = writeln!(out, "chaski_ai_gateway_requests_total {}", ai.total_calls);
     let _ = writeln!(out, "# TYPE chaski_ai_gateway_cache_hits_total counter");
     let _ = writeln!(out, "chaski_ai_gateway_cache_hits_total {}", ai.cache_hits);
+    for (metric, value) in [
+        ("misses", ai.cache_misses),
+        ("stale", ai.cache_stale),
+        ("fills_refused", ai.cache_fills_refused),
+    ] {
+        let name = format!("chaski_ai_gateway_cache_{metric}_total");
+        let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
+    }
     let _ = writeln!(out, "# TYPE chaski_ai_gateway_tokens_total counter");
     let _ = writeln!(out, "chaski_ai_gateway_tokens_total {}", ai.total_tokens);
     let _ = writeln!(
