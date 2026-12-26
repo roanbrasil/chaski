@@ -116,7 +116,8 @@ fn registered_routes() -> Vec<(String, String)> {
                 if calls.any(|(at, _)| {
                     !handlers[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
                 }) {
-                    found.push((path.to_owned(), method.to_owned()));
+                    // OpenAPI has no notation for a parameter that spans several segments.
+                    found.push((path.replace("{*", "{"), method.to_owned()));
                 }
             }
         }

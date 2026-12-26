@@ -823,6 +823,13 @@ async fn openapi_spec() -> Json<Value> {
             "201",
         ),
         (
+            "/admin/v1/cluster/snapshots/{name}/{path}",
+            "get",
+            "Raft Cluster",
+            "Read a file of a snapshot, in parts with a Range header",
+            "200",
+        ),
+        (
             "/admin/v1/windows",
             "get",
             "Patterns & Context",

@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
+use tower::ServiceExt as _;
+use tower_http::services::ServeFile;
 
 // The peer routes carry the version of the protocol. Version 1 belonged to the engine before
 // openraft: a member that still speaks it gets 404 instead of a body it cannot read.
@@ -336,6 +338,10 @@ pub fn build_cluster_router(
         .route("/admin/v1/cluster/elect", post(trigger_election))
         .route("/admin/v1/cluster/snapshot", post(create_snapshot))
         .route(
+            "/admin/v1/cluster/snapshots/{name}/{*path}",
+            get(snapshot_file),
+        )
+        .route(
             "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
             post(forward_publish_to_leader),
         )
@@ -458,6 +464,7 @@ async fn create_snapshot(State(state): State<ClusterState>) -> Response {
         Ok(report) => {
             let manifest = &report.manifest;
             let body = json!({
+                "name": report.path.file_name().map(std::ffi::OsStr::to_string_lossy),
                 "path": report.path,
                 "node_id": manifest.node_id,
                 "index": manifest.index,
@@ -476,6 +483,28 @@ async fn create_snapshot(State(state): State<ClusterState>) -> Response {
             tracing::warn!(error = %e, "cluster snapshot failed");
             (status, Json(json!({ "error": e.to_string() }))).into_response()
         }
+    }
+}
+
+/// Sends one file of a snapshot. A `Range` header continues an interrupted transfer.
+async fn snapshot_file(
+    State(state): State<ClusterState>,
+    Path((name, path)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> Response {
+    let Some(file) = state.raft.snapshot_file(&name, &path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // `ServeFile` opens directories as well.
+    if !tokio::fs::symlink_metadata(&file)
+        .await
+        .is_ok_and(|found| found.is_file())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match ServeFile::new(file).oneshot(request).await {
+        Ok(response) => response.into_response(),
+        Err(never) => match never {},
     }
 }
 

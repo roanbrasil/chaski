@@ -48,6 +48,7 @@ pub mod semantic_cache_http;
 mod semantic_delivery;
 pub mod semantic_drift_http;
 pub mod semantic_idempotency_http;
+mod snapshot_fetch;
 pub mod snapshot_http;
 pub mod storm_guard_http;
 mod stream_access;
@@ -1021,6 +1022,8 @@ pub fn verify_cluster_snapshot(
 ) -> anyhow::Result<chaski_core::snapshot::SnapshotManifest> {
     Ok(chaski_core::snapshot::verify(package)?)
 }
+
+pub use snapshot_fetch::{SnapshotSource, fetch_cluster_snapshot};
 
 /// Creates the data of one quorum member from a cluster snapshot, below the empty or missing
 /// directory `data`. The member that `cluster` describes can then start on `data`.

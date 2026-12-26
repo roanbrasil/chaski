@@ -212,6 +212,20 @@ enum SnapshotAction {
 
 #[derive(Debug, Subcommand)]
 enum ClusterSnapshotAction {
+    /// Copy a snapshot from another member, or continue a copy that was interrupted.
+    ///
+    /// Reads the credential of an administrator from `CHASKI_ADMIN_TOKEN`.
+    Fetch {
+        /// HTTP address of the member, such as `https://member-2:8080`.
+        #[arg(long)]
+        from: String,
+        /// Directory that receives the package.
+        #[arg(long)]
+        out: PathBuf,
+        /// A snapshot that exists on the member. Without it, the member writes a new one.
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Read the whole package and compare it with its manifest.
     Verify { package: PathBuf },
     /// Create the data of the member in `CHASKI_CLUSTER_NODE_ID` and `CHASKI_CLUSTER_PEERS`.
@@ -750,6 +764,17 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::ClusterSnapshot { action } => {
             let (done, manifest) = match action {
+                ClusterSnapshotAction::Fetch { from, out, name } => {
+                    let source = chaski_server::SnapshotSource {
+                        url: from,
+                        token: std::env::var("CHASKI_ADMIN_TOKEN").unwrap_or_default(),
+                    };
+                    let (path, manifest) =
+                        chaski_server::fetch_cluster_snapshot(&source, &out, name.as_deref())
+                            .await?;
+                    println!("{}", path.display());
+                    ("Fetched", manifest)
+                }
                 ClusterSnapshotAction::Verify { package } => {
                     ("Intact", chaski_server::verify_cluster_snapshot(&package)?)
                 }

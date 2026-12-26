@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 tower = {version = "0.5", features=["util"]}
+tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 base64.workspace = true
 thiserror.workspace = true
 ed25519-compact.workspace = true

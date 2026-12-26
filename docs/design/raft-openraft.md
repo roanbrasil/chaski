@@ -77,10 +77,20 @@ The deduplication keys are copied during the pause, so it grows with their numbe
 and the slowest publication of one writer during a snapshot, run
 `cargo run --release -p chaski-core --example snapshot_pause -- <directory> <events> <partitions>`.
 
-## No snapshot transfer
+## Transfer at rest
 
-Members do not send each other snapshots, so openraft cannot bring back a member that needs purged
-entries.
+A member copies a package from another one over HTTP (`chaski cluster-snapshot fetch`), then restores it
+before it starts. openraft's own transfer stays off: the leader takes its answer as proof that the
+follower has installed the snapshot, so the follower would have to replace the open stores and every
+state read from them while the broker runs. A crash in between would leave a mixture. The
+restore creates the directory in one step instead.
+
+- The source serves only regular files of finished packages, to administrators.
+- The receiver trusts no path in the manifest. It refuses those that lead out of the package.
+- The length on disk is the position to go on from. Hashes are compared when a file is complete, and a
+  damaged file is fetched again from its start.
+
+So openraft cannot bring back a member that needs purged entries.
 
 - By default nothing is purged, so the journal file grows with the history. Memory does not: each node keeps the latest 64 MiB of entries and reads older ones from the file.
 - `RaftTiming::retain_entries` turns on automatic purging. The leader tells the members the lowest
