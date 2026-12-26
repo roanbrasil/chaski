@@ -4,7 +4,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from chaski import ChaskiClient
+from chaski import ChaskiClient, ChaskiError
 
 
 class _MockChaskiHandler(BaseHTTPRequestHandler):
@@ -225,6 +225,39 @@ class TestEventPages(unittest.TestCase):
         _PagedHandler.pages = {None: {"events": [{"id": "a"}]}}
         with self.assertRaisesRegex(RuntimeError, "too old"):
             list(self.client.iter_events("orders"))
+
+
+class _FailingHandler(_MockChaskiHandler):
+    requests_log: list[tuple[str, str, dict | None]] = []
+
+    def _handle(self, method: str) -> None:
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.requests_log.append((method, self.path, body))
+        # The first answer is lost on the way, the second one is an error.
+        if len(self.requests_log) == 1:
+            self.close_connection = True
+            return
+        self.send_error(503)
+
+
+class TestEventIds(unittest.TestCase):
+    def test_a_failed_publication_names_the_id_for_the_next_attempt(self) -> None:
+        srv = HTTPServer(("127.0.0.1", 0), _FailingHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        client = ChaskiClient(f"http://127.0.0.1:{srv.server_address[1]}")
+        with self.assertRaises(OSError) as lost:
+            client.publish("orders", "order.created", {})
+        with self.assertRaises(ChaskiError) as refused:
+            client.publish("orders", "order.created", {}, event_id=lost.exception.event_id)
+        with self.assertRaises(ChaskiError) as other:
+            client.publish("orders", "order.created", {})
+        sent = [body["id"] for _, _, body in _FailingHandler.requests_log]
+        self.assertTrue(sent[0])
+        self.assertEqual(sent[:2], [refused.exception.event_id] * 2)
+        self.assertEqual(sent[2], other.exception.event_id)
+        self.assertNotEqual(sent[0], sent[2])
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -207,22 +208,34 @@ class ChaskiClient:
         causation_id: str = "",
         source: str = "",
     ) -> dict[str, Any]:
+        """Publish one event.
+
+        The broker stores an event ID once per stream. To try again after an error, publish the
+        same event with the same ``event_id``. Without one the client makes a new ID. Every
+        exception has it as ``event_id``.
+        """
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
-        return self._request(
-            "POST",
-            f"/v1/namespaces/{ns}/streams/{st}/events",
-            {
-                "id": event_id,
-                "type": event_type,
-                "source": source or f"agent://{self.agent_id or 'python-sdk'}",
-                "partition_key": partition_key,
-                "task_id": task_id,
-                "correlation_id": correlation_id,
-                "causation_id": causation_id,
-                "payload": payload,
-            },
-        )
+        event_id = event_id or str(uuid.uuid4())
+        try:
+            return self._request(
+                "POST",
+                f"/v1/namespaces/{ns}/streams/{st}/events",
+                {
+                    "id": event_id,
+                    "type": event_type,
+                    "source": source or f"agent://{self.agent_id or 'python-sdk'}",
+                    "partition_key": partition_key,
+                    "task_id": task_id,
+                    "correlation_id": correlation_id,
+                    "causation_id": causation_id,
+                    "payload": payload,
+                },
+            )
+        except Exception as exc:
+            # The event may be stored even so, for example if only the answer was lost.
+            exc.event_id = event_id  # type: ignore[attr-defined]
+            raise
 
     def read_events(
         self,
