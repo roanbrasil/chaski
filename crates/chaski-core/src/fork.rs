@@ -273,7 +273,7 @@ impl Broker {
         }
 
         self.ensure_receipts(&source_id).await?;
-        // Publications take one slot each, so taking several in order cannot deadlock.
+        // Batches of publications also take their slots in order, so this cannot deadlock.
         let slots: BTreeSet<_> = changes
             .events
             .iter()

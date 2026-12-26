@@ -50,12 +50,16 @@ pub fn normalize_envelope(env: &mut CloudEventEnvelope) {
 /// (with payload cleared) into `headers` and keeping `payload` opaque in `LogRecord::payload`.
 #[must_use]
 pub fn envelope_to_log_record(env: &CloudEventEnvelope) -> LogRecord {
-    let mut header_only = env.clone();
-    let payload = std::mem::take(&mut header_only.payload);
-    let headers = Bytes::from(header_only.encode_to_vec());
+    into_log_record(env.clone())
+}
+
+/// [`envelope_to_log_record`] without a copy of the event.
+pub(crate) fn into_log_record(mut env: CloudEventEnvelope) -> LogRecord {
+    let payload = std::mem::take(&mut env.payload);
+    let headers = Bytes::from(env.encode_to_vec());
 
     LogRecord {
-        key: Bytes::from(env.partition_key.clone()),
+        key: Bytes::from(env.partition_key),
         headers,
         payload,
         timestamp_ns: env.time_ns,

@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+futures.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 redb.workspace = true

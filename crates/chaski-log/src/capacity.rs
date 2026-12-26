@@ -1,7 +1,17 @@
 //! Per-store reservations. No mutex is held across an append or await.
 use crate::{LogError, LogRecord, LogResult, StreamId};
 use serde::Deserialize;
-use std::{collections::HashMap, path::Path, sync::Mutex};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// How long one look at a disk with plenty of room serves other appends.
+const READING_AGE: Duration = Duration::from_millis(10);
+/// Plenty of room: more than a disk can take within [`READING_AGE`].
+const ROOMY: u64 = 1 << 30;
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +49,14 @@ struct State {
     pending: u64,
     writers: usize,
     charged: HashMap<StreamId, u64>,
+    reading: Option<Reading>,
+}
+/// Size and free bytes of the volume, less everything admitted since.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    at: Instant,
+    total: u64,
+    free: u64,
 }
 #[derive(Debug)]
 pub(crate) struct Capacity {
@@ -150,12 +168,27 @@ impl Capacity {
             n.saturating_add(64 + (r.key.len() + r.headers.len() + r.payload.len()) as u64)
         });
         let bytes = size.saturating_add(32 * batch.len() as u64);
-        let (total, free) = space(root)?;
-        let mut s = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.check_volume(&mut s, total, free, bytes)?;
+        let lock = || {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let recent = lock().reading.filter(|r| self.still_valid(r));
+        let fresh = match recent {
+            Some(_) => None,
+            // Asking the file system must not hold up other streams.
+            None => Some((Instant::now(), space(root)?)),
+        };
+        let mut s = lock();
+        if let Some((at, (total, free))) = fresh {
+            s.reading = Some(Reading { at, total, free });
+        }
+        let Some(mut reading) = s.reading else {
+            return Err(LogError::Capacity("disk_reserve"));
+        };
+        self.check_volume(&mut s, reading.total, reading.free, bytes)?;
+        reading.free = reading.free.saturating_sub(bytes);
+        s.reading = Some(reading);
         let limits = &self.limits;
         if !limits.namespaces.is_empty() || !limits.streams.is_empty() {
             let ns = root.join(&id.namespace);
@@ -187,6 +220,13 @@ impl Capacity {
             stream: id,
             bytes,
         })
+    }
+
+    /// Near any limit, every append looks at the disk again.
+    fn still_valid(&self, reading: &Reading) -> bool {
+        let limit = self.limits.reserve_bytes.saturating_add(ROOMY);
+        reading.free >= limit.max(self.limits.percent_below_bytes)
+            && reading.at.elapsed() < READING_AGE
     }
 
     fn check_volume(&self, s: &mut State, total: u64, free: u64, bytes: u64) -> LogResult<()> {
@@ -247,6 +287,25 @@ mod tests {
         assert!(gate.check_volume(&mut state, 1000, 40, 40).is_err());
         gate.check_volume(&mut state, 1 << 40, 2 << 30, 1)?;
         assert_eq!(state.level, 0);
+        Ok(())
+    }
+    #[test]
+    fn a_reading_serves_others_only_with_plenty_of_room() -> LogResult<()> {
+        let gate = Capacity::new(Limits::default())?;
+        let at = Instant::now();
+        let total = 1 << 40;
+        let roomy = Reading {
+            at,
+            total,
+            free: 3 << 30,
+        };
+        assert!(gate.still_valid(&roomy));
+        assert!(!gate.still_valid(&Reading {
+            free: ROOMY,
+            ..roomy
+        }));
+        std::thread::sleep(READING_AGE);
+        assert!(!gate.still_valid(&roomy));
         Ok(())
     }
     #[test]

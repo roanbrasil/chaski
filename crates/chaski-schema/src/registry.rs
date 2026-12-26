@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use chaski_core::{BrokerError, BrokerResult, SchemaValidator, ValidatedSchema};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -29,6 +29,19 @@ const GLOBAL_CONFIG_KEY: &str = "__global__";
 pub struct SchemaRegistry {
     db: Database,
     formats: HashMap<SchemaType, Arc<dyn SchemaFormat>>,
+    latest: RwLock<Latest>,
+}
+
+/// Beyond this many subjects, the cache starts over.
+const MAX_LATEST: usize = 10_000;
+
+/// Latest version of each subject asked for. Every publication asks, and it rarely changes.
+#[derive(Default)]
+struct Latest {
+    /// Counts changes, so that a reader does not keep what it read before one.
+    changes: u64,
+    /// `None` for a subject without an active version.
+    known: HashMap<String, Option<RegisteredSchema>>,
 }
 
 impl std::fmt::Debug for SchemaRegistry {
@@ -76,7 +89,11 @@ impl SchemaRegistry {
         formats.insert(SchemaType::Avro, Arc::new(AvroSchemaFormat));
         formats.insert(SchemaType::Protobuf, Arc::new(ProtobufSchemaFormat));
 
-        Ok(Self { db, formats })
+        Ok(Self {
+            db,
+            formats,
+            latest: RwLock::default(),
+        })
     }
 
     /// Resolve the active contract, preferring the namespace-specific subject.
@@ -284,9 +301,7 @@ impl SchemaRegistry {
                 .map_err(|e| SchemaError::Store(e.to_string()))?;
         }
 
-        write_txn
-            .commit()
-            .map_err(|e| SchemaError::Store(e.to_string()))?;
+        self.commit(write_txn)?;
         Ok(entry)
     }
 
@@ -441,16 +456,39 @@ impl SchemaRegistry {
         Ok(schema)
     }
 
+    /// Commits a change of schemas. Readers see it before the caller returns.
+    fn commit(&self, txn: redb::WriteTransaction) -> SchemaResult<()> {
+        let done = txn.commit().map_err(|e| SchemaError::Store(e.to_string()));
+        let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
+        latest.changes += 1;
+        latest.known.clear();
+        done
+    }
+
     /// Fetches the latest non-deleted version under `subject`.
     ///
     /// # Errors
     /// Returns [`SchemaError::SubjectNotFound`] if the subject has no active versions.
     pub fn get_latest(&self, subject: &str) -> SchemaResult<RegisteredSchema> {
-        let versions = self.all_subject_schemas(subject, false)?;
-        versions
-            .into_iter()
-            .last()
-            .ok_or_else(|| SchemaError::SubjectNotFound(subject.to_owned()))
+        let changes = {
+            let latest = self.latest.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(known) = latest.known.get(subject) {
+                return known
+                    .clone()
+                    .ok_or_else(|| SchemaError::SubjectNotFound(subject.to_owned()));
+            }
+            latest.changes
+        };
+        let found = self.all_subject_schemas(subject, false)?.pop();
+        let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
+        if latest.changes == changes {
+            if latest.known.len() >= MAX_LATEST {
+                latest.known.clear();
+            }
+            latest.known.insert(subject.to_owned(), found.clone());
+        }
+        drop(latest);
+        found.ok_or_else(|| SchemaError::SubjectNotFound(subject.to_owned()))
     }
 
     /// Lists all subjects that have at least one active (non-deleted) version.
@@ -546,9 +584,7 @@ impl SchemaRegistry {
                     .map_err(|e| SchemaError::Store(e.to_string()))?;
             }
         }
-        write_txn
-            .commit()
-            .map_err(|e| SchemaError::Store(e.to_string()))?;
+        self.commit(write_txn)?;
         Ok(version)
     }
 
@@ -588,9 +624,7 @@ impl SchemaRegistry {
                 .insert(latest.id, encoded.as_str())
                 .map_err(|e| SchemaError::Store(e.to_string()))?;
         }
-        write_txn
-            .commit()
-            .map_err(|e| SchemaError::Store(e.to_string()))?;
+        self.commit(write_txn)?;
         Ok(latest)
     }
 

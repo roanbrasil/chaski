@@ -163,7 +163,7 @@ tmpfs disappears on stop, so the separate restart check uses a Docker volume.
 
 ## Metadata cache
 
-The broker keeps recently used parts of `meta.redb` in memory, up to 1 GiB.
+The broker keeps recently used parts of `meta.redb` in memory, up to 256 MiB.
 `CHASKI_META_CACHE_MIB` sets another limit, for example `64`. A smaller cache
 reads the disk more often. The limit covers this cache only, not the memory
 of the whole process. An invalid value stops startup.
@@ -261,6 +261,12 @@ After a restart the broker compares deduplication receipts with the log. A
 retry of an event that survived is still recognized, and an event that was lost
 can be published again. Consumer groups that had read lost events move back to
 the end of the log.
+
+Receipts wait in memory until their events are synced, up to 384 MiB when the
+disk is far behind. A segment that reaches its limit of 64 MiB is closed once
+the background sync has caught up. If the segment grows past 1 GiB first,
+publications slow down to less than the speed of the disk. At 3 GiB they wait
+until everything is synced.
 
 With `sync_on_publish`, only the event is synced. Its receipt is rebuilt from
 the log after a power loss. The broker also keeps up to 1 MiB of zeros ahead of
