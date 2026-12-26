@@ -816,6 +816,13 @@ async fn openapi_spec() -> Json<Value> {
             "200",
         ),
         (
+            "/admin/v1/cluster/snapshot",
+            "post",
+            "Raft Cluster",
+            "Write a snapshot of this quorum member to its data directory",
+            "201",
+        ),
+        (
             "/admin/v1/windows",
             "get",
             "Patterns & Context",

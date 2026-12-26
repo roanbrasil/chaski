@@ -148,6 +148,10 @@ impl Receipts {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.state().known.is_empty()
+    }
+
     /// Call before a stream changes its identity.
     pub(super) fn stream_changes(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);

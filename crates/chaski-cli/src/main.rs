@@ -163,6 +163,11 @@ enum Commands {
         #[command(subcommand)]
         action: SnapshotAction,
     },
+    /// Check a snapshot of a quorum cluster, or start a member from it.
+    ClusterSnapshot {
+        #[command(subcommand)]
+        action: ClusterSnapshotAction,
+    },
     /// Manage weighted canary / A/B version traffic-splitting policies.
     Canary {
         #[command(subcommand)]
@@ -202,6 +207,22 @@ enum SnapshotAction {
         stream: String,
         #[arg(long)]
         file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterSnapshotAction {
+    /// Read the whole package and compare it with its manifest.
+    Verify { package: PathBuf },
+    /// Create the data of the member in `CHASKI_CLUSTER_NODE_ID` and `CHASKI_CLUSTER_PEERS`.
+    ///
+    /// Restore every member of a stopped cluster from the same package, or a single member only
+    /// while all the others are running.
+    Restore {
+        package: PathBuf,
+        /// Data directory without data of a quorum member.
+        #[arg(long)]
+        data_dir: PathBuf,
     },
 }
 
@@ -725,6 +746,29 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Snapshot { action } => {
             handle_snapshot_action(&cli.http_endpoint, &cli.namespace, action).await?;
+        }
+
+        Commands::ClusterSnapshot { action } => {
+            let (done, manifest) = match action {
+                ClusterSnapshotAction::Verify { package } => {
+                    ("Intact", chaski_server::verify_cluster_snapshot(&package)?)
+                }
+                ClusterSnapshotAction::Restore { package, data_dir } => {
+                    let cluster = chaski_server::ClusterConfig::from_env()?;
+                    let restored =
+                        chaski_server::restore_cluster_snapshot(&package, &data_dir, &cluster)?;
+                    ("Restored", restored)
+                }
+            };
+            println!(
+                "{done}: log index {} (term {}) of node {}, members {:?}, {} files, {} bytes",
+                manifest.index,
+                manifest.term,
+                manifest.node_id,
+                manifest.members,
+                manifest.files.len(),
+                manifest.total_bytes()
+            );
         }
 
         Commands::Canary { action } => {

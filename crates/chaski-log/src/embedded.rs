@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::error::LogResult;
+use crate::segment::fork::ForkCopy;
 use crate::segment::{PartitionLog, SegmentOptions};
 use crate::store::{LocalSequencer, LogStore, Sequencer};
 use crate::types::{
@@ -151,6 +152,69 @@ impl EmbeddedLogStore {
         let handle = Arc::new(Mutex::new(log));
         map.insert(key, Arc::clone(&handle));
         Ok(handle)
+    }
+
+    /// Starts a copy of every partition below `dir`, up to its last event. Closed segments are
+    /// shared on disk; the open one is copied when the returned copies finish. Returns the next
+    /// sequence of each partition as well.
+    ///
+    /// Nothing may be appended meanwhile, or the copies belong to different moments.
+    pub(crate) async fn begin_copy(
+        &self,
+        dir: &Path,
+    ) -> LogResult<(HashMap<PartitionKey, u64>, Vec<ForkCopy>)> {
+        let mut ends = HashMap::new();
+        let mut copies = Vec::new();
+        for (stream, partition) in self.partitions_on_disk()? {
+            let handle = self.get_or_open_partition(&stream, partition).await?;
+            let to = dir
+                .join(&stream.namespace)
+                .join(&stream.name)
+                .join(format!("p{partition:04}"));
+            let log = handle.lock().await;
+            let copy = log.begin_fork(&to, None)?;
+            // A copy starts after its last event. Without the newest events, removed by retention,
+            // it would give their sequences out again.
+            if copy.end() + 1 != log.next_sequence() {
+                return Err(crate::LogError::Corruption(format!(
+                    "partition {partition} of '{}' no longer holds its last event",
+                    stream.key()
+                )));
+            }
+            ends.insert((stream, partition), log.next_sequence());
+            copies.push(copy);
+        }
+        Ok((ends, copies))
+    }
+
+    fn partitions_on_disk(&self) -> LogResult<Vec<PartitionKey>> {
+        fn dirs(path: &Path) -> LogResult<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    let name = entry.file_name().into_string().map_err(|name| {
+                        crate::LogError::Corruption(format!(
+                            "directory {} is not UTF-8",
+                            name.display()
+                        ))
+                    })?;
+                    names.push(name);
+                }
+            }
+            Ok(names)
+        }
+        let mut found = Vec::new();
+        for namespace in dirs(&self.root_dir)? {
+            for name in dirs(&self.root_dir.join(&namespace))? {
+                for partition in dirs(&self.root_dir.join(&namespace).join(&name))? {
+                    if let Some(number) = partition.strip_prefix('p').and_then(|p| p.parse().ok()) {
+                        found.push((StreamId::new(&namespace, &name), number));
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// Copies `source` for a fork with identity `token`, up to `at` or in full. The copy is not a

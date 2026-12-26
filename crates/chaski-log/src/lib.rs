@@ -6,6 +6,7 @@ pub mod error;
 pub mod meta;
 pub mod raft;
 pub mod segment;
+pub mod snapshot;
 pub mod store;
 pub mod timing;
 pub mod types;
@@ -17,7 +18,7 @@ pub use raft::{
     AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
     InMemoryNodeTransport, InMemoryRaftNetwork, NodeId, RaftCommand, RaftEntry, RaftLogStore,
     RaftNode, RaftRole, RaftSequencer, RaftTiming, RaftTransport, ReplicatedRecord,
-    RequestVoteRequest, RequestVoteResponse, SingleNodeTransport,
+    RequestVoteRequest, RequestVoteResponse, SingleNodeTransport, SnapshotReport,
 };
 pub use segment::{PartitionLog, SegmentOptions};
 pub use store::{LocalSequencer, LogStore, Sequencer};

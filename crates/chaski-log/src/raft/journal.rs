@@ -116,24 +116,26 @@ impl Prefix {
 
 /// Purge point and prefix, as stored.
 #[derive(Serialize, Deserialize)]
-struct Purged {
-    log_id: LogId,
+pub(super) struct Purged {
+    pub(super) log_id: LogId,
     cursors: Vec<(StreamId, u32, u64)>,
     /// `(stream, key, partition, first, last, timestamp_ns, digest)`.
     dedup: Vec<(StreamId, String, u32, u64, u64, i64, String)>,
 }
 
 impl Purged {
-    fn new(log_id: LogId, prefix: &Prefix) -> Self {
+    pub(super) fn new(
+        log_id: LogId,
+        cursors: &HashMap<(StreamId, u32), u64>,
+        dedup: &DedupTable,
+    ) -> Self {
         Self {
             log_id,
-            cursors: prefix
-                .cursors
+            cursors: cursors
                 .iter()
                 .map(|((s, p), n)| (s.clone(), *p, *n))
                 .collect(),
-            dedup: prefix
-                .dedup
+            dedup: dedup
                 .iter()
                 .map(|((s, k), (r, d))| {
                     (
@@ -595,6 +597,32 @@ fn create(
     tx.commit().map_err(err)
 }
 
+/// Creates the journal of a member that starts from a snapshot: an empty log whose purge point is
+/// the last entry in the snapshot.
+pub(super) fn create_from_snapshot(
+    path: &Path,
+    node_id: NodeId,
+    peers: &[NodeId],
+    vote: &Vote,
+    purged: &Purged,
+) -> LogResult<()> {
+    let db = redb::Database::create(path).map_err(err)?;
+    let tx = db.begin_write().map_err(err)?;
+    {
+        let mut meta = tx.open_table(META).map_err(err)?;
+        for (key, value) in [
+            ("node", serde_json::to_string(&(node_id, peers))?),
+            ("vote", serde_json::to_string(vote)?),
+            ("purged", serde_json::to_string(purged)?),
+            ("committed", serde_json::to_string(&purged.log_id)?),
+        ] {
+            meta.insert(key, value.as_str()).map_err(err)?;
+        }
+        tx.open_table(LOG).map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+
 /// Collects what is queued, and waits briefly while the group is smaller than `expected`.
 fn gather<T>(queue: &mpsc::Receiver<T>, first: T, expected: usize) -> Vec<T> {
     let until = Instant::now() + GROUP_WAIT;
@@ -839,7 +867,7 @@ impl RaftLogStorage<TypeConfig> for LogStorage {
         for entry in self.journal.read(first, upto.index + 1, usize::MAX)? {
             prefix.fold(&entry);
         }
-        let stored = serde_json::to_string(&Purged::new(upto, &prefix))?;
+        let stored = serde_json::to_string(&Purged::new(upto, &prefix.cursors, &prefix.dedup))?;
         self.journal.write(Write::Purge(upto.index, stored)).await?;
         let mut state = self.journal.lock();
         while state.cache.front().is_some_and(|e| e.index <= upto.index) {

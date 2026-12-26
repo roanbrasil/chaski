@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use bytes::Bytes;
 use chaski_core::{Broker, BrokerError, ControlHandler, normalize_namespace, now_ns, sha256_hex};
+use chaski_log::snapshot::{StoreWriter, copy_table, only_tables, write_store};
 use chaski_log::{LogError, LogResult};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -460,6 +461,16 @@ impl ControlHandler for ReplicatedKv {
             }
         }
         Ok(())
+    }
+
+    fn export(&self) -> LogResult<StoreWriter> {
+        let failed = |e: redb::TransactionError| LogError::Meta(e.to_string());
+        let tx = self.store.db.begin_read().map_err(failed)?;
+        only_tables(&tx, &[KV_TABLE.name(), CLUSTER_KV_TABLE.name()])?;
+        // Entries that this node kept for itself stay out.
+        Ok(Box::new(move |path| {
+            write_store(path, |to| copy_table(&tx, to, CLUSTER_KV_TABLE))
+        }))
     }
 }
 

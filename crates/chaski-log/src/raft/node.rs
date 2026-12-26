@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -29,7 +29,7 @@ use crate::types::{AppendReceipt, FsyncPolicy, LogRecord, StreamId};
 /// How often waiting loops look at the state again.
 const POLL: Duration = Duration::from_millis(5);
 
-type Core = Raft<TypeConfig, Machine>;
+pub(super) type Core = Raft<TypeConfig, Machine>;
 type Metrics = RaftMetrics<TypeConfig>;
 
 fn fault() -> LogError {
@@ -46,7 +46,7 @@ fn fault() -> LogError {
 #[derive(Debug)]
 pub struct RaftNode {
     node_id: NodeId,
-    peers: Vec<NodeId>,
+    pub(super) peers: Vec<NodeId>,
     store: Arc<EmbeddedLogStore>,
     transport: Arc<dyn RaftTransport>,
     hook: Option<Arc<dyn ApplyHook>>,
@@ -60,6 +60,10 @@ pub struct RaftNode {
     resigned: AtomicBool,
     /// Whether a task is dropping old entries.
     compacting: Arc<AtomicBool>,
+    /// Directory of the journal, once there is one.
+    pub(super) root: Option<PathBuf>,
+    /// Held while a snapshot is written.
+    pub(super) exporting: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct CoreHandle(Core);
@@ -78,7 +82,7 @@ impl Drop for RaftNode {
     }
 }
 
-fn membership(node_id: NodeId, peers: &[NodeId]) -> Membership {
+pub(super) fn membership(node_id: NodeId, peers: &[NodeId]) -> Membership {
     let members: BTreeSet<NodeId> = peers.iter().copied().chain([node_id]).collect();
     Membership::new_with_defaults(vec![members], [])
 }
@@ -110,6 +114,8 @@ impl RaftNode {
             core: OnceCell::new(),
             resigned: false.into(),
             compacting: Arc::default(),
+            root: None,
+            exporting: Arc::default(),
         }
     }
 
@@ -147,6 +153,7 @@ impl RaftNode {
         let populated = streams.read_dir()?.next().transpose()?.is_some();
         let members = membership(self.node_id, &self.peers);
         let loaded = Journal::open(journal, self.node_id, &self.peers, &members, populated).await?;
+        self.root = journal.parent().map(Path::to_owned);
         self.journal = Arc::clone(&loaded.journal);
         let mut machine = self.new_machine();
         machine.restore(loaded).await?;
@@ -206,7 +213,7 @@ impl RaftNode {
     }
 
     /// The running consensus core, started on first use.
-    async fn core(&self) -> LogResult<&Core> {
+    pub(super) async fn core(&self) -> LogResult<&Core> {
         let handle = self
             .core
             .get_or_try_init(|| async {
@@ -743,7 +750,7 @@ impl RaftNode {
         Ok(applied)
     }
 
-    fn durable_and_healthy(&self) -> LogResult<()> {
+    pub(super) fn durable_and_healthy(&self) -> LogResult<()> {
         if !self.journal.is_durable() {
             return Err(err("no durable journal"));
         }

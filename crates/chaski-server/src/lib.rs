@@ -223,7 +223,7 @@ pub async fn spawn_quorum_server<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    config.data_dir = config.data_dir.join("quorum-server-v1");
+    config.data_dir = config.data_dir.join(QUORUM_DIR);
     launch(config, cluster, shutdown, true).await
 }
 
@@ -970,6 +970,48 @@ pub fn prepare_split_storage(data: &Path, source: Option<&Path>) -> anyhow::Resu
         None => chaski_core::volumes::initialize(data, metadata)?,
     }
     Ok(())
+}
+
+/// Data directory of a quorum member, below the configured one.
+const QUORUM_DIR: &str = "quorum-server-v1";
+
+/// Reads a whole cluster snapshot and compares it with its manifest.
+///
+/// # Errors
+/// Names what is damaged, missing or not expected.
+pub fn verify_cluster_snapshot(
+    package: &Path,
+) -> anyhow::Result<chaski_core::snapshot::SnapshotManifest> {
+    Ok(chaski_core::snapshot::verify(package)?)
+}
+
+/// Creates the data of one quorum member from a cluster snapshot, below the empty or missing
+/// directory `data`. The member that `cluster` describes can then start on `data`.
+///
+/// # Errors
+/// Refuses a damaged or incomplete package, a package of other members, and a directory that
+/// holds data of a quorum member. Nothing is created then.
+pub fn restore_cluster_snapshot(
+    package: &Path,
+    data: &Path,
+    cluster: &ClusterConfig,
+) -> anyhow::Result<chaski_core::snapshot::SnapshotManifest> {
+    let peers: Vec<_> = cluster.peers.keys().copied().collect();
+    Ok(chaski_core::cluster_snapshot::restore(
+        package,
+        &data.join(QUORUM_DIR),
+        cluster.node_id,
+        &peers,
+        // The files that `launch` opens for the handlers it registers.
+        &[
+            (schema_replication::PREFIX, "schemas.redb"),
+            (chaski_auth::SECURITY_KIND, "security.redb"),
+            (stream_access::KIND, "stream-access.redb"),
+            (ACTIONS_KIND, "actions.redb"),
+            (REGISTRY_KIND, "control-plane.redb"),
+            (KV_KIND, "state.redb"),
+        ],
+    )?)
 }
 
 /// Run the selected server profile with shared stream and transport semantics.

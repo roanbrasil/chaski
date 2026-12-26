@@ -8,6 +8,7 @@ use std::path::Path;
 
 use aes_gcm::aead::{Aead as _, Generate as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use chaski_core::snapshot::StoreWriter;
 use chaski_core::{RecordStore, RegistryStore};
 
 use crate::privacy::configured_kek;
@@ -87,6 +88,11 @@ impl SealedStore {
 }
 
 impl RegistryStore for SealedStore {
+    fn export(&self, prefix: &str) -> Result<StoreWriter, String> {
+        // Values stay sealed.
+        self.store.export(prefix)
+    }
+
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         self.store
             .read(key)?

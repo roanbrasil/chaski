@@ -11,16 +11,18 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use chaski_log::snapshot::{StoreExport, StoreWriter};
 use chaski_log::{
     AppendReceipt, ApplyHook, DedupKey, EmbeddedLogStore, FsyncPolicy, IdempotencyRecord, LogError,
     LogRecord, LogResult, RaftCommand, RaftNode, StreamConfig, StreamId, StreamMetadata,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 use twox_hash::XxHash3_64;
 
 use super::Broker;
 use super::consumer::{CONSUMER_OP, ConsumerOp};
+use crate::cluster_snapshot::{META_FILE, control_file};
 use crate::error::{BrokerError, BrokerResult};
 
 /// How long a request waits for a freshly elected leader to apply its inherited entries.
@@ -45,6 +47,19 @@ pub trait ControlHandler: Send + Sync + std::fmt::Debug {
     /// # Errors
     /// A failure marks the node as faulted until it restarts and replays.
     async fn apply(&self, kind: &str, body: &str) -> LogResult<()>;
+
+    /// Fixes the state built by [`ControlHandler::apply`] for a cluster snapshot, and only that:
+    /// what this node keeps for itself must stay out. Runs between two entries, so it should
+    /// only open a read transaction and leave the copying to the returned writer.
+    ///
+    /// # Errors
+    /// Returns storage errors. The default fails, so state without an export stops the snapshot
+    /// instead of being left out.
+    fn export(&self) -> LogResult<StoreWriter> {
+        Err(LogError::Raft(
+            "a control handler does not support snapshots".to_owned(),
+        ))
+    }
 }
 
 /// Kind prefixes the broker keeps for itself.
@@ -52,6 +67,14 @@ const RESERVED_KINDS: [&str; 4] = ["raft.", "stream.", "consumer.", "broker."];
 
 /// Deduplication receipt of one applied entry, waiting for its metadata commit.
 type Pending = (u64, Option<(StreamId, String, IdempotencyRecord)>);
+
+/// Work for [`write_applied`], in log order.
+#[derive(Debug)]
+enum Work {
+    Applied(Pending),
+    /// Answers once everything before it is in the metadata store.
+    Settled(oneshot::Sender<()>),
+}
 
 /// Replication state attached to a clustered [`Broker`].
 #[derive(Debug, Default)]
@@ -66,10 +89,14 @@ pub(super) struct Replication {
     handlers: std::sync::RwLock<Vec<(String, Arc<dyn ControlHandler>)>>,
 }
 
+fn writer_stopped() -> LogError {
+    LogError::Raft("replication writer stopped".to_owned())
+}
+
 #[derive(Debug)]
 struct BrokerHook {
     broker: Weak<Broker>,
-    writer: mpsc::UnboundedSender<Pending>,
+    writer: mpsc::UnboundedSender<Work>,
 }
 
 #[async_trait::async_trait]
@@ -151,8 +178,32 @@ impl ApplyHook for BrokerHook {
             }
         };
         self.writer
-            .send((index, work))
-            .map_err(|_| LogError::Raft("replication writer stopped".to_owned()))
+            .send(Work::Applied((index, work)))
+            .map_err(|_| writer_stopped())
+    }
+
+    async fn export(&self) -> LogResult<Vec<StoreExport>> {
+        let Some(broker) = self.broker.upgrade() else {
+            return Err(LogError::Raft("broker stopped".to_owned()));
+        };
+        let (settled, wait) = oneshot::channel();
+        self.writer
+            .send(Work::Settled(settled))
+            .map_err(|_| writer_stopped())?;
+        wait.await.map_err(|_| writer_stopped())?;
+        let mut stores = vec![StoreExport::new(
+            META_FILE.to_owned(),
+            broker.meta.export()?,
+        )];
+        let handlers = broker
+            .replication
+            .handlers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (prefix, handler) in handlers.iter() {
+            stores.push(StoreExport::new(control_file(prefix), handler.export()?));
+        }
+        Ok(stores)
     }
 }
 
@@ -160,19 +211,31 @@ impl ApplyHook for BrokerHook {
 ///
 /// Receipts of one drain are committed concurrently so the metadata writer groups
 /// them. The applied marker advances only after every receipt up to it is durable.
-async fn write_applied(broker: Weak<Broker>, mut work: mpsc::UnboundedReceiver<Pending>) {
+async fn write_applied(broker: Weak<Broker>, mut work: mpsc::UnboundedReceiver<Work>) {
     while let Some(first) = work.recv().await {
-        let mut batch = vec![first];
-        while batch.len() < 512 {
-            let Ok(next) = work.try_recv() else {
-                break;
-            };
-            batch.push(next);
+        let mut batch = Vec::new();
+        let mut waiting = None;
+        let mut next = Some(first);
+        while let Some(item) = next {
+            match item {
+                Work::Applied(pending) => batch.push(pending),
+                Work::Settled(answer) => {
+                    waiting = Some(answer);
+                    break;
+                }
+            }
+            next = (batch.len() < 512).then(|| work.try_recv().ok()).flatten();
         }
+        let Some(last) = batch.last().map(|(index, _)| *index) else {
+            // Everything earlier was committed, or this task would have ended.
+            if let Some(answer) = waiting {
+                let _ = answer.send(());
+            }
+            continue;
+        };
         let Some(broker) = broker.upgrade() else {
             return;
         };
-        let last = batch.last().map_or(0, |(index, _)| *index);
         let mut commits = tokio::task::JoinSet::new();
         for (_, item) in batch {
             let Some((stream, id, record)) = item else {
@@ -218,6 +281,9 @@ async fn write_applied(broker: Weak<Broker>, mut work: mpsc::UnboundedReceiver<P
         {
             warn!(error = %e, "replication marker was not committed");
             return;
+        }
+        if let Some(answer) = waiting {
+            let _ = answer.send(());
         }
     }
 }
