@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { ChaskiClient } from "../dist/index.js";
 
 const baseUrl = process.env.CHASKI_HTTP_ENDPOINT;
@@ -33,4 +34,28 @@ test("TypeScript SDK end-to-end against live Chaski server", { skip: !baseUrl },
 
   const topo = await client.topology();
   assert.ok(topo.nodes.some((n) => n.id === "broker:chaski"));
+});
+
+test("a failed publication names the ID for the next attempt", async (t) => {
+  const sent = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    sent.push(JSON.parse(body).id);
+    // The first answer is lost on the way, the later ones are errors.
+    if (sent.length === 1) return req.socket.destroy();
+    res.writeHead(503).end();
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  t.after(() => server.close());
+  const client = new ChaskiClient({ baseUrl: `http://127.0.0.1:${server.address().port}` });
+  const failure = (opts) => client.publish("orders", "order.created", {}, opts).then(assert.fail, (e) => e);
+
+  const lost = await failure();
+  const refused = await failure({ id: lost.eventId });
+  const other = await failure();
+  assert.match(sent[0], /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.deepEqual(sent, [refused.eventId, lost.eventId, other.eventId]);
+  assert.equal(refused.status, 503);
+  assert.notEqual(other.eventId, lost.eventId);
 });
