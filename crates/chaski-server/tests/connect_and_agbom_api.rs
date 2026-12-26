@@ -119,14 +119,20 @@ async fn chaski_connect_streaming_rag_enricher_iceberg_sink_and_agbom_e2e() {
         StatusCode::ACCEPTED
     );
 
-    let node: Value = client
-        .get(format!("{base}/v1/db/nodes/cust-initech"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // Connectors work after the publication was answered.
+    let eventually = async |path: &str, done: &dyn Fn(&Value) -> bool| {
+        for _ in 0..200 {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            if let Ok(body) = response.json::<Value>().await
+                && done(&body)
+            {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{path} never had the result");
+    };
+    let node = eventually("/v1/db/nodes/cust-initech", &|b| b["label"].is_string()).await;
     assert_eq!(node["label"], "Initech Corp");
 
     // 6. Publish ticket event -> automatically enriched with ChaskiDB GraphRAG & buffered in Iceberg sink
@@ -149,16 +155,11 @@ async fn chaski_connect_streaming_rag_enricher_iceberg_sink_and_agbom_e2e() {
         StatusCode::ACCEPTED
     );
 
-    let enriched_events: Value = client
-        .get(format!(
-            "{base}/v1/namespaces/default/streams/tickets.enriched/events"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let enriched_events = eventually(
+        "/v1/namespaces/default/streams/tickets.enriched/events",
+        &|b| b["events"][0].is_object(),
+    )
+    .await;
     let ctx_text = enriched_events["events"][0]["payload"]["_chaskidb_context"]["context_text"]
         .as_str()
         .unwrap();

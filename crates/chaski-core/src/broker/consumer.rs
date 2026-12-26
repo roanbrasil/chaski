@@ -174,7 +174,7 @@ impl Broker {
     }
 
     /// Moves a cursor without a lease (initial position, skipped or expired records).
-    pub(super) async fn group_advance(
+    pub(crate) async fn group_advance(
         &self,
         id: &StreamId,
         group: &str,
@@ -240,7 +240,7 @@ impl Broker {
     }
 
     /// Positions a group by hand.
-    pub(super) async fn group_set_cursor(
+    pub(crate) async fn group_set_cursor(
         &self,
         id: &StreamId,
         group: &str,

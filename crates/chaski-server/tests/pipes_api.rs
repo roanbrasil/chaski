@@ -78,11 +78,16 @@ async fn declarative_event_pipes_auto_route_published_events_e2e() {
         .await
         .unwrap();
 
-    let vip_events = srv
-        .broker
-        .read_events("default", "orders.vip", 1, 10)
-        .await
-        .unwrap();
+    // The pipe works after the publication was answered.
+    let mut vip_events = Vec::new();
+    for _ in 0..200 {
+        let read = srv.broker.read_events("default", "orders.vip", 1, 10);
+        vip_events = read.await.unwrap_or_default();
+        if !vip_events.is_empty() && srv.pipes.list(None)[0].forwarded_count == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(vip_events.len(), 1);
     let ev = vip_events[0].event.as_ref().unwrap();
     assert_eq!(ev.event_type, "order.vip_flagged");

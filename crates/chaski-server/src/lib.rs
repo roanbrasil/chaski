@@ -424,6 +424,7 @@ where
     let scheduler =
         Arc::new(EventScheduler::new(Arc::clone(&broker)).with_durable(durable("schedules"))?);
     let pipes = Arc::new(EventPipeEngine::new(Arc::clone(&broker)).with_durable(durable("pipes"))?);
+    pipes.start();
     let sagas = Arc::new(SagaOrchestrator::new(Arc::clone(&broker)));
     if let Err(err) = sagas.rebuild_all().await {
         tracing::error!(error = %err, "sagas could not be restored");
@@ -523,11 +524,15 @@ where
     )?;
     let boundary =
         boundary::Boundary::new(access, Arc::clone(&security), Some(Arc::clone(&ai_gateway)))?;
-    let connectors = Arc::new(connect_http::ConnectorEngine::new(
-        Arc::clone(&broker),
-        Arc::clone(&chaskidb),
-        &config.data_dir,
-    ));
+    let connectors = Arc::new(
+        connect_http::ConnectorEngine::new(
+            Arc::clone(&broker),
+            Arc::clone(&chaskidb),
+            &config.data_dir,
+        )
+        .with_durable(durable("connectors"))?,
+    );
+    connectors.start();
     let wiretaps = Arc::new(WireTapEngine::new(Arc::clone(&broker)));
     let splitters = Arc::new(MessageSplitterEngine::new(Arc::clone(&broker)));
     let priority_queues = Arc::new(PriorityQueueEngine::new());
@@ -588,11 +593,9 @@ where
             Arc::clone(&broker_for_task),
             Arc::clone(&schema_for_task),
             Arc::clone(&sec_for_task),
-            Arc::clone(&pipes_for_task),
             Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
             Arc::clone(&webhooks),
-            Arc::clone(&connectors),
             Arc::clone(&wiretaps),
             Arc::clone(&splitters),
         )
