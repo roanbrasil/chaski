@@ -70,7 +70,7 @@ impl PropertyFilter {
     }
 }
 
-fn resolve_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+pub(crate) fn resolve_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let mut curr = root;
     for seg in path.split('.') {
         curr = curr.get(seg)?;

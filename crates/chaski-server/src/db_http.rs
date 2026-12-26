@@ -25,6 +25,7 @@ pub fn build_db_router(db: Arc<ChaskiDb>) -> Router {
     let state = DbState { db };
     Router::new()
         .route("/v1/db/impact", post(impact))
+        .route("/v1/db/impact/query", post(query_impact))
         .route("/v1/db/revision", get(knowledge_revision))
         .route("/v1/db/nodes", get(list_nodes).post(upsert_node))
         .route("/v1/db/nodes/{id}", get(get_node).delete(delete_node))
@@ -56,8 +57,15 @@ struct NodesQuery {
 }
 
 async fn impact(Json(req): Json<chaski_db::impact::ImpactRequest>) -> Json<Value> {
-    let reason = req.evaluate();
-    Json(json!({"invalidate":reason!=chaski_db::impact::Impact::Keep,"reason":reason}))
+    impact_answer(&req.evaluate())
+}
+
+async fn query_impact(Json(req): Json<chaski_db::impact::QueryImpactRequest>) -> Json<Value> {
+    impact_answer(&req.evaluate())
+}
+
+fn impact_answer(reason: &chaski_db::impact::Impact) -> Json<Value> {
+    Json(json!({"invalidate":*reason!=chaski_db::impact::Impact::Keep,"reason":reason}))
 }
 
 async fn knowledge_revision(
