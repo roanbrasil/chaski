@@ -86,17 +86,6 @@ Use um servidor isolado sem autenticação externa, perfil selecionado e um volu
 cargo run --locked --release -p chaski-client --example latency -- http://127.0.0.1:50051 1000 1024
 ```
 
-Teste local de referência em Docker AMD64, cliente e broker em build de desenvolvimento, uma partição, um produtor e um consumidor, payload de 1 KiB e fsync por intervalo. Valores em ms, formatados na ordem p50 / p95 / p99.
-
-| Perfil | Publicação | Até recebimento | ACK | Ciclos/s |
-|---|---|---|---|---:|
-| default | 6,10 / 10,14 / 13,41 | 9,74 / 14,77 / 17,90 | 5,18 / 9,14 / 11,89 | 63,66 |
-| lightweight | 6,33 / 10,39 / 15,05 | 9,65 / 14,91 / 18,92 | 5,45 / 9,43 / 12,69 | 57,05 |
-
-Uma amostra do perfil leve levou cerca de 1 segundo até o recebimento. Antes de ativar TCP_NODELAY a mediana de recebimento era 46,52 ms no completo e 47,01 ms no leve. Houve compilação concorrente na máquina. Esses resultados são de uma rodada por perfil, servem para investigar regressões e não estimam capacidade máxima, desempenho do Pi ou latência de quórum. Repita com o mesmo hardware e política de disco, registrando também piores casos e falhas.
-
-Consulte também os [benchmarks de armazenamento e contexto](../benchmarks/latency.md).
-
 ## Imagens de prévia
 
 Uma tag de versão pode incluir apenas Linux AMD64. O workflow `Container preview` cria imagens em máquinas nativas, testa os dois perfis e só publica o índice combinado após sucesso em ambas. Para uma execução aprovada, use o SHA completo do commit da execução. Confira a presença de `linux/arm64` e `linux/amd64` antes de instalar.

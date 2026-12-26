@@ -73,25 +73,8 @@ to the new tables at the first start. Going back to an earlier version restarts 
   a vote that a majority had granted. Otherwise the member votes for itself in that term, which it can
   then grant to nobody else.
 
-The pause with 1 KiB events, three members in one process, NVMe, three snapshots each. Other work kept
-the machine at a load average of about 30 (2026-12-26), so read these as orders of magnitude:
-
-| Events | Partitions | Member | Pause (ms) | Whole snapshot (s) | Slowest probe (ms) |
-|---:|---:|---|---:|---:|---:|
-| 20,000 | 8 | none | - | - | 16-20 |
-| 20,000 | 8 | follower | 30-58 | 0.9 | 29-98 |
-| 20,000 | 8 | leader | 30-35 | 1.0-1.1 | 48-78 |
-| 100,000 | 8 | none | - | - | 34-44 |
-| 100,000 | 8 | follower | 45-87 | 1.6-1.7 | 51-55 |
-| 100,000 | 8 | leader | 55-69 | 1.8-2.7 | 84-109 |
-| 20,000 | 128 | none | - | - | 25-48 |
-| 20,000 | 128 | follower | 21-42 | 7.4-8.0 | 33-76 |
-| 20,000 | 128 | leader | 30-40 | 7.7-8.2 | 35-107 |
-
-The deduplication keys are copied during the pause, so it grows with their number. Runs with 512
-partitions did not finish within their time limit of 60 to 100 seconds, so there is no figure for them.
-
-The probe is one writer that publishes to the leader during the snapshot. Run it with
+The deduplication keys are copied during the pause, so it grows with their number. To measure the pause
+and the slowest publication of one writer during a snapshot, run
 `cargo run --release -p chaski-core --example snapshot_pause -- <directory> <events> <partitions>`.
 
 ## No snapshot transfer
@@ -117,31 +100,6 @@ entries.
   acknowledged entry. Builds with debug assertions stop the old leader instead.
 
 The member list is fixed at start. Changing it needs a new cluster.
-
-## Commit latency before and after
-
-`examples/raft_commit_bench.rs`: three nodes with journals in one process, 1 KiB records, one per
-proposal. Seven runs of each engine, alternating, on a shared machine with a load average of 35 to 100
-(2026-12-24). Medians of the runs:
-
-| writers | commits/s before | after | p50 before | after | p99 before | after |
-|---|---|---|---|---|---|---|
-| 1 | 87 | 118 | 11.0 ms | 8.0 ms | 23.3 ms | 20.6 ms |
-| 16 | 781 | 661 | 19.5 ms | 23.9 ms | 32.7 ms | 38.7 ms |
-| 64 | 2718 | 2414 | 23.2 ms | 26.5 ms | 34.5 ms | 37.2 ms |
-
-The load makes the absolute numbers useless as a capacity figure.
-
-Concurrent writers were slower because each disk sync carried fewer commits: 2.5 instead of 3.0 with
-16 writers. The first caller to come back started a sync alone. The short wait described above fixes
-that. Measured again with it, in memory and with every `fsync` replaced by a 5 ms sleep, so that the
-disk does not vary (medians of 5 alternating runs, 2026-12-24):
-
-| writers | commits/s before | after | p50 before | after | p99 before | after |
-|---|---|---|---|---|---|---|
-| 1 | 133 | 163 | 6.5 ms | 5.5 ms | 15.6 ms | 11.3 ms |
-| 16 | 1624 | 1618 | 9.9 ms | 10.0 ms | 22.0 ms | 18.1 ms |
-| 64 | 5854 | 5838 | 10.7 ms | 10.8 ms | 27.1 ms | 21.7 ms |
 
 ## Tests
 
