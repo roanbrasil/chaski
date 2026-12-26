@@ -11,6 +11,7 @@ export interface ChaskiClientOptions {
 
 export interface PublishOptions {
   namespace?: string;
+  /** The broker stores an ID once per stream. The client makes a new one if it is missing. */
   id?: string;
   partitionKey?: string;
   taskId?: string;
@@ -36,6 +37,21 @@ export class ChaskiError extends Error {
     this.name = "ChaskiError";
   }
 }
+
+/** A random UUID. `crypto.randomUUID` is missing in browsers on pages without HTTPS. */
+function newId(): string {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+}
+
+/** `publish` failed. The event may be stored even so, for example if only the answer was lost. */
+export type PublishError = Error & {
+  /** To try again, publish the same event with this `id`. The broker then stores it once. */
+  eventId: string;
+};
 
 export class ChaskiClient {
   private readonly baseUrl: string;
@@ -103,7 +119,8 @@ export class ChaskiClient {
     });
   }
 
-  publish(
+  /** Publishes one event. Every error is a `PublishError` and has the ID of the event. */
+  async publish(
     stream: string,
     eventType: string,
     payload: unknown,
@@ -111,16 +128,21 @@ export class ChaskiClient {
   ): Promise<{ message_id: string; partition: number; sequence: number; deduplicated: boolean }> {
     const ns = encodeURIComponent(opts.namespace ?? this.namespace);
     const st = encodeURIComponent(stream);
-    return this.request("POST", `/v1/namespaces/${ns}/streams/${st}/events`, {
-      id: opts.id ?? "",
-      type: eventType,
-      source: opts.source ?? `agent://${this.agentId || "ts-sdk"}`,
-      partition_key: opts.partitionKey ?? "",
-      task_id: opts.taskId ?? "",
-      correlation_id: opts.correlationId ?? "",
-      causation_id: opts.causationId ?? "",
-      payload,
-    });
+    const id = opts.id || newId();
+    try {
+      return await this.request("POST", `/v1/namespaces/${ns}/streams/${st}/events`, {
+        id,
+        type: eventType,
+        source: opts.source ?? `agent://${this.agentId || "ts-sdk"}`,
+        partition_key: opts.partitionKey ?? "",
+        task_id: opts.taskId ?? "",
+        correlation_id: opts.correlationId ?? "",
+        causation_id: opts.causationId ?? "",
+        payload,
+      });
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { eventId: id });
+    }
   }
 
   /** Returns one page of at most 500 events. Use `iterEvents` to read a whole stream. */

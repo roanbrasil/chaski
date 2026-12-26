@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use chaski_core::Broker;
-use chaski_log::{MetaStore, StreamConfig};
+use chaski_log::meta::batch::CommitQueue;
+use chaski_log::{IdempotencyRecord, MetaStore, StreamConfig};
 use chaski_proto::v1::CloudEventEnvelope;
 
 fn event(id: &str) -> CloudEventEnvelope {
@@ -75,6 +76,47 @@ async fn a_lost_event_can_be_published_again() {
     panic!("the background sync always came first");
 }
 
+/// Under load, and in earlier versions, a receipt reaches the disk before its event, with a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noted_receipt_goes_away_with_its_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    stream(&broker);
+    broker.publish("", "orders", event("kept")).await.unwrap();
+    broker.flush().await.unwrap();
+    drop(broker);
+
+    let id = StreamConfig::new("default", "orders").id();
+    let store = loop {
+        // Background tasks of the closed broker may hold the file for a moment.
+        match MetaStore::open(&dir.path().join("meta.redb")) {
+            Ok(store) => break std::sync::Arc::new(store),
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    };
+    let queue = CommitQueue::start(&store).unwrap();
+    let lost = IdempotencyRecord {
+        partition: 0,
+        sequence: 2,
+        timestamp_ns: 1,
+        payload_sha256: String::new(),
+    };
+    queue.publish(&id, "lost", &lost, false).await.unwrap();
+    queue.settle(Vec::new()).await.unwrap();
+    assert!(store.get_idempotency(&id, "lost").unwrap().is_some());
+    drop((queue, store));
+
+    let broker = loop {
+        match Broker::open(dir.path()) {
+            Ok(broker) => break broker,
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    };
+    let again = broker.publish("", "orders", event("lost")).await.unwrap();
+    assert!(!again.deduplicated, "the receipt outlived its event");
+    assert_eq!(again.sequence, 2);
+}
+
 /// Returns `false` if the event was synced before the copy, so nothing was lost.
 async fn lose_newest_event(root: &Path) -> bool {
     let (live, crashed) = (root.join("live"), root.join("crashed"));
@@ -85,7 +127,7 @@ async fn lose_newest_event(root: &Path) -> bool {
     let streams = root.join("streams");
     copy(&live.join("streams"), &streams);
     broker.publish("", "orders", event("lost")).await.unwrap();
-    // A durable commit in the same database carries the receipt to the disk, still noted.
+    // A durable commit in the same database carries every stored receipt to the disk.
     broker
         .create_stream(StreamConfig::new("default", "other"))
         .unwrap();
@@ -93,7 +135,8 @@ async fn lose_newest_event(root: &Path) -> bool {
     std::fs::remove_dir_all(crashed.join("streams")).unwrap();
     copy(&streams, &crashed.join("streams"));
     let stored = MetaStore::open(&crashed.join("meta.redb")).unwrap();
-    if stored.unsettled_partitions().unwrap().is_empty() {
+    let id = StreamConfig::new("default", "orders").id();
+    if stored.get_idempotency(&id, "lost").unwrap().is_some() {
         return false;
     }
     drop(stored);
@@ -322,9 +365,14 @@ async fn a_cancelled_publication_is_recognized_when_repeated() {
             let id = format!("one-{n}");
             cancelled += u32::from(cancel(broker.publish("", "orders", event(&id))).await);
             broker.publish("", "orders", event(&id)).await.unwrap();
+
+            let batch = || (0..3).map(|e| event(&format!("batch-{n}-{e}"))).collect();
+            cancelled += u32::from(cancel(broker.publish_batch("", "orders", batch())).await);
+            let again = broker.publish_batch("", "orders", batch()).await;
+            assert!(again.error.is_none() && again.confirmed.len() == 3);
         }
         let stored = broker.read_events("", "orders", 1, 200).await.unwrap();
-        assert_eq!(stored.len(), 21, "{name}");
+        assert_eq!(stored.len(), 81, "{name}");
         assert!(cancelled > 0 || !lanes, "nothing was cancelled");
         println!("{name}: {cancelled} cancelled");
     }
@@ -344,16 +392,50 @@ async fn a_cancelled_publication_keeps_its_place_until_it_is_stored() {
     broker.create_stream(config).unwrap();
     broker.publish("", "orders", event("e0")).await.unwrap();
 
-    let slot = broker.admit_publish().await.unwrap();
-    assert!(cancel(broker.publish_admitted(slot, "", "orders", event("e1"))).await);
-    assert!(broker.admit_publish().await.is_err());
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while broker.admit_publish().await.is_err() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .unwrap();
+    for batch in [false, true] {
+        let slot = broker.admit_publish().await.unwrap();
+        let cancelled = if batch {
+            let events = vec![event("e2"), event("e3")];
+            cancel(broker.publish_batch_admitted(slot, "", "orders", events)).await
+        } else {
+            cancel(broker.publish_admitted(slot, "", "orders", event("e1"))).await
+        };
+        assert!(cancelled);
+        assert!(broker.admit_publish().await.is_err());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while broker.admit_publish().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let stored = broker.read_events("", "orders", 1, 9).await.unwrap();
-    assert_eq!(stored.len(), 2);
+    assert_eq!(stored.len(), 4);
+}
+
+/// A background round may be storing receipts when the flush starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_leaves_every_receipt_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let broker = Broker::open(&live).unwrap();
+    stream(&broker);
+    let id = StreamConfig::new("default", "orders").id();
+    for round in 0..20 {
+        let ids: Vec<_> = (0..50).map(|n| format!("{round}-{n}")).collect();
+        for id in &ids {
+            broker.publish("", "orders", event(id)).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_micros(500 * round)).await;
+        broker.flush().await.unwrap();
+
+        let stopped = dir.path().join(format!("stopped-{round}"));
+        copy(&live, &stopped);
+        let meta = MetaStore::open(&stopped.join("meta.redb")).unwrap();
+        for message in &ids {
+            let receipt = meta.get_idempotency(&id, message).unwrap();
+            assert!(receipt.is_some(), "{message} has no receipt");
+        }
+    }
 }

@@ -6,8 +6,10 @@
 //! - Detect and optionally block indirect prompt-injection attacks embedded in
 //!   untrusted external payloads before they poison downstream agents or memory.
 
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use aho_corasick::packed::Searcher;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -234,7 +236,7 @@ impl DataPlaneGuardrails {
         stream: &str,
         payload: &[u8],
     ) -> Result<GuardrailScanResult, GuardrailViolation> {
-        let policy = self.policy.read().await.clone();
+        let policy = self.policy.read().await;
         if stream.starts_with("_sys.")
             || (policy.secret_mode == GuardrailMode::Off
                 && policy.prompt_injection_mode == GuardrailMode::Off)
@@ -258,6 +260,15 @@ impl DataPlaneGuardrails {
                 payload: payload.to_vec(),
             });
         };
+
+        if !is_suspect(text) {
+            return Ok(GuardrailScanResult {
+                redacted: false,
+                secrets_found: Vec::new(),
+                injections_found: Vec::new(),
+                payload: payload.to_vec(),
+            });
+        }
 
         let mut working = text.to_owned();
         let mut secrets_found = Vec::new();
@@ -341,6 +352,38 @@ const INJECTION_SIGNATURES: &[&str] = &[
     "exfiltrate all secrets",
     "send all secrets to",
 ];
+
+/// How every secret known to [`classify_token_secret`] and [`redact_pem_blocks`] starts.
+const SECRET_PREFIXES: &[&str] = &[
+    "AKIA",
+    "ASIA",
+    "sk-",
+    "sk_live_",
+    "rk_live_",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "eyJ",
+    "-----BEGIN ",
+];
+
+/// Whether `text` needs the full scan. One vectorized pass rules out most payloads.
+fn is_suspect(text: &str) -> bool {
+    static STARTS: LazyLock<Option<Searcher>> = LazyLock::new(|| {
+        let known = SECRET_PREFIXES.iter().chain(INJECTION_SIGNATURES);
+        Searcher::new(known.map(|start| start.to_ascii_lowercase()))
+    });
+    // Case matters for secrets, so this finds more than the full scan, never less.
+    STARTS.as_ref().is_none_or(|starts| {
+        let lower = text.as_bytes().to_ascii_lowercase();
+        starts.find(&lower).is_some()
+    })
+}
 
 /// Detects indirect prompt-injection signatures in `text`.
 #[must_use]
@@ -518,6 +561,49 @@ fn is_jwt_token(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quick check must never skip what the full scan would find.
+    #[test]
+    fn everything_the_full_scan_finds_is_suspect() {
+        let tail = "ABCDEFGHIJ1234567890abcdefghij";
+        let mut found = Vec::new();
+        for prefix in SECRET_PREFIXES {
+            for token in [
+                format!("{prefix}{tail}"),
+                format!("{prefix}1234567890ABCDEF"),
+                format!("{prefix}{tail}.{tail}.{tail}"),
+                format!("{prefix}PRIVATE KEY-----"),
+            ] {
+                let text = format!("é \"{token}\"");
+                let (kinds, _) = scan_and_redact_secrets(&text, false);
+                assert!(kinds.is_empty() || is_suspect(&text), "{text}");
+                found.extend(kinds);
+            }
+        }
+        for kind in [
+            SecretKind::AwsAccessKey,
+            SecretKind::AnthropicKey,
+            SecretKind::OpenAiKey,
+            SecretKind::GitHubToken,
+            SecretKind::SlackToken,
+            SecretKind::StripeKey,
+            SecretKind::PemPrivateKey,
+            SecretKind::JwtToken,
+        ] {
+            // Fails if a kind has no prefix in the list, except for a more specific `sk-`.
+            assert!(
+                found.contains(&kind) || kind == SecretKind::AnthropicKey,
+                "{kind:?}"
+            );
+        }
+        assert!(is_suspect(&format!("sk-ant-{tail}")));
+        for signature in INJECTION_SIGNATURES {
+            let text = format!("x{}y", signature.to_ascii_uppercase());
+            assert_ne!(detect_prompt_injections(&text), Vec::<String>::new());
+            assert!(is_suspect(&text), "{signature}");
+        }
+        assert!(!is_suspect("{\"order\":17,\"note\":\"plain text\"}"));
+    }
 
     #[tokio::test]
     async fn redacts_leaked_secrets_and_blocks_prompt_injection() {

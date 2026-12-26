@@ -48,14 +48,15 @@ Built-in endpoints immediately available:
     ```ts
     import { ChaskiClient } from "@chaski/sdk";
 
-    const client = new ChaskiClient("http://127.0.0.1:8080");
+    const client = new ChaskiClient({ baseUrl: "http://127.0.0.1:8080" });
     await client.createStream("orders", { partitions: 2 });
 
-    await client.publish("orders", {
-      event_type: "order.created",
-      partition_key: "ord-42",
-      payload: { order_id: "ord-42", amount: 250.0 },
-    });
+    await client.publish(
+      "orders",
+      "order.created",
+      { order_id: "ord-42", amount: 250.0 },
+      { partitionKey: "ord-42" },
+    );
 
     const { events } = await client.readEvents("orders", { limit: 10 });
     console.log(events);
@@ -74,6 +75,33 @@ Built-in endpoints immediately available:
     ```
 
 ---
+
+### Try again without duplicates
+
+A connection can break after the event was stored but before the answer arrived. The broker stores an event ID once per stream. The SDKs make an ID before they send the event, and every error has it. Use it to publish the same event again:
+
+=== "Python SDK"
+
+    ```python
+    try:
+        client.publish("orders", "order.created", order)
+    except Exception as error:
+        client.publish("orders", "order.created", order, event_id=error.event_id)
+    ```
+
+=== "TypeScript SDK"
+
+    ```ts
+    import type { PublishError } from "@chaski/sdk";
+
+    try {
+      await client.publish("orders", "order.created", order);
+    } catch (error) {
+      await client.publish("orders", "order.created", order, { id: (error as PublishError).eventId });
+    }
+    ```
+
+If the program itself can stop between the attempts, make the ID from the fact, such as `order-42-created`. An agent that starts again then arrives at the same ID. The same ID with another payload is refused with status 409.
 
 ### Read a whole stream
 

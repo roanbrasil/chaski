@@ -1,5 +1,5 @@
 //! Group independent metadata writes already waiting for the same durable commit.
-use redb::ReadableTable;
+use redb::{ReadableTable, WriteTransaction};
 use std::{
     sync::{
         Arc, Mutex, PoisonError,
@@ -50,6 +50,7 @@ fn linger(max: u64, last: Duration, grouped: bool, age: Duration) -> Duration {
 
 use tokio::sync::{mpsc, oneshot};
 
+use super::held::Held;
 use super::settle::{self, Unsettled};
 use super::{
     CURSORS_TABLE, IDEMPOTENCY_TABLE, IN_FLIGHT_TABLE, MetaStore, cursor_key, in_flight_key,
@@ -60,6 +61,8 @@ use crate::{IdempotencyRecord, InFlightRecord, LogError, LogResult, StreamId};
 enum Change {
     /// Receipt key and value. The note is set if the event may not be synced yet.
     Publish(String, String, Option<Unsettled>),
+    /// Receipts of synced events.
+    Store(Vec<Held>),
     /// The events behind these receipts are synced.
     Settle(Vec<Unsettled>),
     Dispatch {
@@ -75,6 +78,28 @@ enum Change {
 
 type Pending = (Change, oneshot::Sender<LogResult<bool>>, Instant);
 
+fn store_held(
+    tx: &WriteTransaction,
+    items: &[Held],
+    generations: &mut settle::Generations,
+    ahead: &mut settle::Ahead,
+) -> LogResult<()> {
+    let mut receipts = tx.open_table(IDEMPOTENCY_TABLE).map_err(meta_error)?;
+    let mut stored = Vec::with_capacity(items.len());
+    for item in items {
+        // A deleted stream took its receipts along.
+        let note = item.note();
+        if generations.matches(tx, &note)? {
+            let value = serde_json::to_string(&item.receipt())?;
+            receipts
+                .insert(item.key(), value.as_str())
+                .map_err(meta_error)?;
+            stored.push(note);
+        }
+    }
+    settle::advance(tx, &stored, ahead)
+}
+
 fn commit(
     store: &MetaStore,
     requests: &[Pending],
@@ -84,7 +109,7 @@ fn commit(
     // Receipts of unsynced events need no sync of their own: both are recovered from the log.
     if requests
         .iter()
-        .all(|(op, _, _)| matches!(op, Change::Publish(_, _, Some(_))))
+        .all(|(op, _, _)| matches!(op, Change::Publish(_, _, Some(_)) | Change::Store(_)))
     {
         tx.set_durability(redb::Durability::None)
             .map_err(meta_error)?;
@@ -112,6 +137,12 @@ fn commit(
                     // `settle` opens the same table.
                     notes = None;
                     settle::settle(&tx, items, ahead)?;
+                    true
+                }
+                Change::Store(items) => {
+                    // `store_held` opens the same tables.
+                    receipts = None;
+                    store_held(&tx, items, &mut generations, ahead)?;
                     true
                 }
                 Change::Publish(key, value, note) => {
@@ -330,6 +361,37 @@ impl CommitQueue {
         }
         if let Some(note) = note {
             self.unsettled().push(note);
+        }
+        Ok(())
+    }
+
+    /// Stores receipts of synced events, and forgets them in memory. The next [`Self::settle`]
+    /// makes them durable.
+    ///
+    /// # Errors
+    /// Returns transaction errors. The receipts then wait in memory for the next attempt.
+    pub async fn store(&self, mut items: Vec<Held>) -> LogResult<()> {
+        /// Acknowledgments and leases share this writer and must not wait long.
+        const CHUNK: usize = 2048;
+        /// Receipts that are neighbors in the table share pages, so in order they write less. The
+        /// settled position waits for the whole window, which bounds what it has to remember.
+        const WINDOW: usize = 1 << 16;
+        let db = self
+            .store
+            .upgrade()
+            .ok_or_else(|| LogError::Meta("metadata store closed".into()))?;
+        for window in items.chunks_mut(WINDOW) {
+            window.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+        }
+        while !items.is_empty() {
+            let rest = items.split_off(items.len().min(CHUNK));
+            if let Err(err) = self.submit(Change::Store(items.clone())).await {
+                items.extend(rest);
+                db.keep_held(items);
+                return Err(err);
+            }
+            db.held.stored(&items);
+            items = rest;
         }
         Ok(())
     }

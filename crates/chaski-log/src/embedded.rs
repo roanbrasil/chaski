@@ -333,6 +333,16 @@ impl LogStore for EmbeddedLogStore {
     ) -> LogResult<AppendReceipt> {
         let handle = self.get_or_open_partition(stream, partition).await?;
         let mut log = handle.lock().await;
+        let bytes: usize = batch
+            .iter()
+            .map(|r| r.payload.len() + r.headers.len())
+            .sum();
+        // Before the append: a caller that gives up while it waits must leave nothing behind.
+        if !matches!(fsync, FsyncPolicy::Always)
+            && let Some(wait) = log.pace(u64::try_from(bytes).unwrap_or(u64::MAX))
+        {
+            tokio::time::sleep(wait).await;
+        }
         self.append_locked(&mut log, stream, partition, fsync, &batch)
     }
 
