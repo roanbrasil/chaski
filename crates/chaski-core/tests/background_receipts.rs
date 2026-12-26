@@ -392,15 +392,29 @@ async fn a_cancelled_publication_keeps_its_place_until_it_is_stored() {
     broker.create_stream(config).unwrap();
     broker.publish("", "orders", event("e0")).await.unwrap();
 
+    let mut expected = 1;
     for batch in [false, true] {
-        let slot = broker.admit_publish().await.unwrap();
-        let cancelled = if batch {
-            let events = vec![event("e2"), event("e3")];
-            cancel(broker.publish_batch_admitted(slot, "", "orders", events)).await
-        } else {
-            cancel(broker.publish_admitted(slot, "", "orders", event("e1"))).await
-        };
-        assert!(cancelled);
+        // The log writer is another thread, so a publication can be over at its first poll.
+        let mut cancelled = false;
+        for attempt in 0..100 {
+            // Renews the cooperative budget of tokio. Without it, a long series of attempts is
+            // interrupted before the publication begins, and that one keeps no place.
+            tokio::task::yield_now().await;
+            let slot = broker.admit_publish().await.unwrap();
+            let new = |n| event(&format!("{batch}-{attempt}-{n}"));
+            cancelled = if batch {
+                expected += 2;
+                let events = vec![new(0), new(1)];
+                cancel(broker.publish_batch_admitted(slot, "", "orders", events)).await
+            } else {
+                expected += 1;
+                cancel(broker.publish_admitted(slot, "", "orders", new(0))).await
+            };
+            if cancelled {
+                break;
+            }
+        }
+        assert!(cancelled, "nothing was cancelled");
         assert!(broker.admit_publish().await.is_err());
         tokio::time::timeout(Duration::from_secs(10), async {
             while broker.admit_publish().await.is_err() {
@@ -410,8 +424,8 @@ async fn a_cancelled_publication_keeps_its_place_until_it_is_stored() {
         .await
         .unwrap();
     }
-    let stored = broker.read_events("", "orders", 1, 9).await.unwrap();
-    assert_eq!(stored.len(), 4);
+    let stored = broker.read_events("", "orders", 1, 500).await.unwrap();
+    assert_eq!(stored.len(), expected);
 }
 
 /// A background round may be storing receipts when the flush starts.
