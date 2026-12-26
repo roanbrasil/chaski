@@ -319,6 +319,7 @@ async fn cancel(call: impl Future) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_flush_loses_no_receipt() {
     let dir = tempfile::tempdir().unwrap();
+    let mut cancelled = 0;
     for round in 0..10 {
         let live = dir.path().join(format!("live-{round}"));
         let crashed = dir.path().join(format!("crashed-{round}"));
@@ -331,7 +332,8 @@ async fn a_cancelled_flush_loses_no_receipt() {
         for id in ["first", "second"] {
             broker.publish("", "orders", keyed(id)).await.unwrap();
         }
-        assert!(cancel(broker.flush()).await);
+        // The disk works in another thread, so a flush can be over at its first poll.
+        cancelled += u32::from(cancel(broker.flush()).await);
         let stats = broker.compact_stream("", "orders").await.unwrap();
         assert_eq!(stats.records_removed, 1);
         copy(&live, &crashed);
@@ -343,6 +345,7 @@ async fn a_cancelled_flush_loses_no_receipt() {
             assert!(again.deduplicated, "stored twice in {}", after.display());
         }
     }
+    assert!(cancelled > 0, "nothing was cancelled");
 }
 
 /// A client that gives up and tries again must not store its event twice.
