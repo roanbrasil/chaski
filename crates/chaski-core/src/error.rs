@@ -8,6 +8,10 @@ pub type BrokerResult<T> = Result<T, BrokerError>;
 /// Errors returned by [`crate::Broker`].
 #[derive(Debug, Error)]
 pub enum BrokerError {
+    /// An event could not be delivered to another system.
+    #[error("delivery failed: {0}")]
+    Delivery(String),
+
     /// Underlying storage error.
     #[error("storage error: {0}")]
     Log(#[from] chaski_log::LogError),

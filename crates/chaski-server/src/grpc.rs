@@ -831,6 +831,7 @@ fn map_broker_err(err: BrokerError) -> Status {
         BrokerError::Timeout(_) => Status::deadline_exceeded(err.to_string()),
         BrokerError::ForkConflict { .. } => Status::failed_precondition(err.to_string()),
         BrokerError::ControlPlane(_)
+        | BrokerError::Delivery(_)
         | BrokerError::Log(
             chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
         ) => Status::unavailable(err.to_string()),

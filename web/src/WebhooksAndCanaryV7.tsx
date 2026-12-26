@@ -178,7 +178,10 @@ export function WebhooksAndCanaryV7View() {
                   <td className="mono">
                     {w.delivered_count} / {w.failed_count}
                   </td>
-                  <td className="mono">{w.last_status ?? "—"}</td>
+                  <td className="mono" title={w.last_error ?? undefined}>
+                    {w.last_status ?? "—"}
+                    {w.last_error ? " • waiting" : ""}
+                  </td>
                   <td>
                     <button
                       className="btn danger"

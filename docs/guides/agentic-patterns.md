@@ -32,6 +32,32 @@ client.create_pipe(
 - A pipe that copies everything slows down publishing to a very busy stream. It can also fall behind there and catch up later. Make sure that retention keeps the events until then.
 - After you delete a pipe, its consumer group stays in the list of consumers.
 
+### Outbound webhooks
+
+A webhook sends the matching events of a stream to an HTTP address, with a signature if it has a secret:
+
+```sh
+chaski webhook create orders https://example.com/hook --secret s3cr3t
+```
+
+- A webhook reads the log of its source stream. It sends every event, published over HTTP, gRPC, MCP or by a schedule, and works after the producer has its answer.
+- It starts with the events stored after its creation. The consumer group `webhook:<id>` keeps its position, so it goes on after a restart.
+- **An event can arrive more than once, for example after a crash.** The header `X-Chaski-Event-Id` stays the same. Use it to recognize a repetition.
+- Events of one partition with the same partition key arrive in order. Up to 16 events with different keys are sent at the same time.
+- `max_retries` is the number of attempts in quick succession. What follows depends on the answer:
+
+| Answer of the target | What happens |
+|---|---|
+| None, or 408, 425, 429, 502, 503, 504 | The webhook tries again, with pauses of up to 30 seconds, until it works |
+| Another 5xx | The same for 15 minutes, then the event goes to the dead letters |
+| 3xx or another 4xx | The event goes to the dead letters |
+
+- The later events of the partition wait during these pauses. `last_error` in the list of webhooks shows the reason.
+- The dead letters are in the stream `<source stream>.dlq`, with the group `webhook:<id>`. `failed_count` counts them.
+- If retention removes events before they are delivered, `missed_count` counts them. Keep events longer than the longest failure of the target that you expect.
+- In a cluster, the leader sends the events.
+- After you delete a webhook, its consumer group stays in the list of consumers.
+
 ---
 
 ## Agentic Orchestration & Reliability
