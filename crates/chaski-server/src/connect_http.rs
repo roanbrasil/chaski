@@ -7,9 +7,13 @@
 //! - `POST /admin/v1/connectors/{id}/flush` — Force-flush buffered micro-batches (for `lakehouse_sink`)
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
@@ -181,7 +185,15 @@ struct StoredConnector {
     record: ConnectorRecord,
     table_uuid: String,
     buffer: Vec<Value>,
+    /// Set after a failed write. Until then, new events do not start another attempt.
+    retry_at: Option<Instant>,
 }
+
+/// Events that a `lakehouse_sink` keeps in memory while its table cannot be written.
+const MAX_BUFFERED: usize = if cfg!(test) { 200 } else { 10_000 };
+
+/// Pause after a failed write. An attempt formats the whole buffer inside a publish request.
+const RETRY_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 
 /// Engine managing pluggable Chaski Connect stream connectors.
 #[derive(Debug)]
@@ -190,6 +202,8 @@ pub struct ConnectorEngine {
     chaskidb: Arc<ChaskiDb>,
     lakehouse_root: PathBuf,
     connectors: RwLock<HashMap<String, StoredConnector>>,
+    /// Held while a table is written: two connectors can share one.
+    writing: Mutex<()>,
     seq: AtomicU64,
 }
 
@@ -202,6 +216,7 @@ impl ConnectorEngine {
             chaskidb,
             lakehouse_root: data_dir.join("lakehouse"),
             connectors: RwLock::new(HashMap::new()),
+            writing: Mutex::default(),
             seq: AtomicU64::new(1),
         }
     }
@@ -266,6 +281,7 @@ impl ConnectorEngine {
                 record: record.clone(),
                 table_uuid: Uuid::now_v7().to_string(),
                 buffer: Vec::new(),
+                retry_at: None,
             },
         );
         Ok(record)
@@ -372,33 +388,49 @@ impl ConnectorEngine {
                         "time_ns": env.time_ns,
                         "payload": payload_val,
                     });
-                    let should_flush = {
-                        let mut guard = self.connectors.write().await;
-                        if let Some(c) = guard.get_mut(&conn_id) {
-                            c.buffer.push(row);
-                            c.record.processed_events = c.record.processed_events.saturating_add(1);
-                            c.record.buffered_events = c.buffer.len();
-                            c.buffer.len() >= batch_size.clamp(1, 10_000)
-                        } else {
-                            false
-                        }
-                    };
-                    if should_flush {
-                        let _ = self.flush(&conn_id).await;
-                    }
+                    self.add_row(&conn_id, row, batch_size).await;
                 }
             }
         }
     }
 
+    async fn add_row(&self, conn_id: &str, row: Value, batch_size: usize) {
+        self.flush_if_due(conn_id, MAX_BUFFERED).await;
+        {
+            let mut guard = self.connectors.write().await;
+            let Some(c) = guard.get_mut(conn_id) else {
+                return;
+            };
+            if c.buffer.len() >= MAX_BUFFERED {
+                c.record.error_count = c.record.error_count.saturating_add(1);
+                return;
+            }
+            c.buffer.push(row);
+            c.record.processed_events = c.record.processed_events.saturating_add(1);
+            c.record.buffered_events = c.buffer.len();
+        }
+        self.flush_if_due(conn_id, batch_size.clamp(1, MAX_BUFFERED))
+            .await;
+    }
+
+    /// Writes the buffer if it has at least `rows` rows and no write failed a moment ago.
+    async fn flush_if_due(&self, conn_id: &str, rows: usize) {
+        let due = self.connectors.read().await.get(conn_id).is_some_and(|c| {
+            c.buffer.len() >= rows && c.retry_at.is_none_or(|at| Instant::now() >= at)
+        });
+        if due {
+            let _ = self.flush(conn_id).await;
+        }
+    }
+
     /// Force-flushes a `lakehouse_sink` connector's buffered records to disk along with
-    /// an Apache Iceberg v2 or Lance-compatible metadata manifest.
+    /// an Apache Iceberg v2 or Lance-compatible metadata manifest. If this fails, the records
+    /// stay in the buffer for the next flush.
     ///
     /// # Errors
     /// Returns an error string if the connector is missing, not a lakehouse sink, or I/O fails.
-    #[allow(clippy::too_many_lines)]
     pub async fn flush(&self, connector_id: &str) -> Result<LakehouseFlushResult, String> {
-        let (ns, table_name, format, table_uuid, batch_num, rows) = {
+        let (batch, rows) = {
             let mut guard = self.connectors.write().await;
             let stored = guard
                 .get_mut(connector_id)
@@ -411,107 +443,49 @@ impl ConnectorEngine {
                     "connector '{connector_id}' is not a lakehouse_sink"
                 ));
             };
-            let rows = std::mem::take(&mut stored.buffer);
+            let batch = LakehouseBatch {
+                table_dir: self
+                    .lakehouse_root
+                    .join(sanitize_table_name(&stored.record.namespace))
+                    .join(sanitize_table_name(table_name)),
+                format: *format,
+                table_uuid: stored.table_uuid.clone(),
+            };
             stored.record.buffered_events = 0;
-            let next_batch = stored.record.flushed_batches.saturating_add(1);
-            (
-                stored.record.namespace.clone(),
-                sanitize_table_name(table_name),
-                *format,
-                stored.table_uuid.clone(),
-                next_batch,
-                rows,
-            )
+            (batch, std::mem::take(&mut stored.buffer))
         };
 
-        let safe_ns = sanitize_table_name(&ns);
-        let table_dir = self.lakehouse_root.join(&safe_ns).join(&table_name);
-        let data_dir = table_dir.join("data");
-        let meta_dir = table_dir.join("metadata");
-        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&meta_dir).map_err(|e| e.to_string())?;
-
-        let data_file_path = data_dir.join(format!("part-{batch_num:05}.ndjson"));
-        let mut ndjson = String::new();
-        for row in &rows {
-            if let Ok(line) = serde_json::to_string(row) {
-                ndjson.push_str(&line);
-                ndjson.push('\n');
-            }
-        }
-        std::fs::write(&data_file_path, ndjson.as_bytes()).map_err(|e| e.to_string())?;
-
-        let ts_ms = now_ns() / 1_000_000;
-        let manifest_path = match format {
-            LakehouseFormat::Iceberg => {
-                let p = meta_dir.join(format!("v{batch_num}.metadata.json"));
-                let iceberg_meta = json!({
-                    "format-version": 2,
-                    "table-uuid": table_uuid,
-                    "location": table_dir.display().to_string(),
-                    "last-updated-ms": ts_ms,
-                    "current-snapshot-id": batch_num,
-                    "schemas": [{
-                        "type": "struct",
-                        "schema-id": 0,
-                        "fields": [
-                            { "id": 1, "name": "event_id", "required": true, "type": "string" },
-                            { "id": 2, "name": "event_type", "required": true, "type": "string" },
-                            { "id": 3, "name": "namespace", "required": true, "type": "string" },
-                            { "id": 4, "name": "stream", "required": true, "type": "string" },
-                            { "id": 5, "name": "time_ns", "required": true, "type": "long" },
-                            { "id": 6, "name": "payload", "required": false, "type": "string" }
-                        ]
-                    }],
-                    "snapshots": [{
-                        "snapshot-id": batch_num,
-                        "timestamp-ms": ts_ms,
-                        "summary": {
-                            "operation": "append",
-                            "added-records": rows.len().to_string(),
-                            "added-data-files": "1",
-                            "data-file": data_file_path.display().to_string()
-                        }
-                    }]
-                });
-                let bytes = serde_json::to_vec_pretty(&iceberg_meta).map_err(|e| e.to_string())?;
-                std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
-                Some(p.display().to_string())
-            }
-            LakehouseFormat::Lance => {
-                let p = meta_dir.join(format!("v{batch_num}.lance-manifest.json"));
-                let lance_meta = json!({
-                    "format": "lance-interchange-v1",
-                    "dataset_uuid": table_uuid,
-                    "version": batch_num,
-                    "timestamp_ms": ts_ms,
-                    "record_count": rows.len(),
-                    "data_file": data_file_path.display().to_string(),
-                    "vector_ready": true,
-                    "schema": ["event_id", "event_type", "namespace", "stream", "time_ns", "payload"]
-                });
-                let bytes = serde_json::to_vec_pretty(&lance_meta).map_err(|e| e.to_string())?;
-                std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
-                Some(p.display().to_string())
-            }
-            LakehouseFormat::Ndjson => None,
+        let written = {
+            let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+            batch.write(&rows)
         };
-
-        {
-            let mut guard = self.connectors.write().await;
-            if let Some(c) = guard.get_mut(connector_id) {
-                c.record.flushed_batches = batch_num;
-                c.record.last_manifest_path.clone_from(&manifest_path);
+        let mut guard = self.connectors.write().await;
+        let stored = guard.get_mut(connector_id);
+        match written {
+            Ok((snapshot_id, data_file, manifest_file)) => {
+                if let Some(c) = stored {
+                    c.retry_at = None;
+                    c.record.flushed_batches = c.record.flushed_batches.saturating_add(1);
+                    c.record.last_manifest_path.clone_from(&manifest_file);
+                }
+                Ok(LakehouseFlushResult {
+                    connector_id: connector_id.to_owned(),
+                    records_written: rows.len(),
+                    snapshot_id,
+                    data_file,
+                    manifest_file,
+                })
+            }
+            Err(err) => {
+                if let Some(c) = stored {
+                    c.retry_at = Some(Instant::now() + RETRY_PAUSE);
+                    c.buffer.splice(0..0, rows);
+                    c.record.buffered_events = c.buffer.len();
+                    c.record.error_count = c.record.error_count.saturating_add(1);
+                }
+                Err(err.to_string())
             }
         }
-
-        Ok(LakehouseFlushResult {
-            connector_id: connector_id.to_owned(),
-            records_written: rows.len(),
-            snapshot_id: batch_num,
-            data_file: data_file_path.display().to_string(),
-            manifest_file: manifest_path,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -688,6 +662,143 @@ impl ConnectorEngine {
     }
 }
 
+/// Where and how one table of a `lakehouse_sink` is written.
+struct LakehouseBatch {
+    table_dir: PathBuf,
+    format: LakehouseFormat,
+    table_uuid: String,
+}
+
+impl LakehouseBatch {
+    /// Writes `rows` as the next batch of the table. Returns its number, data file and manifest.
+    fn write(&self, rows: &[Value]) -> std::io::Result<(u64, String, Option<String>)> {
+        let data_dir = self.table_dir.join("data");
+        let meta_dir = self.table_dir.join("metadata");
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&meta_dir)?;
+        let mut ndjson = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut ndjson, row)?;
+            ndjson.push(b'\n');
+        }
+
+        let number = self.next_number(&data_dir, &meta_dir)?;
+        let data_file = data_dir.join(format!("part-{number:05}.ndjson"));
+        let mut file = File::create_new(&data_file)?;
+        let written = file
+            .write_all(&ndjson)
+            .and_then(|()| self.write_manifest(&meta_dir, number, &data_file, rows.len()));
+        match written {
+            Ok(manifest) => Ok((number, data_file.display().to_string(), manifest)),
+            Err(err) => {
+                // The rows go into a later batch, so they must not stay here as well.
+                let _ = std::fs::remove_file(&data_file);
+                Err(err)
+            }
+        }
+    }
+
+    /// Returns a number that no batch of this table had, even if a loader took the files away.
+    fn next_number(&self, data_dir: &Path, meta_dir: &Path) -> std::io::Result<u64> {
+        let counter = self.table_dir.join("last-batch");
+        let last = match std::fs::read_to_string(&counter) {
+            Ok(text) => text.trim().parse().unwrap_or(0),
+            Err(err) if err.kind() == ErrorKind::NotFound => 0,
+            Err(err) => return Err(err),
+        };
+        // Tables of earlier versions have no counter.
+        let number = last
+            .max(highest_number(data_dir, "part-")?)
+            .max(highest_number(meta_dir, "v")?)
+            + 1;
+        let next = self.table_dir.join("last-batch.new");
+        std::fs::write(&next, number.to_string())?;
+        std::fs::rename(&next, &counter)?;
+        Ok(number)
+    }
+
+    fn write_manifest(
+        &self,
+        meta_dir: &Path,
+        batch_num: u64,
+        data_file: &Path,
+        records: usize,
+    ) -> std::io::Result<Option<String>> {
+        let ts_ms = now_ns() / 1_000_000;
+        let (name, manifest) = match self.format {
+            LakehouseFormat::Iceberg => (
+                format!("v{batch_num}.metadata.json"),
+                json!({
+                    "format-version": 2,
+                    "table-uuid": self.table_uuid,
+                    "location": self.table_dir.display().to_string(),
+                    "last-updated-ms": ts_ms,
+                    "current-snapshot-id": batch_num,
+                    "schemas": [{
+                        "type": "struct",
+                        "schema-id": 0,
+                        "fields": [
+                            { "id": 1, "name": "event_id", "required": true, "type": "string" },
+                            { "id": 2, "name": "event_type", "required": true, "type": "string" },
+                            { "id": 3, "name": "namespace", "required": true, "type": "string" },
+                            { "id": 4, "name": "stream", "required": true, "type": "string" },
+                            { "id": 5, "name": "time_ns", "required": true, "type": "long" },
+                            { "id": 6, "name": "payload", "required": false, "type": "string" }
+                        ]
+                    }],
+                    "snapshots": [{
+                        "snapshot-id": batch_num,
+                        "timestamp-ms": ts_ms,
+                        "summary": {
+                            "operation": "append",
+                            "added-records": records.to_string(),
+                            "added-data-files": "1",
+                            "data-file": data_file.display().to_string()
+                        }
+                    }]
+                }),
+            ),
+            LakehouseFormat::Lance => (
+                format!("v{batch_num}.lance-manifest.json"),
+                json!({
+                    "format": "lance-interchange-v1",
+                    "dataset_uuid": self.table_uuid,
+                    "version": batch_num,
+                    "timestamp_ms": ts_ms,
+                    "record_count": records,
+                    "data_file": data_file.display().to_string(),
+                    "vector_ready": true,
+                    "schema": ["event_id", "event_type", "namespace", "stream", "time_ns", "payload"]
+                }),
+            ),
+            LakehouseFormat::Ndjson => return Ok(None),
+        };
+        let path = meta_dir.join(name);
+        let manifest = serde_json::to_vec_pretty(&manifest)?;
+        let written = File::create_new(&path).and_then(|mut file| file.write_all(&manifest));
+        if let Err(err) = written {
+            if err.kind() != ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(&path);
+            }
+            return Err(err);
+        }
+        Ok(Some(path.display().to_string()))
+    }
+}
+
+/// The highest batch number in the file names of `dir`, such as `part-00007.ndjson`.
+fn highest_number(dir: &Path, prefix: &str) -> std::io::Result<u64> {
+    let mut highest = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(prefix)?.split_once('.')?.0.parse().ok());
+        highest = highest.max(number.unwrap_or(0));
+    }
+    Ok(highest)
+}
+
 fn matches_filter(filter: Option<&str>, event_type: &str) -> bool {
     let Some(pat) = filter else {
         return true;
@@ -775,4 +886,144 @@ async fn flush_connector(
         .await
         .map(|res| Json(serde_json::to_value(res).unwrap_or_default()))
         .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn engine(dir: &Path) -> ConnectorEngine {
+        let broker = Broker::open(dir.join("data")).unwrap();
+        let db = Arc::new(ChaskiDb::open(&dir.join("chaskidb.redb"), None).unwrap());
+        ConnectorEngine::new(broker, db, dir)
+    }
+
+    async fn sink(engine: &ConnectorEngine, id: &str) {
+        let request = json!({
+            "id": id, "source_stream": "orders", "kind": "lakehouse_sink", "table_name": "orders"
+        });
+        let request = serde_json::from_value(request).unwrap();
+        engine.create(request).await.unwrap();
+    }
+
+    async fn send(engine: &ConnectorEngine, id: &str) {
+        let event = CloudEventEnvelope {
+            id: id.into(),
+            payload: b"{}".to_vec().into(),
+            ..CloudEventEnvelope::default()
+        };
+        engine.on_event("default", "orders", &event).await;
+    }
+
+    fn stored_ids(dir: &Path) -> Vec<String> {
+        let data = dir.join("lakehouse/default/orders/data");
+        let mut ids = Vec::new();
+        for file in std::fs::read_dir(data).unwrap() {
+            for line in std::fs::read_to_string(file.unwrap().path())
+                .unwrap()
+                .lines()
+            {
+                let row: Value = serde_json::from_str(line).unwrap();
+                ids.push(row["event_id"].as_str().unwrap().to_owned());
+            }
+        }
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn batches_of_earlier_runs_and_other_connectors_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = engine(dir.path());
+        sink(&first, "a").await;
+        send(&first, "e1").await;
+        assert_eq!(first.flush("a").await.unwrap().snapshot_id, 1);
+        // A new engine starts without connectors, as after a restart.
+        let next = ConnectorEngine::new(
+            Arc::clone(&first.broker),
+            Arc::clone(&first.chaskidb),
+            dir.path(),
+        );
+        sink(&next, "a").await;
+        sink(&next, "b").await;
+        send(&next, "e2").await;
+        assert_eq!(next.flush("a").await.unwrap().snapshot_id, 2);
+        assert_eq!(next.flush("b").await.unwrap().snapshot_id, 3);
+        assert_eq!(stored_ids(dir.path()), ["e1", "e2", "e2"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_flush_keeps_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        sink(&engine, "a").await;
+        send(&engine, "e1").await;
+        // A file where the table directory belongs makes the write fail.
+        let blocked = dir.path().join("lakehouse");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(engine.flush("a").await.is_err());
+        assert_eq!(engine.list().await[0].buffered_events, 1);
+        std::fs::remove_file(&blocked).unwrap();
+        send(&engine, "e2").await;
+        assert_eq!(engine.flush("a").await.unwrap().records_written, 2);
+        assert_eq!(stored_ids(dir.path()), ["e1", "e2"]);
+    }
+
+    #[tokio::test]
+    async fn a_full_buffer_is_written_once_the_table_can_be() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        sink(&engine, "a").await;
+        let blocked = dir.path().join("lakehouse");
+        std::fs::write(&blocked, "").unwrap();
+        for n in 0..=MAX_BUFFERED {
+            send(&engine, &format!("e{n:03}")).await;
+        }
+        assert_eq!(engine.list().await[0].buffered_events, MAX_BUFFERED);
+        // The last event of the loop found no room.
+        let errors = engine.list().await[0].error_count;
+        std::fs::remove_file(&blocked).unwrap();
+        tokio::time::sleep(RETRY_PAUSE).await;
+        send(&engine, "next").await;
+        let sink = &engine.list().await[0];
+        assert_eq!((sink.buffered_events, sink.error_count), (1, errors));
+        assert_eq!(stored_ids(dir.path()).len(), MAX_BUFFERED);
+    }
+
+    #[tokio::test]
+    async fn a_table_that_cannot_be_written_is_not_tried_for_every_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine(dir.path());
+        sink(&engine, "a").await;
+        std::fs::write(dir.path().join("lakehouse"), "").unwrap();
+        let started = Instant::now();
+        for n in 0..MAX_BUFFERED {
+            send(&engine, &format!("e{n:03}")).await;
+        }
+        // Nothing was dropped, so every error is a failed attempt.
+        let attempts = u128::from(engine.list().await[0].error_count);
+        let pauses = started.elapsed().as_millis() / RETRY_PAUSE.as_millis();
+        assert!((1..=pauses + 1).contains(&attempts), "{attempts} attempts");
+    }
+
+    /// A loader moves or deletes the files that it has read.
+    #[tokio::test]
+    async fn numbers_are_not_used_again_when_files_are_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = engine(dir.path());
+        let restarted = ConnectorEngine::new(
+            Arc::clone(&first.broker),
+            Arc::clone(&first.chaskidb),
+            dir.path(),
+        );
+        for (number, engine) in [(1, &first), (2, &first), (3, &restarted)] {
+            sink(engine, "a").await;
+            send(engine, "e").await;
+            let written = engine.flush("a").await.unwrap();
+            assert_eq!(written.snapshot_id, number);
+            std::fs::remove_file(written.data_file).unwrap();
+            std::fs::remove_file(written.manifest_file.unwrap()).unwrap();
+        }
+    }
 }
