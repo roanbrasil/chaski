@@ -37,14 +37,14 @@ impl Progress {
 
 #[derive(Debug)]
 pub(super) struct Machine {
-    store: Arc<EmbeddedLogStore>,
-    hook: Option<Arc<dyn ApplyHook>>,
-    journal: Arc<Journal>,
+    pub(super) store: Arc<EmbeddedLogStore>,
+    pub(super) hook: Option<Arc<dyn ApplyHook>>,
+    pub(super) journal: Arc<Journal>,
     membership: Membership,
-    applied: LogId,
+    pub(super) applied: LogId,
     /// Receipt and digest of the first stored append per `(stream, key)`.
-    dedup: DedupTable,
-    progress: Arc<Progress>,
+    pub(super) dedup: DedupTable,
+    pub(super) progress: Arc<Progress>,
 }
 
 impl Machine {

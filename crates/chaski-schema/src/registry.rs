@@ -4,8 +4,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use chaski_core::snapshot::{StoreWriter, copy_table, only_tables, write_store};
 use chaski_core::{BrokerError, BrokerResult, SchemaValidator, ValidatedSchema};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 
 use crate::avro_format::AvroSchemaFormat;
 use crate::error::{SchemaError, SchemaResult};
@@ -94,6 +95,33 @@ impl SchemaRegistry {
             formats,
             latest: RwLock::default(),
         })
+    }
+
+    /// Fixes the present state of the registry for a cluster snapshot.
+    ///
+    /// # Errors
+    /// Fails on a table that snapshots do not cover, and on storage errors.
+    pub fn export(&self) -> SchemaResult<StoreWriter> {
+        let failed = |e: String| SchemaError::Store(e);
+        let tx = self.db.begin_read().map_err(|e| failed(e.to_string()))?;
+        only_tables(
+            &tx,
+            &[
+                SCHEMAS_BY_ID.name(),
+                SUBJECT_VERSIONS.name(),
+                SUBJECT_CONFIG.name(),
+                COUNTERS.name(),
+            ],
+        )
+        .map_err(|e| failed(e.to_string()))?;
+        Ok(Box::new(move |path| {
+            write_store(path, |to| {
+                copy_table(&tx, to, SCHEMAS_BY_ID)?;
+                copy_table(&tx, to, SUBJECT_VERSIONS)?;
+                copy_table(&tx, to, SUBJECT_CONFIG)?;
+                copy_table(&tx, to, COUNTERS)
+            })
+        }))
     }
 
     /// Resolve the active contract, preferring the namespace-specific subject.

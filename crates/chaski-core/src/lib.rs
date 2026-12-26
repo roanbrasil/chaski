@@ -3,6 +3,7 @@
 pub mod actions;
 mod append_queue;
 pub mod broker;
+pub mod cluster_snapshot;
 mod durable;
 mod durable_inbox;
 pub mod eip;
@@ -29,6 +30,8 @@ mod scan;
 pub mod scheduler;
 pub mod volumes;
 pub mod windows;
+
+pub use chaski_log::snapshot;
 
 pub use broker::{
     BatchOutcome, Broker, ConsumerGroupSummary, ControlHandler, NackOutcome, PublishOutcome,

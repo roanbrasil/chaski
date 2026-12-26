@@ -12,9 +12,10 @@ mod streams;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 
 use crate::error::{LogError, LogResult};
+use crate::snapshot::{StoreWriter, copy_table, only_tables, write_store};
 use crate::types::{
     DelayedRecord, IdempotencyRecord, InFlightRecord, StreamConfig, StreamId, StreamMetadata,
 };
@@ -184,6 +185,47 @@ impl MetaStore {
             held: held::Receipts::default(),
             streams: streams::Streams::default(),
         })
+    }
+
+    /// Fixes the present state of every table for a cluster snapshot.
+    ///
+    /// Only receipts that are in the file are included. The caller waits for the others first.
+    ///
+    /// # Errors
+    /// Fails on a table that snapshots do not cover, and on storage errors.
+    pub fn export(&self) -> LogResult<StoreWriter> {
+        // Only events outside the replicated log have their receipts in memory first.
+        if !self.held.is_empty() {
+            return Err(LogError::Meta(
+                "receipts are still waiting for the disk".to_owned(),
+            ));
+        }
+        let tx = self.db.begin_read().map_err(meta_error)?;
+        only_tables(
+            &tx,
+            &[
+                STREAMS_TABLE.name(),
+                IDEMPOTENCY_TABLE.name(),
+                CURSORS_TABLE.name(),
+                IN_FLIGHT_TABLE.name(),
+                DELAYED_TABLE.name(),
+                audit::ACKS.name(),
+                settle::UNSETTLED.name(),
+                settle::SETTLED.name(),
+            ],
+        )?;
+        Ok(Box::new(move |path| {
+            write_store(path, |to| {
+                copy_table(&tx, to, STREAMS_TABLE)?;
+                copy_table(&tx, to, IDEMPOTENCY_TABLE)?;
+                copy_table(&tx, to, CURSORS_TABLE)?;
+                copy_table(&tx, to, IN_FLIGHT_TABLE)?;
+                copy_table(&tx, to, DELAYED_TABLE)?;
+                copy_table(&tx, to, audit::ACKS)?;
+                copy_table(&tx, to, settle::UNSETTLED)?;
+                copy_table(&tx, to, settle::SETTLED)
+            })
+        }))
     }
 
     // --- Streams ---

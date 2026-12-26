@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use chaski_log::snapshot::StoreWriter;
 use chaski_log::{LogError, LogResult};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,14 @@ pub trait RegistryStore: std::fmt::Debug + Send + Sync {
     /// Returns why the value cannot be opened, for example another encryption key.
     fn unseal(&self, _key: &str, value: Vec<u8>) -> Result<Vec<u8>, String> {
         Ok(value)
+    }
+
+    /// Fixes the values under keys that begin with `prefix`, in the form in which they are stored.
+    ///
+    /// # Errors
+    /// Returns a description of the storage failure. The default cannot export.
+    fn export(&self, _prefix: &str) -> Result<StoreWriter, String> {
+        Err("this store does not support snapshots".to_owned())
     }
 }
 
@@ -468,6 +477,11 @@ impl ControlHandler for RegistryControl {
             Ok(())
         })
         .map_err(LogError::Meta)?
+    }
+
+    fn export(&self) -> LogResult<StoreWriter> {
+        // Records from before the registry was replicated have no prefix and stay out.
+        self.store.export(CLUSTER_PREFIX).map_err(LogError::Meta)
     }
 }
 

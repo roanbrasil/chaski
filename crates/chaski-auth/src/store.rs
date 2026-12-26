@@ -14,7 +14,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use chaski_log::LogError;
+use chaski_log::snapshot::{StoreWriter, only_tables, write_store};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -125,6 +127,39 @@ impl SecurityStore {
             .collect()
     }
 
+    /// Fixes the values whose key `include` accepts, for a cluster snapshot.
+    pub(crate) fn export_where(
+        &self,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<StoreWriter, String> {
+        let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
+        only_tables(&read_txn, &[SECURITY_KV.name()]).map_err(|e| e.to_string())?;
+        let table = read_txn
+            .open_table(SECURITY_KV)
+            .map_err(|e| e.to_string())?;
+        let mut rows = Vec::new();
+        for row in table.iter().map_err(|e| e.to_string())? {
+            let (key, value) = row.map_err(|e| e.to_string())?;
+            if include(key.value()) {
+                rows.push((key.value().to_owned(), value.value().to_vec()));
+            }
+        }
+        Ok(Box::new(move |path| {
+            write_store(path, |to| {
+                let failed = |e: redb::StorageError| LogError::Meta(e.to_string());
+                let mut table = to
+                    .open_table(SECURITY_KV)
+                    .map_err(|e| LogError::Meta(e.to_string()))?;
+                for (key, value) in &rows {
+                    table
+                        .insert(key.as_str(), value.as_slice())
+                        .map_err(failed)?;
+                }
+                Ok(())
+            })
+        }))
+    }
+
     /// Reads a JSON-encoded value by `key`, keeping "absent" and "unreadable" apart so that
     /// callers can refuse to start instead of silently falling back to permissive defaults.
     ///
@@ -211,6 +246,10 @@ impl SecurityStore {
 }
 
 impl chaski_core::RegistryStore for SecurityStore {
+    fn export(&self, prefix: &str) -> Result<StoreWriter, String> {
+        self.export_where(|key| key.starts_with(prefix))
+    }
+
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let read_txn = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = read_txn

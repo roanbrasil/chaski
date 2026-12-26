@@ -4,6 +4,7 @@
 //! openraft asks of an application: the journal (`journal`), the state machine over
 //! [`EmbeddedLogStore`] and the [`ApplyHook`] (`machine`), and the peer transport (`network`).
 
+mod capture;
 mod journal;
 mod machine;
 mod network;
@@ -22,11 +23,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::error::{LogError, LogResult};
+use crate::snapshot::StoreExport;
 use crate::store::{LogStore, Sequencer};
 use crate::types::{
     AppendReceipt, CompactionStats, FsyncPolicy, LogRecord, PartitionStats, StoredRecord, StreamId,
 };
 
+pub use capture::SnapshotReport;
+pub(crate) use capture::restore_journal;
 pub use node::RaftNode;
 pub use types::{
     AppendEntriesRequest, AppendEntriesResponse, Applied, LeaderTerm, Proposal, RequestVoteRequest,
@@ -178,6 +182,18 @@ pub trait ApplyHook: Send + Sync + std::fmt::Debug {
         command: &RaftCommand,
         receipt: Option<&AppendReceipt>,
     ) -> LogResult<()>;
+
+    /// Fixes the state that the hook built from the entries delivered so far, for a snapshot.
+    /// No entry is applied meanwhile, so the time this takes delays every writer.
+    ///
+    /// # Errors
+    /// Fails if some of the state cannot be exported. The default does, because state that is
+    /// left out would be lost on restore.
+    async fn export(&self) -> LogResult<Vec<StoreExport>> {
+        Err(LogError::Raft(
+            "this node's state cannot be exported".to_owned(),
+        ))
+    }
 }
 
 /// Timing and batching limits of one Raft node.

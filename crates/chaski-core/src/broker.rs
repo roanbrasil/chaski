@@ -305,7 +305,7 @@ impl Broker {
                 "quorum profile requires two other peers".into(),
             ));
         }
-        let dir = root.join("quorum-v1");
+        let dir = root.join(crate::cluster_snapshot::QUORUM_DIR);
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
         let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
         for (prefix, handler) in handlers {

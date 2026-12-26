@@ -3,7 +3,7 @@ use super::{IN_FLIGHT_TABLE, MetaStore, STREAMS_TABLE, in_flight_key, meta_error
 use crate::{InFlightRecord, LogError, LogResult, StreamId, StreamMetadata};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 
-const ACKS: TableDefinition<'_, &str, &str> = TableDefinition::new("ack_receipts_v1");
+pub(super) const ACKS: TableDefinition<'_, &str, &str> = TableDefinition::new("ack_receipts_v1");
 
 fn key(id: &str, group: &str, partition: u32, sequence: u64) -> LogResult<String> {
     Ok(serde_json::to_string(&(id, group, partition, sequence))?)

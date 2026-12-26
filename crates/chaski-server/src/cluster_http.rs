@@ -328,6 +328,7 @@ pub fn build_cluster_router(
     Router::new()
         .route("/admin/v1/cluster/status", get(cluster_status))
         .route("/admin/v1/cluster/elect", post(trigger_election))
+        .route("/admin/v1/cluster/snapshot", post(create_snapshot))
         .route(
             "/admin/v1/cluster/forward/streams/{ns}/{stream}/events",
             post(forward_publish_to_leader),
@@ -440,6 +441,33 @@ async fn trigger_election(State(state): State<ClusterState>) -> Json<Value> {
         "elected": won,
         "status": status,
     }))
+}
+
+/// Writes a snapshot of this member and answers when it is complete.
+async fn create_snapshot(State(state): State<ClusterState>) -> Response {
+    match state.raft.create_snapshot().await {
+        Ok(report) => {
+            let manifest = &report.manifest;
+            let body = json!({
+                "path": report.path,
+                "node_id": manifest.node_id,
+                "index": manifest.index,
+                "term": manifest.term,
+                "files": manifest.files.len(),
+                "bytes": manifest.total_bytes(),
+                "paused_ms": report.paused.as_secs_f64() * 1000.0,
+            });
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
+        Err(e) => {
+            let status = match e {
+                LogError::InvalidArgument(_) => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            tracing::warn!(error = %e, "cluster snapshot failed");
+            (status, Json(json!({ "error": e.to_string() }))).into_response()
+        }
+    }
 }
 
 async fn handle_vote(

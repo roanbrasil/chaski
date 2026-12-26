@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata as _, TableDefinition,
+    TableHandle as _,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use chaski_log::snapshot::{StoreWriter, copy_table, only_tables, write_store};
 use chaski_log::{LogError, LogResult};
 
 use crate::broker::{Broker, ControlHandler, sha256_hex};
@@ -399,6 +401,18 @@ impl ControlHandler for ActionLedger {
         }
         outcomes.insert(id, outcome);
         Ok(())
+    }
+
+    fn export(&self) -> LogResult<StoreWriter> {
+        let meta = |e: redb::TransactionError| LogError::Meta(e.to_string());
+        let tx = self.db.begin_read().map_err(meta)?;
+        only_tables(&tx, &[ACTIONS.name(), APPLIED.name()])?;
+        Ok(Box::new(move |path| {
+            write_store(path, |to| {
+                copy_table(&tx, to, ACTIONS)?;
+                copy_table(&tx, to, APPLIED)
+            })
+        }))
     }
 }
 

@@ -11,6 +11,7 @@
 use std::sync::{Arc, OnceLock, Weak};
 
 use chaski_core::{Broker, ControlHandler};
+use chaski_log::snapshot::StoreWriter;
 use chaski_log::{LogError, LogResult};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -170,6 +171,17 @@ impl ControlHandler for ReplicatedStore {
             memory.refresh(&change.key).await.map_err(LogError::Meta)?;
         }
         Ok(())
+    }
+
+    fn export(&self) -> LogResult<StoreWriter> {
+        // The same file holds PII data keys. They must stay out: a copy in a package would outlive
+        // the crypto shredding that destroys them.
+        self.store
+            .export_where(|key| {
+                let section = key.strip_prefix(VERSION_PREFIX).unwrap_or(key);
+                self.keys.contains(&section)
+            })
+            .map_err(LogError::Meta)
     }
 }
 

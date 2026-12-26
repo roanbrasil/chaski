@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use chaski_core::{Broker, BrokerError, ControlHandler};
+use chaski_log::snapshot::StoreWriter;
 use chaski_log::{LogError, LogResult};
 use chaski_schema::{
     CompatibilityMode, ContractMetadata, RegisteredSchema, SchemaError, SchemaReference,
@@ -182,6 +183,12 @@ impl ControlHandler for SchemaControl {
         }
         outcomes.insert(op_id, result);
         Ok(())
+    }
+
+    fn export(&self) -> LogResult<StoreWriter> {
+        self.registry
+            .export()
+            .map_err(|e| LogError::Meta(e.to_string()))
     }
 }
 

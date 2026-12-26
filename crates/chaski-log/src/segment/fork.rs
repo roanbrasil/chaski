@@ -16,6 +16,11 @@ pub struct ForkCopy {
 }
 
 impl ForkCopy {
+    /// Last sequence of the copy, `0` if it is empty.
+    pub(crate) const fn end(&self) -> u64 {
+        self.end
+    }
+
     /// Copies the last segment and syncs the fork. Returns its last sequence.
     ///
     /// # Errors

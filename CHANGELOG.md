@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Peer calls moved from `/internal/raft/{vote,append}` to `/internal/raft/v2/{vote,append}`. Update network rules that name the paths.
 - `POST /admin/v1/cluster/elect` no longer deposes a leader that is alive. On the leader itself it keeps the term.
 
+### Added
+- Snapshots of a quorum member: `POST /admin/v1/cluster/snapshot` writes one while the cluster runs, and `chaski cluster-snapshot verify` and `restore` check it and start members from it. A restored cluster keeps events, deduplication, consumer progress and the replicated control plane. **Data keys of personal fields are not in the package**, so fields encrypted before cannot be read on a cluster restored only from it. Members do not send snapshots to each other yet (#240). See [Cluster snapshots](docs/guides/cluster-snapshots.md).
+- For embedders: `ControlHandler`, `ApplyHook` and `RegistryStore` have an `export` method. Without an implementation, everything works as before except snapshots, which fail.
+
 ### Changed
 - Consensus comes from [openraft](https://github.com/databendlabs/openraft) instead of our own implementation. Chaski keeps the log storage, the state machine and the network. Snapshots still cannot be transferred, so nothing is purged from the log on its own unless `RaftTiming::retain_entries` is set.
 - Each cluster member keeps at most the latest 64 MiB of the replicated log in memory, and reads older entries from disk.

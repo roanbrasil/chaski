@@ -51,17 +51,61 @@ directories and publish the events again.
 **Standalone brokers need no action.** Their journal holds a term and a vote but no entries. Both move
 to the new tables at the first start. Going back to an earlier version restarts the count of terms.
 
+## Snapshots
+
+`RaftNode::create_snapshot` writes the state behind the log into a package, and
+`chaski_core::cluster_snapshot::restore` creates the data directory of a member from it. The
+[guide](../guides/cluster-snapshots.md) has the procedures.
+
+- **One position.** The state is fixed inside openraft's state machine, between two entries. That step
+  starts read transactions on the stores, hard links the closed segments, notes the length of the open
+  ones and copies the deduplication keys. The files are written afterwards.
+- **Segments before receipts.** A receipt without its event is repaired at the next start. An event
+  without its receipt could be stored twice. The metadata store is read only after the task that
+  writes receipts in the background has caught up.
+- **Nothing is left out in silence.** A control handler without an export, or a table that the export does
+  not name, fails the snapshot.
+- **Only replicated state.** Each handler exports what Raft entries built. `security.redb` also holds PII
+  data keys, and a copy of one would outlive crypto shredding.
+- **Complete or absent.** A package and a restored directory are built beside their target, synced and
+  then renamed.
+- **The restored journal** is empty, with its purge point at the last entry in the snapshot. It takes over
+  a vote that a majority had granted. Otherwise the member votes for itself in that term, which it can
+  then grant to nobody else.
+
+The pause with 1 KiB events, three members in one process, NVMe, three snapshots each. Other work kept
+the machine at a load average of about 30 (2026-12-26), so read these as orders of magnitude:
+
+| Events | Partitions | Member | Pause (ms) | Whole snapshot (s) | Slowest probe (ms) |
+|---:|---:|---|---:|---:|---:|
+| 20,000 | 8 | none | - | - | 16-20 |
+| 20,000 | 8 | follower | 30-58 | 0.9 | 29-98 |
+| 20,000 | 8 | leader | 30-35 | 1.0-1.1 | 48-78 |
+| 100,000 | 8 | none | - | - | 34-44 |
+| 100,000 | 8 | follower | 45-87 | 1.6-1.7 | 51-55 |
+| 100,000 | 8 | leader | 55-69 | 1.8-2.7 | 84-109 |
+| 20,000 | 128 | none | - | - | 25-48 |
+| 20,000 | 128 | follower | 21-42 | 7.4-8.0 | 33-76 |
+| 20,000 | 128 | leader | 30-40 | 7.7-8.2 | 35-107 |
+
+The deduplication keys are copied during the pause, so it grows with their number. Runs with 512
+partitions did not finish within their time limit of 60 to 100 seconds, so there is no figure for them.
+
+The probe is one writer that publishes to the leader during the snapshot. Run it with
+`cargo run --release -p chaski-core --example snapshot_pause -- <directory> <events> <partitions>`.
+
 ## No snapshot transfer
 
-The state behind the log spans the segments, the metadata store and every store that an `ApplyHook`
-handler feeds. No code exports all of it consistently, so there is no snapshot to send.
+Members do not send each other snapshots, so openraft cannot bring back a member that needs purged
+entries.
 
 - By default nothing is purged, so the journal file grows with the history. Memory does not: each node keeps the latest 64 MiB of entries and reads older ones from the file.
 - `RaftTiming::retain_entries` turns on automatic purging. The leader tells the members the lowest
   index that all of them hold (`safe_index`). Each node drops applied entries up to there, minus the
   number to retain, in batches of at least that number. A member that is down holds this back. The
   work runs in the background, one purge at a time. The broker leaves the option off, because a
-  member that loses its data directory after a purge cannot be brought back.
+  member that loses its data directory after a purge comes back only if an operator restores a
+  snapshot that is recent enough.
 - `RaftNode::compact_through` purges on request. A leader refuses while any member lacks the entries.
   Nothing in the broker calls it.
 - openraft purges only what a snapshot covers. `compact_through` creates a marker for that, without

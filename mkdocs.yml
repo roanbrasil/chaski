@@ -76,6 +76,7 @@ nav:
       - Schema governance (PT-BR): guides/schema-governance.md
       - Samples por menu (PT-BR): guides/samples.md
       - Lightweight, Docker, Kubernetes e ARM64: guides/runtime.md
+      - Cluster snapshots: guides/cluster-snapshots.md
       - Stream access and encryption (PT-BR): guides/stream-access.md
       - ChaskiDB & Chaski Connect: guides/chaskidb.md
       - Cache semântico e roteamento (PT-BR): guides/semantic-engine.md
