@@ -355,8 +355,26 @@ impl LogStore for EmbeddedLogStore {
         max_bytes: usize,
     ) -> LogResult<Vec<StoredRecord>> {
         let handle = self.get_or_open_partition(stream, partition).await?;
-        let log = handle.lock().await;
-        log.read(from_sequence, max_records, max_bytes)
+        let mut results = Vec::new();
+        let (mut bytes, mut next, mut end) = (0, from_sequence, None);
+        // The partition is held only to open a segment, so publishing does not wait for the read.
+        while max_records > 0 && end.is_none_or(|end| next <= end) {
+            let Some(part) = handle.lock().await.begin_read(next)? else {
+                break;
+            };
+            next = part.last_sequence + 1;
+            end = end.or(Some(part.end));
+            if part.run(
+                from_sequence,
+                max_records,
+                max_bytes,
+                &mut results,
+                &mut bytes,
+            )? {
+                break;
+            }
+        }
+        Ok(results)
     }
 
     async fn read_by_timestamp(

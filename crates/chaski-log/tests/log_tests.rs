@@ -346,3 +346,78 @@ fn crc_damage_is_not_a_torn_tail() {
     assert!(matches!(open(), Err(chaski_log::LogError::Corruption(_))));
     assert_eq!(std::fs::read(path).unwrap(), data);
 }
+
+/// A read does not hold its partition, so files can go and new events can come meanwhile.
+#[test]
+fn a_read_that_has_begun_keeps_its_events() {
+    let tmp = tempdir().unwrap();
+    let options = SegmentOptions {
+        max_segment_bytes: 4096,
+        ..SegmentOptions::default()
+    };
+    let mut log = chaski_log::PartitionLog::open(tmp.path().join("p"), options).unwrap();
+    let append = |log: &mut chaski_log::PartitionLog, from: u64, count: u64| {
+        for n in from..from + count {
+            let record = make_record("same", &format!("payload-{n}"), 1);
+            log.append_batch(0, n, FsyncPolicy::Os, &[record]).unwrap();
+        }
+    };
+    append(&mut log, 1, 500);
+    let sequences = |part: chaski_log::segment::PendingRead, from| {
+        let mut found = Vec::new();
+        part.run(from, 1000, usize::MAX, &mut found, &mut 0)
+            .unwrap();
+        found.iter().map(|r| r.sequence).collect::<Vec<_>>()
+    };
+
+    let active = log.begin_read(500).unwrap().unwrap();
+    append(&mut log, 501, 3);
+    assert_eq!(sequences(active, 500), [500]);
+
+    let compacted = log.begin_read(1).unwrap().unwrap();
+    let last = compacted.last_sequence;
+    assert!(last < 500, "the test needs several segments");
+    log.compact_by_key().unwrap();
+    assert_eq!(sequences(compacted, 1), (1..=last).collect::<Vec<_>>());
+
+    append(&mut log, 504, 500);
+    let deleted = log.begin_read(504).unwrap().unwrap();
+    let last = deleted.last_sequence;
+    log.enforce_retention(i64::MAX, 0, 1).unwrap();
+    let left = log.read(1, 1, usize::MAX).unwrap();
+    assert!(left.first().is_none_or(|r| r.sequence > last));
+    assert_eq!(sequences(deleted, 504), (504..=last).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_during_publishing_have_no_gaps() {
+    let dir = tempdir().unwrap();
+    let options = SegmentOptions {
+        max_segment_bytes: 8192,
+        ..SegmentOptions::default()
+    };
+    let store =
+        EmbeddedLogStore::open_with_options(dir.path(), options, Arc::new(LocalSequencer::new()));
+    let store = Arc::new(store.unwrap());
+    let id = StreamId::new("default", "busy");
+    let writer = {
+        let (store, id) = (Arc::clone(&store), id.clone());
+        tokio::spawn(async move {
+            for n in 0..4000 {
+                let record = make_record("k", &format!("payload-{n}"), 1);
+                let stored = store.append(&id, 0, FsyncPolicy::Os, vec![record]);
+                stored.await.unwrap();
+            }
+        })
+    };
+    let mut next = 1;
+    while next <= 4000 {
+        let records = store.read(&id, 0, next, 700, 20_000).await.unwrap();
+        for record in &records {
+            assert_eq!(record.sequence, next);
+            next += 1;
+        }
+        tokio::task::yield_now().await;
+    }
+    writer.await.unwrap();
+}
