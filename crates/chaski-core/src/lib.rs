@@ -13,6 +13,7 @@ pub use sealed::validate as validate_sealed;
 pub mod envelope;
 pub mod error;
 pub mod eval;
+mod finish;
 mod fork;
 pub mod inbox;
 pub mod journal;

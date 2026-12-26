@@ -55,17 +55,17 @@ impl Window {
     }
 }
 
-/// Releases admission capacity even if a request is cancelled.
-#[derive(Debug)]
-pub struct Admission<'a> {
-    pub(crate) fixed: Option<tokio::sync::SemaphorePermit<'a>>,
+/// Releases admission capacity once the publication is over, even if its caller left earlier.
+#[derive(Debug, Default)]
+pub struct Admission {
+    pub(crate) fixed: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(crate) adaptive: Option<(
-        &'a Mutex<Window>,
+        Arc<Mutex<Window>>,
         Instant,
         tokio::sync::OwnedSemaphorePermit,
     )>,
 }
-impl Drop for Admission<'_> {
+impl Drop for Admission {
     fn drop(&mut self) {
         if let Some((state, start, slot)) = self.adaptive.take() {
             let mut w = state
@@ -87,8 +87,8 @@ impl Drop for Admission<'_> {
 
 // Only callers holding a hard-limit permit can wait in this FIFO.
 pub(crate) async fn reserve(
-    state: &Mutex<Window>,
-) -> Result<Admission<'_>, tokio::sync::TryAcquireError> {
+    state: &Arc<Mutex<Window>>,
+) -> Result<Admission, tokio::sync::TryAcquireError> {
     let slots = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -105,7 +105,7 @@ pub(crate) async fn reserve(
     window.saturated |= window.active >= window.limit;
     Ok(Admission {
         fixed: None,
-        adaptive: Some((state, Instant::now(), permit)),
+        adaptive: Some((Arc::clone(state), Instant::now(), permit)),
     })
 }
 
@@ -115,7 +115,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn cancelled_waiter_does_not_lose_capacity() {
-        let state = Mutex::new(Window::new(2, Duration::from_secs(10)));
+        let state = Arc::new(Mutex::new(Window::new(2, Duration::from_secs(10))));
         let first = reserve(&state).await.unwrap();
         let second = reserve(&state).await.unwrap();
         assert!(
