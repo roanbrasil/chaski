@@ -132,6 +132,8 @@ One request returns at most 500 events. To read on, follow the cursor. The SDKs 
 
 Go on while `has_more` is true, even after an empty page: its events may have expired. After the last page, the same cursor returns the events published later. Do not compute `from_sequence` from a page. Sequences count within each partition, so events would be missed or repeated.
 
+The events of one partition come in the order of the log, even if their times are not in that order. The partitions of a page are mixed by time.
+
 ## 3. Native MCP & A2A Discovery
 
 Chaski exposes **25 native MCP tools** over stateless Streamable HTTP (`/mcp`) and an **A2A v1.0 Agent Card** (`/.well-known/agent-card.json`):

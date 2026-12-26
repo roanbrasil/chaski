@@ -158,7 +158,7 @@ export class ChaskiClient {
     return this.request("GET", `/v1/namespaces/${ns}/streams/${st}/events?${query}`);
   }
 
-  /** Yields every stored event of a stream once. Each page is sorted by time. */
+  /** Yields every stored event of a stream once, those of a partition in log order. */
   async *iterEvents(
     stream: string,
     opts: { namespace?: string; cursor?: string; pageSize?: number } = {}

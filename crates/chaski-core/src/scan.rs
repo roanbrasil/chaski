@@ -1,8 +1,8 @@
 //! Complete reads of a stream, page by page.
 //!
-//! [`Broker::read_events`] returns one short page in time order, so a caller cannot tell where to
-//! go on. A scan follows the log sequence of each partition instead, and knows when it is done.
-//! [`Broker::read_event_page`] keeps the time order and also says where each partition goes on.
+//! [`Broker::read_events`] returns one short page, and a caller cannot tell where to go on. A scan
+//! reads one partition after the other and knows when it is done. [`Broker::read_event_page`] mixes
+//! the partitions by time and also says where each one goes on.
 
 use std::collections::BTreeMap;
 
@@ -129,7 +129,7 @@ pub fn parse_positions(text: &str, partitions: u32) -> Result<Positions, &'stati
 /// One page of [`Broker::read_event_page`].
 #[derive(Debug)]
 pub struct EventPage {
-    /// The events, sorted by time.
+    /// The events. Those of one partition are in log order, and partitions are mixed by time.
     pub events: Vec<Delivery>,
     /// Where the next page starts in each partition.
     pub next: Positions,
@@ -178,12 +178,11 @@ impl Broker {
         Ok(EventScan { id, ranges })
     }
 
-    /// Reads the next events of every partition, 500 at most, sorted by time. `from` gives the first
-    /// sequence of each partition.
+    /// Reads the next events of every partition, 500 at most. `from` gives the first sequence of each
+    /// partition.
     ///
-    /// Reading on from [`EventPage::next`] returns every event once. The events of a partition
-    /// that did not fit in the page always come after those that did, even if their times do not
-    /// follow the log.
+    /// The events of one partition are in log order, even if their times are not. Partitions are
+    /// mixed by time. Reading on from [`EventPage::next`] returns every event once.
     ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
@@ -198,8 +197,8 @@ impl Broker {
         let limit = limit.clamp(1, PAGE);
         let now = now_ns();
         let mut next: Positions = scan.positions().collect();
-        // Each event with its place in the page: the latest time up to it in its partition. A cut
-        // in this order never leaves out an event that is before a returned one in the log.
+        // Each event with its place in the page: the latest time up to it in its partition. This
+        // keeps the log order of a partition, also where the page is cut.
         let mut page: Vec<(i64, Delivery)> = Vec::new();
         for range in &scan.ranges {
             let partition = range.partition;
@@ -237,14 +236,12 @@ impl Broker {
                     .and_modify(|n| *n = (*n).min(left_out.sequence));
             }
         }
-        let mut events: Vec<Delivery> = page.into_iter().map(|(_, d)| d).collect();
-        sort_by_time(&mut events);
         let has_more = scan
             .ranges
             .iter()
             .any(|r| next.get(&r.partition).is_some_and(|n| *n <= r.end));
         Ok(EventPage {
-            events,
+            events: page.into_iter().map(|(_, d)| d).collect(),
             next,
             has_more,
         })

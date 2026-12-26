@@ -99,14 +99,11 @@ async fn read_pages(broker: &Broker, stream: &str, limit: usize) -> BTreeMap<u32
         let page = broker.read_event_page("default", stream, from, limit);
         let page = page.await.unwrap();
         assert!(page.events.len() <= limit);
-        let times = page
-            .events
-            .iter()
-            .map(|d| d.event.as_ref().unwrap().time_ns);
-        assert!(times.is_sorted());
         for d in &page.events {
-            let new = seen.entry(d.partition).or_default().insert(d.sequence);
-            assert!(new, "{}:{} came twice", d.partition, d.sequence);
+            let seen = seen.entry(d.partition).or_default();
+            let in_order = seen.last().is_none_or(|last| *last < d.sequence);
+            assert!(in_order, "{}:{}", d.partition, d.sequence);
+            seen.insert(d.sequence);
         }
         at = page.next;
         if !page.has_more {
@@ -116,7 +113,7 @@ async fn read_pages(broker: &Broker, stream: &str, limit: usize) -> BTreeMap<u32
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pages_return_every_event_once() {
+async fn pages_return_every_event_once_in_log_order() {
     let (_dir, broker) = open(&[("back", 4), ("one", 1), ("busy", 4), ("busy-one", 1)]);
     publish(&broker, "back", (0..EVENTS).map(event)).await;
     publish(&broker, "one", (0..EVENTS).map(event)).await;
@@ -145,6 +142,20 @@ async fn pages_return_every_event_once() {
             assert_eq!(total, EVENTS as usize, "{stream} by {limit}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_page_mixes_partitions_by_time() {
+    let (_dir, broker) = open(&[("s", 4)]);
+    let forward = (0..100).map(|i| CloudEventEnvelope {
+        time_ns: 1_000_000_000_000_000_000 + i64::from(i),
+        ..event(i)
+    });
+    publish(&broker, "s", forward).await;
+    let page = broker.read_event_page("default", "s", |_| 1, 100);
+    let ids = page.await.unwrap().events.into_iter();
+    let ids: Vec<String> = ids.map(|d| d.event.unwrap().id).collect();
+    assert_eq!(ids, (0..100).map(|i| format!("e{i}")).collect::<Vec<_>>());
 }
 
 #[tokio::test]
