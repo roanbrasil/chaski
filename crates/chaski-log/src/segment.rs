@@ -7,7 +7,7 @@ mod reserve;
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,54 @@ pub struct PendingSync {
     started: Instant,
     #[cfg(test)]
     fail: bool,
+}
+
+/// A read of one segment that does not hold its partition. Records below `size` never change, and
+/// the open file stays readable when retention or compaction replaces the segment.
+#[derive(Debug)]
+pub struct PendingRead {
+    file: BufReader<File>,
+    offset: u64,
+    size: u64,
+    /// The last record of the segment, and of the partition, at the start.
+    pub last_sequence: u64,
+    /// See `last_sequence`.
+    pub end: u64,
+}
+
+impl PendingRead {
+    /// Adds the records from `from_sequence` on to `results`. Returns whether a limit was reached.
+    ///
+    /// # Errors
+    /// Returns [`LogError`] on I/O or record decoding errors.
+    pub fn run(
+        mut self,
+        from_sequence: u64,
+        max_records: usize,
+        max_bytes: usize,
+        results: &mut Vec<StoredRecord>,
+        bytes: &mut usize,
+    ) -> LogResult<bool> {
+        while self.offset < self.size {
+            if results.len() >= max_records {
+                return Ok(true);
+            }
+            let Some((rec, consumed)) = read_next_record(&mut self.file)? else {
+                break;
+            };
+            self.offset = self.offset.saturating_add(consumed);
+            if rec.sequence < from_sequence {
+                continue;
+            }
+            let rec_size = rec.key.len() + rec.headers.len() + rec.payload.len();
+            if !results.is_empty() && bytes.saturating_add(rec_size) > max_bytes {
+                return Ok(true);
+            }
+            *bytes = bytes.saturating_add(rec_size);
+            results.push(rec);
+        }
+        Ok(results.len() >= max_records)
+    }
 }
 
 impl PendingSync {
@@ -599,48 +647,47 @@ impl PartitionLog {
         max_records: usize,
         max_bytes: usize,
     ) -> LogResult<Vec<StoredRecord>> {
-        if max_records == 0 || self.segments.is_empty() {
+        if max_records == 0 {
             return Ok(Vec::new());
         }
-
         let mut results = Vec::new();
-        let mut accumulated_bytes = 0usize;
-
-        for seg in &self.segments {
-            if seg.record_count == 0 || seg.last_sequence < from_sequence {
-                continue;
-            }
-
-            let mut file = File::open(&seg.seg_path)?;
-            let start_offset = seg.start_offset(&mut file, from_sequence);
-            file.seek(SeekFrom::Start(start_offset))?;
-
-            let mut offset = start_offset;
-            while offset < seg.size_bytes && results.len() < max_records {
-                let Some((rec, consumed)) = read_next_record(&mut file)? else {
-                    break;
-                };
-                offset = offset.saturating_add(consumed);
-
-                if rec.sequence < from_sequence {
-                    continue;
-                }
-
-                let rec_size = rec.key.len() + rec.headers.len() + rec.payload.len();
-                if !results.is_empty() && accumulated_bytes.saturating_add(rec_size) > max_bytes {
-                    return Ok(results);
-                }
-
-                accumulated_bytes = accumulated_bytes.saturating_add(rec_size);
-                results.push(rec);
-            }
-
-            if results.len() >= max_records {
+        let mut bytes = 0;
+        let mut next = from_sequence;
+        while let Some(part) = self.begin_read(next)? {
+            next = part.last_sequence + 1;
+            if part.run(
+                from_sequence,
+                max_records,
+                max_bytes,
+                &mut results,
+                &mut bytes,
+            )? {
                 break;
             }
         }
-
         Ok(results)
+    }
+
+    /// Prepares to read the first segment that has `from_sequence` or a later record.
+    ///
+    /// # Errors
+    /// Returns [`LogError`] if the segment cannot be opened.
+    pub fn begin_read(&self, from_sequence: u64) -> LogResult<Option<PendingRead>> {
+        let mut segments = self.segments.iter();
+        let Some(seg) = segments.find(|s| s.record_count > 0 && s.last_sequence >= from_sequence)
+        else {
+            return Ok(None);
+        };
+        let mut file = File::open(&seg.seg_path)?;
+        let offset = seg.start_offset(&mut file, from_sequence);
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(Some(PendingRead {
+            file: BufReader::new(file),
+            offset,
+            size: seg.size_bytes,
+            last_sequence: seg.last_sequence,
+            end: self.next_sequence - 1,
+        }))
     }
 
     /// Reads records with `timestamp_ns >= from_timestamp_ns`, up to `max_records`.
@@ -1037,7 +1084,7 @@ fn encode_record(
 
 /// Attempts to decode the next record from `file`.
 /// Returns `Ok(None)` on clean EOF, `Err(LogError::Corruption(_))` on truncated/corrupt frame.
-fn read_next_record(file: &mut File) -> LogResult<Option<(StoredRecord, u64)>> {
+fn read_next_record(file: &mut impl Read) -> LogResult<Option<(StoredRecord, u64)>> {
     let mut prefix = [0u8; 8];
     let mut read_total = 0usize;
     while read_total < prefix.len() {
