@@ -275,7 +275,7 @@ class ChaskiClient:
         cursor: str | None = None,
         page_size: int = 500,
     ) -> Iterator[dict[str, Any]]:
-        """Yield every stored event of a stream once. Each page is sorted by time."""
+        """Yield every stored event of a stream once, those of a partition in log order."""
         while True:
             page = self.read_event_page(stream, namespace=namespace, cursor=cursor, limit=page_size)
             yield from page["events"]

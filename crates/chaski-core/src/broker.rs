@@ -1164,7 +1164,7 @@ impl Broker {
     }
 
     /// Reads up to `limit` historical events from `(namespace, stream)` starting at `from_sequence`
-    /// across all partitions, sorted by `(timestamp_ns, sequence)`.
+    /// across all partitions, in the order of [`Broker::read_event_page`].
     ///
     /// Returns at most 500 events and does not say if there are more. Use
     /// [`Broker::read_event_page`] to go on from page to page, or [`Broker::scan_events`] to read

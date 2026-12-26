@@ -1286,7 +1286,7 @@ async fn openapi_spec() -> Json<Value> {
 
 fn describe_event_pages(op: &mut Value) {
     op["description"] = json!(
-        "Returns one page, sorted by time. To read on, send next_cursor back unchanged as cursor while has_more is true. A page can be empty and still have more after it, when its events have expired. When has_more is false, the same cursor returns the events published later. Do not compute from_sequence from a page: sequences count within each partition, so events would be missed or repeated."
+        "Returns one page. The events of a partition are in the order of the log, and partitions are mixed by time. To read on, send next_cursor back unchanged as cursor while has_more is true. A page can be empty and still have more after it, when its events have expired. When has_more is false, the same cursor returns the events published later. Do not compute from_sequence from a page: sequences count within each partition, so events would be missed or repeated."
     );
     if let Some(parameters) = op["parameters"].as_array_mut() {
         parameters.extend([
