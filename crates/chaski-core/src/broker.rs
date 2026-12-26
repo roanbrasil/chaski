@@ -14,7 +14,7 @@ use chaski_log::{
 };
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, mpsc};
 use tracing::{debug, warn};
 use twox_hash::XxHash3_64;
 use uuid::Uuid;
@@ -24,6 +24,8 @@ use crate::envelope::{
     stored_record_to_envelope,
 };
 use crate::error::{BrokerError, BrokerResult};
+use crate::finish::finish;
+use crate::pressure::Admission;
 use crate::receipts::{MAX_UNSETTLED, SETTLE_TICKS};
 
 mod close;
@@ -141,12 +143,15 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
-    adaptive: std::sync::OnceLock<std::sync::Mutex<crate::pressure::Window>>,
+    adaptive: std::sync::OnceLock<Arc<std::sync::Mutex<crate::pressure::Window>>>,
     audit_acks: std::sync::atomic::AtomicBool,
-    ingress: std::sync::OnceLock<tokio::sync::Semaphore>,
+    ingress: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
     metadata_path: std::path::PathBuf,
     #[cfg(unix)]
     metadata_identity: (u64, u64),
+    /// For work that must outlive its caller, see [`finish`].
+    me: std::sync::Weak<Self>,
+    started: crate::finish::Started,
     readiness: Arc<tokio::sync::Mutex<()>>,
     pub(crate) commits: chaski_log::meta::batch::CommitQueue,
     lightweight: bool,
@@ -155,7 +160,9 @@ pub struct Broker {
     pub(crate) quorum: std::sync::OnceLock<Arc<chaski_log::RaftNode>>,
     replication: replication::Replication,
     pub(crate) meta: Arc<MetaStore>,
-    pub(crate) publish_locks: [tokio::sync::Mutex<()>; 128],
+    /// Held while receipts move to `meta.redb`.
+    sync_round: Arc<tokio::sync::Mutex<()>>,
+    publish_locks: [Arc<tokio::sync::Mutex<()>>; 128],
     /// Set once receipts and log agree again after a restart.
     pub(crate) receipts_checked:
         tokio::sync::OnceCell<HashMap<StreamId, tokio::sync::OnceCell<()>>>,
@@ -330,7 +337,11 @@ impl Broker {
             let found = streams.iter().find(|s| s.stream_id == stream_id)?;
             Some(found.config.id())
         })?;
-        let broker = Arc::new(Self {
+        let commits = chaski_log::meta::batch::CommitQueue::start(&meta)?;
+        let broker = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            started: crate::finish::Started::default(),
+            sync_round: Arc::default(),
             audit_acks: std::sync::atomic::AtomicBool::new(false),
             ingress: std::sync::OnceLock::new(),
             adaptive: std::sync::OnceLock::new(),
@@ -339,13 +350,13 @@ impl Broker {
             #[cfg(unix)]
             metadata_identity,
             readiness: Arc::default(),
-            commits: chaski_log::meta::batch::CommitQueue::start(&meta)?,
+            commits,
             lightweight,
             quorum: std::sync::OnceLock::new(),
             replication: replication::Replication::default(),
             log,
             meta,
-            publish_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            publish_locks: std::array::from_fn(|_| Arc::default()),
             receipts_checked: tokio::sync::OnceCell::new(),
             delivery_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             members: RwLock::default(),
@@ -371,7 +382,20 @@ impl Broker {
     /// # Errors
     /// Returns [`BrokerError::Log`] on I/O failure.
     pub async fn flush(&self) -> BrokerResult<()> {
-        self.sync_and_settle().await
+        // Another round may have taken receipts that it has yet to store.
+        let round = Arc::clone(&self.sync_round).lock_owned().await;
+        let broker = self.shared()?;
+        finish(async move {
+            let _round = round;
+            broker.sync_and_settle().await
+        })
+        .await
+    }
+
+    pub(crate) fn shared(&self) -> BrokerResult<Arc<Self>> {
+        self.me
+            .upgrade()
+            .ok_or_else(|| BrokerError::Log(chaski_log::LogError::Meta("broker is closed".into())))
     }
 
     fn spawn_background_tasks(self: &Arc<Self>) {
@@ -390,6 +414,10 @@ impl Broker {
                 ticker.tick().await;
                 let Some(broker) = weak_sync.upgrade() else {
                     break;
+                };
+                // A flush does the same work. Waiting for it would keep a stopped broker open.
+                let Ok(_round) = broker.sync_round.try_lock() else {
+                    continue;
                 };
                 // Warn once per failure period: at this rate, repeated warnings would fill a disk.
                 // Publications queue behind this disk commit, so it is rare. The receipts it covers
@@ -505,13 +533,13 @@ impl Broker {
     }
 
     /// Serializes publications of one event ID, once receipts and log are known to agree.
-    async fn lock_message(
-        &self,
-        stream: &StreamId,
-        id: &str,
-    ) -> BrokerResult<tokio::sync::MutexGuard<'_, ()>> {
+    async fn lock_message(&self, stream: &StreamId, id: &str) -> BrokerResult<OwnedMutexGuard<()>> {
         self.ensure_receipts(stream).await?;
-        Ok(self.publish_locks[publish_slot(id)].lock().await)
+        Ok(self.lock_slot(publish_slot(id)).await)
+    }
+
+    pub(crate) async fn lock_slot(&self, slot: usize) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.publish_locks[slot]).lock_owned().await
     }
 
     // --- Stream Admin ---
@@ -839,9 +867,26 @@ impl Broker {
     ///
     /// # Errors
     /// Returns [`BrokerError::StreamNotFound`] or [`BrokerError::Log`].
-    #[allow(clippy::too_many_lines)]
     pub async fn publish(
         &self,
+        namespace: &str,
+        stream: &str,
+        event: CloudEventEnvelope,
+    ) -> BrokerResult<PublishOutcome> {
+        self.publish_admitted(Admission::default(), namespace, stream, event)
+            .await
+    }
+
+    /// Like [`Self::publish`], for an event that [`Self::admit_publish`] let in. If the caller
+    /// leaves once the event is on its way to the log, the publication completes and keeps its
+    /// place until then.
+    ///
+    /// # Errors
+    /// Same as [`Self::publish`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn publish_admitted(
+        &self,
+        admission: Admission,
         namespace: &str,
         stream: &str,
         mut event: CloudEventEnvelope,
@@ -953,24 +998,17 @@ impl Broker {
         let (receipt, deduplicated) = if let Some(outcome) = replicated {
             outcome
         } else {
-            let receipt = self
-                .append_publish(&id, partition, meta.config.fsync_policy, record)
-                .await?;
-            self.commits
-                .publish_for(
-                    &id,
-                    &message_id,
-                    &chaski_log::IdempotencyRecord {
-                        partition,
-                        sequence: receipt.first_sequence,
-                        timestamp_ns: receipt.timestamp_ns,
-                        payload_sha256,
-                    },
-                    // A standalone log can rebuild the receipt, so only the event needs a sync.
-                    Some(&meta.stream_id),
-                )
-                .await?;
-            self.notify_stream(&id).await;
+            let bytes = record.key.len() + record.headers.len() + record.payload.len();
+            let room = self.started.room(bytes).await;
+            let broker = self.shared()?;
+            let message_id = message_id.clone();
+            let receipt = finish(async move {
+                let _held = (admission, guard, room);
+                broker
+                    .append_new(&id, &meta, partition, record, &message_id, payload_sha256)
+                    .await
+            })
+            .await?;
             (receipt, false)
         };
 
@@ -1049,6 +1087,38 @@ impl Broker {
         self.writers
             .set(crate::append_queue::Writers::start(&self.log, count)?)
             .map_err(|_| BrokerError::InvalidArgument("segment lanes already configured".into()))
+    }
+
+    /// Appends a new event, stores its receipt and wakes subscribers. Run it with [`finish`] and
+    /// hold the lock of the event ID meanwhile, or a repeated publication is stored twice.
+    async fn append_new(
+        &self,
+        id: &StreamId,
+        meta: &StreamMetadata,
+        partition: u32,
+        record: chaski_log::LogRecord,
+        message_id: &str,
+        payload_sha256: String,
+    ) -> BrokerResult<chaski_log::AppendReceipt> {
+        let receipt = self
+            .append_publish(id, partition, meta.config.fsync_policy, record)
+            .await?;
+        self.commits
+            .publish_for(
+                id,
+                message_id,
+                &chaski_log::IdempotencyRecord {
+                    partition,
+                    sequence: receipt.first_sequence,
+                    timestamp_ns: receipt.timestamp_ns,
+                    payload_sha256,
+                },
+                // A standalone log can rebuild the receipt, so only the event needs a sync.
+                Some(&meta.stream_id),
+            )
+            .await?;
+        self.notify_stream(id).await;
+        Ok(receipt)
     }
 
     async fn append_publish(
@@ -2115,7 +2185,7 @@ impl Broker {
             ));
         }
         self.ingress
-            .set(tokio::sync::Semaphore::new(limit))
+            .set(Arc::new(tokio::sync::Semaphore::new(limit)))
             .map_err(|_| BrokerError::InvalidArgument("publish capacity already configured".into()))
     }
 
@@ -2126,10 +2196,10 @@ impl Broker {
     /// Returns immediately if all configured slots are occupied.
     pub fn try_ingress(
         &self,
-    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::TryAcquireError> {
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, tokio::sync::TryAcquireError> {
         self.ingress
             .get()
-            .map(tokio::sync::Semaphore::try_acquire)
+            .map(|slots| Arc::clone(slots).try_acquire_owned())
             .transpose()
     }
 }
@@ -2172,15 +2242,15 @@ impl Broker {
         let max = self
             .ingress
             .get()
-            .map_or(0, tokio::sync::Semaphore::available_permits);
+            .map_or(0, |slots| slots.available_permits());
         if max == 0 || target.is_zero() {
             return Err(BrokerError::InvalidArgument(
                 "adaptive admission requires capacity and positive target".into(),
             ));
         }
         self.adaptive
-            .set(std::sync::Mutex::new(crate::pressure::Window::new(
-                max, target,
+            .set(Arc::new(std::sync::Mutex::new(
+                crate::pressure::Window::new(max, target),
             )))
             .map_err(|_| {
                 BrokerError::InvalidArgument("adaptive admission already configured".into())
@@ -2227,9 +2297,7 @@ impl Broker {
     ///
     /// # Errors
     /// Refuses excess publishers before append.
-    pub async fn admit_publish(
-        &self,
-    ) -> Result<crate::pressure::Admission<'_>, tokio::sync::TryAcquireError> {
+    pub async fn admit_publish(&self) -> Result<Admission, tokio::sync::TryAcquireError> {
         let fixed = self.try_ingress().inspect_err(|_| {
             if let Some(state) = self.adaptive.get() {
                 let mut w = state
@@ -2241,10 +2309,7 @@ impl Broker {
         let mut guard = if let Some(state) = self.adaptive.get() {
             crate::pressure::reserve(state).await?
         } else {
-            crate::pressure::Admission {
-                fixed: None,
-                adaptive: None,
-            }
+            Admission::default()
         };
         guard.fixed = fixed;
         Ok(guard)

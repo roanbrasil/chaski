@@ -7,6 +7,7 @@ use chaski_log::{ForkOrigin, IdempotencyRecord, LogRecord, LogStore, StreamId, S
 use crate::broker::{Broker, StreamSummary, publish_slot, sha256_hex};
 use crate::envelope::{normalize_namespace, now_ns, stored_record_to_envelope};
 use crate::error::{BrokerError, BrokerResult};
+use crate::finish::finish;
 
 /// A promotion is one append that holds the source partition, so its size is limited.
 const MAX_PROMOTED_EVENTS: usize = 1000;
@@ -250,6 +251,11 @@ impl Broker {
         changes: ForkChanges,
     ) -> BrokerResult<Promotion> {
         let id = StreamId::new(normalize_namespace(namespace), name);
+        let broker = self.shared()?;
+        finish(async move { broker.promote(id, changes).await }).await
+    }
+
+    async fn promote(&self, id: StreamId, changes: ForkChanges) -> BrokerResult<Promotion> {
         let (_, origin) = self.fork_origin(&id)?;
         let source_id = origin.source.clone();
         let conflict = |reason: &str| BrokerError::ForkConflict {
@@ -275,7 +281,7 @@ impl Broker {
             .collect();
         let mut guards = Vec::with_capacity(slots.len());
         for slot in slots {
-            guards.push(self.publish_locks[slot].lock().await);
+            guards.push(self.lock_slot(slot).await);
         }
 
         let next = self.log.partition_stats(&source_id, 0).await?.next_sequence;

@@ -118,14 +118,14 @@ impl BrokerService for GrpcBrokerService {
             &mut event,
         )
         .await?;
-        let _slot = self
+        let slot = self
             .broker
             .admit_publish()
             .await
             .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
         let out = self
             .broker
-            .publish(&req.namespace, &req.stream, event)
+            .publish_admitted(slot, &req.namespace, &req.stream, event)
             .await
             .map_err(map_broker_err)?;
 
@@ -170,8 +170,9 @@ impl BrokerService for GrpcBrokerService {
                                 .await;
                             break;
                         };
-                        let result = broker.publish(&req.namespace, &req.stream, event).await;
-                        drop(slot);
+                        let result = broker
+                            .publish_admitted(slot, &req.namespace, &req.stream, event)
+                            .await;
                         match result {
                             Ok(out) => {
                                 let resp = PublishResponse {
