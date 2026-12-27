@@ -45,7 +45,7 @@ Give each agent its own API key, limited to its namespaces. The same key works o
 
 Use gateway virtual keys for chat and embeddings. Their hashed records and spend persist. Send `max_tokens` when the budget is tight: without it, the gateway reserves for 256 completion tokens, and concurrent calls with longer answers can pass the limit. Requests interrupted by a crash release their reservation at the next start, so reconcile with the provider's bill. Rate windows remain in memory.
 
-HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, connectors, wire taps, splitters, agent budgets, inbound sources, MCP triggers and agent memory persist. These registries are still in memory and must be recreated after a restart: agents, windows, DAGs, gather barriers, prompts, reflection policies, MCP servers and A2A remotes.
+HTTP, gRPC, MCP, outbox, webhook and feedback events all pass through one admission check: authorization, guardrails, provenance and PII protection. Webhooks, schedules, pipes, connectors, wire taps, splitters, agent budgets, DAGs, gather barriers, inbound sources, MCP triggers and agent memory persist. These registries are still in memory and must be recreated after a restart: agents, windows, prompts, reflection policies, MCP servers and A2A remotes.
 
 Audit verification reads the whole chain. It does not prove the absence of truncation without an independent trusted checkpoint. Do not prune this stream without a verified retention and checkpoint policy.
 

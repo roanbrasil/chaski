@@ -393,6 +393,26 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         );
     }
 
+    // A workflow and a barrier are halfway.
+    let dag = json!({ "id": "report", "name": "report", "nodes": [
+        { "id": "read", "action": "read" },
+        { "id": "write", "action": "write", "depends_on": ["read"] },
+    ] });
+    let read = "/admin/v1/dags/report/nodes/read/complete";
+    let write = "/admin/v1/dags/report/nodes/write/complete";
+    let barrier = json!({ "id": "both", "correlation_id": "c", "target_stream": "results",
+        "expected_sources": ["one", "two"] });
+    let contribute = "/admin/v1/gathers/both/contribute";
+    for (path, body) in [
+        ("/admin/v1/dags", dag),
+        (read, json!({ "output": 1 })),
+        ("/admin/v1/gathers", barrier),
+        (contribute, json!({ "source": "one", "payload": 1 })),
+    ] {
+        let done = change(&http, &servers, None, Method::POST, path, &body).await;
+        assert!((200..300).contains(&done.0), "{path}: {}", done.1);
+    }
+
     // One call of an agent is paid, another one is in flight.
     let budgets = "/admin/v1/budgets";
     let reserve = "/admin/v1/budgets/team/reserve";
@@ -456,6 +476,17 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
     .await;
     agree(&http, &servers, "/admin/v1/budgets/team", |body| {
         body["spent_tokens"] == 50 && body["reserved_tokens"] == 30
+    })
+    .await;
+    let last = json!({ "output": 2 });
+    let done = change(&http, &servers, None, Method::POST, write, &last).await;
+    assert_eq!(done.1["dag"]["status"], "completed", "{}", done.1);
+    let last = json!({ "source": "two", "payload": 2 });
+    let done = change(&http, &servers, None, Method::POST, contribute, &last).await;
+    assert_eq!(done.1["status"], "completed", "{}", done.1);
+    // A result that cannot be stored at once is tried again.
+    agree(&http, &servers, "/admin/v1/gathers/both", |body| {
+        body["emitted_sequence"] == 1
     })
     .await;
     let more = json!({ "reservation_id": "more", "estimated_tokens": 21 });

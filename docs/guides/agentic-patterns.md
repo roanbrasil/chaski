@@ -82,7 +82,7 @@ chaski webhook create orders https://example.com/hook --secret s3cr3t
 
 ## Agentic Orchestration & Reliability
 
-- **DAG Workflow Orchestrator** (`/admin/v1/dags`, `_sys.dags`): Kahn topological sort, cycle detection, parallel fan-out/fan-in, and automatic downstream skipping on failure.
+- **DAG Workflow Orchestrator** (`/admin/v1/dags`, `_sys.dags`): Kahn topological sort, cycle detection, parallel fan-out/fan-in, and automatic downstream skipping on failure. Runs continue after a restart. `_sys.dags` is an audit trail: read the state of a run from the API.
 - **Event-Sourced Sagas** (`/admin/v1/sagas`, `_sys.sagas`): compensating transactions across multi-agent steps.
 - **Versioned Prompt Registry** (`/admin/v1/prompts`, `_sys.prompts`): immutable prompt versions with SHA-256 pinning, mutable aliases (`prod`, `canary`), and strict `{{variable}}` rendering.
 - **Reflection Guard** (`/admin/v1/reflection/policies`): schema-guided self-correction loop that routes malformed agent outputs to a repair stream with bounded attempts before DLQ.
