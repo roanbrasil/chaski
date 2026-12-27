@@ -82,6 +82,7 @@ impl Machine {
                 fsync,
                 records,
                 dedup,
+                first,
                 ..
             } => {
                 let known = dedup.as_ref().and_then(|d| {
@@ -98,6 +99,8 @@ impl Machine {
                             actual: d.digest.clone(),
                         }
                     }
+                } else if let Some(moved) = self.moved(stream, *partition, *first).await? {
+                    moved
                 } else {
                     let batch = records.iter().map(LogRecord::from).collect();
                     let receipt = self
@@ -126,6 +129,24 @@ impl Machine {
             hook.applied(entry.index, &entry.command, stored).await?;
         }
         Ok(Some(outcome))
+    }
+
+    /// Whether the partition continues elsewhere than at `first`, the sequence an entry asked for.
+    async fn moved(
+        &self,
+        stream: &StreamId,
+        partition: u32,
+        first: Option<u64>,
+    ) -> LogResult<Option<Applied>> {
+        let Some(expected) = first else {
+            return Ok(None);
+        };
+        let next = self
+            .store
+            .partition_stats(stream, partition)
+            .await?
+            .next_sequence;
+        Ok((next != expected).then_some(Applied::Moved { expected, next }))
     }
 
     /// With a journal the committed entry is already durable on a majority, so the
@@ -173,6 +194,7 @@ impl Machine {
                 partition,
                 records,
                 dedup,
+                first: wanted,
                 ..
             } = entry.command.as_ref()
             else {
@@ -199,6 +221,10 @@ impl Machine {
             };
             let cursor = cursors.entry(key).or_insert(1);
             let first = *cursor;
+            if wanted.is_some_and(|wanted| wanted != first) {
+                plan.push((entry, 0, u64::MAX));
+                continue;
+            }
             let count = records.len() as u64;
             let present = end.saturating_sub(first).min(count);
             if present > 0 {

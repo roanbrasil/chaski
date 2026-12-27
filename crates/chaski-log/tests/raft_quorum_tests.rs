@@ -424,6 +424,7 @@ fn records_travel_as_base64_and_legacy_arrays_still_decode() {
             }],
             context: None,
             dedup: None,
+            first: None,
         }),
     };
     let json = serde_json::to_string(&entry).unwrap();
@@ -513,6 +514,7 @@ async fn a_new_leader_commits_entries_it_inherited_without_a_new_write() {
             records: vec![ReplicatedRecord::from(&record("acknowledged"))],
             context: None,
             dedup: None,
+            first: None,
         }),
     };
     let reply = c.nodes[1]
@@ -737,6 +739,53 @@ async fn a_compacted_log_keeps_dedup_keys_and_sequences_across_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_compacted_log_keeps_dedup_keys_and_sequences_when_a_checkpoint_came_first() {
     compaction_across_a_restart(true).await;
+}
+
+/// Live, after a restart and after compaction, an append that asked for a taken sequence counts
+/// for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_at_a_taken_sequence_stores_nothing() {
+    let dir = tempdir().unwrap();
+    let stream = StreamId::new("default", "chain");
+    let open = || {
+        RaftNode::new(
+            1,
+            vec![],
+            Arc::new(EmbeddedLogStore::open(dir.path()).unwrap()),
+            Arc::new(chaski_log::SingleNodeTransport),
+        )
+        .recover(dir.path())
+    };
+    let append = |node: &Arc<RaftNode>, first: u64| {
+        let (node, stream) = (Arc::clone(node), stream.clone());
+        async move {
+            let batch = vec![record("a"), record("b")];
+            node.propose_append_at(stream, 0, FsyncPolicy::Always, batch, first)
+                .await
+        }
+    };
+    for compact in [false, true] {
+        let node = Arc::new(open().await.unwrap());
+        assert!(node.start_election().await);
+        let next = count(&node, &stream).await as u64 + 1;
+        assert_eq!(append(&node, next).await.unwrap().first_sequence, next);
+        for taken in [next, next + 1, next + 3] {
+            let refused = append(&node, taken).await;
+            assert!(matches!(
+                refused,
+                Err(LogError::SequenceMoved { expected, next: n }) if (expected, n) == (taken, next + 2)
+            ));
+        }
+        assert_eq!(count(&node, &stream).await as u64, next + 1);
+        if compact {
+            let applied = node.status().await.last_applied;
+            assert_eq!(node.compact_through(applied).await.unwrap(), applied);
+        }
+    }
+    let node = Arc::new(open().await.unwrap());
+    assert!(node.start_election().await);
+    assert_eq!(count(&node, &stream).await, 4);
+    assert_eq!(append(&node, 5).await.unwrap().first_sequence, 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

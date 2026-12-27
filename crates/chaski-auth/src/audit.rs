@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Instant;
 
 use chaski_core::{Broker, BrokerError, now_ns};
-use chaski_log::{FsyncPolicy, StreamConfig};
+use chaski_log::{FsyncPolicy, LogError, StreamConfig};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -247,6 +247,8 @@ const BATCH: usize = DEFAULT_AUDIT_MAX_BATCH;
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 const PAGE: usize = 500;
+/// How often a batch follows a chain that grew in the meantime.
+const MOVED_ATTEMPTS: u32 = 5;
 
 static LOCKS: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: AtomicU64 = AtomicU64::new(0);
@@ -502,7 +504,28 @@ impl AuditChain {
         }
     }
 
+    /// Stores the batch behind the last entry. A batch that got no answer earlier can still be
+    /// stored and move that entry. The members then store nothing of this batch, and it continues
+    /// from the new last entry.
     async fn store_batch(
+        &self,
+        mut state: Option<ChainState>,
+        batch: &mut [Pending],
+    ) -> AuthResult<ChainState> {
+        let mut attempts = MOVED_ATTEMPTS;
+        loop {
+            match self.try_store_batch(state.take(), batch).await {
+                Err(AuthError::Broker(BrokerError::Log(LogError::SequenceMoved { .. })))
+                    if attempts > 0 =>
+                {
+                    attempts -= 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn try_store_batch(
         &self,
         state: Option<ChainState>,
         batch: &mut [Pending],
@@ -524,6 +547,7 @@ impl AuditChain {
         } else {
             FsyncPolicy::default()
         };
+        let first = tip.next_seq;
         let mut records = Vec::with_capacity(batch.len());
         for request in batch {
             let entry = &mut request.entry;
@@ -534,7 +558,9 @@ impl AuditChain {
             tip.next_seq += 1;
             tip.last_hash.clone_from(&entry.entry_hash);
         }
-        self.broker.append_security_audit(records, policy).await?;
+        self.broker
+            .append_security_audit(first, records, policy)
+            .await?;
         Ok(tip)
     }
 
