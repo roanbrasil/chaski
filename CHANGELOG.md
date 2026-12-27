@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- A quorum cluster no longer stops for good when a replication batch is large or the network is slow. Peer requests over 2 MB were refused, and a batch that needed longer than one second was sent again without end. One publication or a short burst of that size was enough, on any network. Batches now fit the link, and a large entry gets time for its size. An entry over 64 MiB is refused before it enters the log.
 - Quorum cluster: after a lost majority, two security audit entries could get the same number. The chain then counted as tampered, and no further entry was stored. An audit batch is now stored only at the position its entries name. Chains that are already damaged are not repaired.
 - ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
 - ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.

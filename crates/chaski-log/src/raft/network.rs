@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use openraft::RaftMetrics;
 use openraft::async_runtime::WatchReceiver;
@@ -16,7 +16,14 @@ use openraft::raft::{AppendResult, SnapshotResponse, VoteRequest, VoteResponse};
 use openraft::type_config::alias::{SnapshotOf, VoteOf, WatchReceiverOf};
 
 use super::types::{TypeConfig, Vote};
-use super::{AppendEntriesRequest, NodeId, RaftTiming, RaftTransport, RequestVoteRequest};
+use super::{
+    AppendEntriesRequest, NodeId, RaftEntry, RaftTiming, RaftTransport, RequestVoteRequest,
+};
+
+/// Payload bytes of the first batch to a peer. Later batches grow while the peer keeps up.
+const FIRST_BATCH_BYTES: usize = 256 * 1024;
+/// Slowest link, in payload bytes per second, over which one large entry still gets through.
+const SLOWEST_LINK: usize = 256 * 1024;
 
 /// What the RPCs to one peer have shown. Times are when the RPC was sent.
 #[derive(Debug, Clone, Copy, Default)]
@@ -32,12 +39,47 @@ pub(super) struct Peer {
     pub(super) vote_sent: Option<Instant>,
     /// Newest vote request that was answered or failed.
     pub(super) vote_settled: Option<Instant>,
+    /// Payload bytes that one batch may carry, once a batch showed what the link can take.
+    batch_bytes: Option<usize>,
 }
 
 impl Peer {
     /// Whether two RPCs in a row, both sent after `since`, failed.
     pub(super) fn lost_since(&self, since: Instant) -> bool {
         self.failed_before.is_some_and(|at| at >= since)
+    }
+}
+
+/// Drops entries from the end until the rest fits into `limit`, but keeps at least one.
+/// Returns the payload bytes that are left.
+fn shorten(entries: &mut Vec<RaftEntry>, limit: usize) -> usize {
+    let mut total = 0usize;
+    let mut kept = 0;
+    for entry in entries.iter() {
+        let with = total.saturating_add(entry.approx_bytes());
+        if kept > 0 && with > limit {
+            break;
+        }
+        total = with;
+        kept += 1;
+    }
+    entries.truncate(kept);
+    total
+}
+
+/// Batch size after one of `sent` bytes took `took`, or no answer came in time (`None`).
+fn next_batch(
+    limit: usize,
+    max: usize,
+    sent: usize,
+    took: Option<Duration>,
+    rpc: Duration,
+) -> usize {
+    match took {
+        None => (sent.min(limit) / 2).max(1),
+        // Only a batch that nearly filled the limit shows that the link can take more.
+        Some(took) if took < rpc / 4 && sent >= limit / 2 => limit.saturating_mul(2).min(max),
+        Some(_) => limit,
     }
 }
 
@@ -167,25 +209,55 @@ impl RaftNetworkV2<TypeConfig> for PeerClient {
 
     async fn append_entries(
         &mut self,
-        request: openraft::raft::AppendEntriesRequest<TypeConfig>,
+        mut request: openraft::raft::AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         // openraft suggests the heartbeat interval as the deadline. A follower that has to write
         // a batch to a busy disk needs longer, so the configured RPC timeout applies.
+        //
+        // A batch that is too long for the link would time out at every attempt. So a batch
+        // shrinks after a timeout, and an entry that cannot be split gets time for its size.
+        // openraft goes on after the last entry the reply names.
+        let timing = &self.links.timing;
+        let max = timing.max_batch_bytes.max(1);
+        let limit = self
+            .links
+            .peers
+            .get(&self.target)
+            .and_then(|p| guard(p).batch_bytes)
+            .unwrap_or(FIRST_BATCH_BYTES)
+            .min(max);
+        let bytes = shorten(&mut request.entries, limit);
+        let entries = request.entries.len();
+        let deadline = if entries == 1 {
+            timing.rpc_timeout + Duration::from_millis((bytes * 1000 / SLOWEST_LINK) as u64)
+        } else {
+            timing.rpc_timeout
+        };
+        let resized =
+            |took| (entries > 0).then(|| next_batch(limit, max, bytes, took, timing.rpc_timeout));
         let sent = Instant::now();
         let request = AppendEntriesRequest {
             safe_index: self.links.safe_index(&request.vote),
             request,
         };
         let call = self.links.transport.append_entries(self.target, request);
-        let reply = match tokio::time::timeout(self.links.timing.rpc_timeout, call).await {
+        let mut batch_bytes = None;
+        let reply = match tokio::time::timeout(deadline, call).await {
             Ok(Ok(reply)) => {
+                batch_bytes = resized(Some(sent.elapsed()));
                 let applied = reply.applied;
                 reply.into_result().map(|result| (result, applied))
             }
             Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err("append request timed out".to_owned()),
+            Err(_) => {
+                batch_bytes = resized(None);
+                Err("append request timed out".to_owned())
+            }
         };
+        self.links.update(self.target, |p| {
+            p.batch_bytes = batch_bytes.or(p.batch_bytes);
+        });
         match reply {
             Ok((result, applied)) => {
                 self.links.update(self.target, |p| {
@@ -240,5 +312,23 @@ impl RaftNetworkV2<TypeConfig> for PeerClient {
 
     fn backoff(&self) -> Option<Backoff> {
         Some(Backoff::new(std::iter::repeat(self.links.timing.heartbeat)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_shrinks_after_a_timeout_and_grows_while_the_link_keeps_up() {
+        let rpc = Duration::from_secs(1);
+        let fast = Some(Duration::from_millis(10));
+        assert_eq!(next_batch(1000, 4000, 900, None, rpc), 450);
+        assert_eq!(next_batch(1, 4000, 90_000, None, rpc), 1);
+        assert_eq!(next_batch(1000, 4000, 900, fast, rpc), 2000);
+        assert_eq!(next_batch(3000, 4000, 2900, fast, rpc), 4000);
+        // A small or a slow batch proves nothing about a larger one.
+        assert_eq!(next_batch(1000, 4000, 100, fast, rpc), 1000);
+        assert_eq!(next_batch(1000, 4000, 900, Some(rpc / 2), rpc), 1000);
     }
 }

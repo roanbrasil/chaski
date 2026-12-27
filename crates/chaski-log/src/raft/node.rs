@@ -18,9 +18,9 @@ use super::machine::{Machine, Progress};
 use super::network::{Links, Network, Peer, matched};
 use super::types::{Applied, Membership, Proposal, RESERVED, TypeConfig, Vote};
 use super::{
-    AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey, NodeId,
-    RaftCommand, RaftRole, RaftTiming, RaftTransport, ReplicatedRecord, RequestVoteRequest,
-    RequestVoteResponse,
+    AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
+    MAX_ENTRY_BYTES, NodeId, RaftCommand, RaftRole, RaftTiming, RaftTransport, ReplicatedRecord,
+    RequestVoteRequest, RequestVoteResponse,
 };
 use crate::embedded::EmbeddedLogStore;
 use crate::error::{LogError, LogResult};
@@ -611,6 +611,13 @@ impl RaftNode {
                 return Err(fault());
             }
             return Err(self.not_leader());
+        }
+        let size = command.approx_bytes();
+        if size > MAX_ENTRY_BYTES {
+            return Err(LogError::RecordTooLarge {
+                size,
+                max: MAX_ENTRY_BYTES,
+            });
         }
         let started = Instant::now();
         let command = Proposal(Arc::new(command));

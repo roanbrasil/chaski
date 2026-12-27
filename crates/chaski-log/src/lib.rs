@@ -16,8 +16,8 @@ pub use error::{LogError, LogResult};
 pub use meta::MetaStore;
 pub use raft::{
     AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
-    InMemoryNodeTransport, InMemoryRaftNetwork, NodeId, RaftCommand, RaftEntry, RaftLogStore,
-    RaftNode, RaftRole, RaftSequencer, RaftTiming, RaftTransport, ReplicatedRecord,
+    InMemoryNodeTransport, InMemoryRaftNetwork, MAX_ENTRY_BYTES, NodeId, RaftCommand, RaftEntry,
+    RaftLogStore, RaftNode, RaftRole, RaftSequencer, RaftTiming, RaftTransport, ReplicatedRecord,
     RequestVoteRequest, RequestVoteResponse, SingleNodeTransport, SnapshotReport,
 };
 pub use segment::{PartitionLog, SegmentOptions};

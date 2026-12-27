@@ -17,8 +17,8 @@ use bytes::Bytes;
 use chaski_log::{
     AppendEntriesRequest, AppendEntriesResponse, AppendReceipt, ApplyHook, ClusterStatus, DedupKey,
     EmbeddedLogStore, FsyncPolicy, InMemoryNodeTransport, InMemoryRaftNetwork, LogError, LogRecord,
-    LogResult, LogStore, NodeId, RaftCommand, RaftEntry, RaftNode, RaftRole, RaftTiming,
-    RaftTransport, ReplicatedRecord, RequestVoteRequest, RequestVoteResponse, StreamId,
+    LogResult, LogStore, NodeId, RaftCommand, RaftEntry, RaftLogStore, RaftNode, RaftRole,
+    RaftTiming, RaftTransport, ReplicatedRecord, RequestVoteRequest, RequestVoteResponse, StreamId,
 };
 use tempfile::{TempDir, tempdir};
 use tokio::sync::Semaphore;
@@ -1032,4 +1032,121 @@ fn an_append_entries_message_without_safe_index_still_decodes() {
     let old = r#"{"request":{"vote":{"leader_id":{"term":1,"voted_for":1},"committed":true},"prev_log_id":null,"entries":[],"leader_commit":null}}"#;
     let req: AppendEntriesRequest = serde_json::from_str(old).unwrap();
     assert_eq!(req.safe_index, 0);
+}
+
+/// A link that carries 1 MB of payload per second, one request after the other.
+#[derive(Debug)]
+struct NarrowTransport {
+    inner: InMemoryNodeTransport,
+}
+
+#[async_trait]
+impl RaftTransport for NarrowTransport {
+    async fn request_vote(
+        &self,
+        target: NodeId,
+        req: RequestVoteRequest,
+    ) -> LogResult<RequestVoteResponse> {
+        self.inner.request_vote(target, req).await
+    }
+
+    async fn append_entries(
+        &self,
+        target: NodeId,
+        req: AppendEntriesRequest,
+    ) -> LogResult<AppendEntriesResponse> {
+        let bytes: u64 = req
+            .request
+            .entries
+            .iter()
+            .map(|e| match e.command.as_ref() {
+                RaftCommand::AppendBatch { records, .. } => {
+                    records.iter().map(|r| r.payload.len() as u64).sum()
+                }
+                RaftCommand::Control { .. } => 0,
+            })
+            .sum();
+        tokio::time::sleep(Duration::from_micros(bytes)).await;
+        self.inner.append_entries(target, req).await
+    }
+}
+
+/// Appends `entries` entries of `bytes` each at once, over links of 1 MB/s with a deadline of
+/// 100 ms, and waits until every member has them.
+async fn over_a_narrow_link(entries: usize, bytes: usize) {
+    let network = Arc::new(InMemoryRaftNetwork::new());
+    let timing = RaftTiming {
+        rpc_timeout: Duration::from_millis(100),
+        commit_timeout: Duration::from_secs(20),
+        ..RaftTiming::default()
+    };
+    let mut nodes = Vec::new();
+    let mut dirs = Vec::new();
+    for id in [1u64, 2, 3] {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(EmbeddedLogStore::open(dir.path()).unwrap());
+        let transport = Arc::new(NarrowTransport {
+            inner: InMemoryNodeTransport::new(id, Arc::clone(&network)),
+        });
+        let node = Arc::new(RaftNode::new(id, vec![1, 2, 3], store, transport).with_timing(timing));
+        network.register(Arc::clone(&node)).await;
+        nodes.push(node);
+        dirs.push(dir);
+    }
+    assert!(nodes[0].start_election().await);
+    let stream = StreamId::new("default", "narrow");
+    let mut writers = tokio::task::JoinSet::new();
+    for _ in 0..entries {
+        let (log, stream) = (RaftLogStore::new(Arc::clone(&nodes[0])), stream.clone());
+        writers.spawn(async move {
+            // The answer may be `NoQuorum` while the leader still looks for a batch that fits.
+            let _ = log
+                .append(
+                    &stream,
+                    0,
+                    FsyncPolicy::Os,
+                    vec![record(&"x".repeat(bytes))],
+                )
+                .await;
+        });
+    }
+    writers.join_all().await;
+    let end = Instant::now() + Duration::from_secs(20);
+    for node in &nodes {
+        while count(node, &stream).await < entries {
+            let _ = nodes[0].heartbeat().await;
+            assert!(Instant::now() < end, "replication stopped");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(node, &stream).await, entries);
+    }
+}
+
+#[tokio::test]
+async fn a_backlog_gets_through_a_link_that_is_too_slow_for_a_full_batch() {
+    over_a_narrow_link(40, 50_000).await;
+}
+
+#[tokio::test]
+async fn an_entry_that_needs_longer_than_the_deadline_gets_through() {
+    over_a_narrow_link(1, 300_000).await;
+}
+
+#[tokio::test]
+async fn an_entry_that_no_peer_would_accept_never_enters_the_log() {
+    let c = cluster(false, HashMap::new(), RaftTiming::default()).await;
+    assert!(c.nodes[0].start_election().await);
+    let last = c.nodes[0].status().await.log_len;
+    let log = RaftLogStore::new(Arc::clone(&c.nodes[0]));
+    let stream = StreamId::new("default", "huge");
+    let refused = log
+        .append(
+            &stream,
+            0,
+            FsyncPolicy::Os,
+            vec![record(&"x".repeat(chaski_log::MAX_ENTRY_BYTES))],
+        )
+        .await;
+    assert!(matches!(refused, Err(LogError::RecordTooLarge { .. })));
+    assert_eq!(c.nodes[0].status().await.log_len, last);
 }

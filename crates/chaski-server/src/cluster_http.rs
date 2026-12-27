@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaski_log::{
-    AppendEntriesRequest, AppendEntriesResponse, LogError, LogResult, NodeId, RaftNode,
-    RaftTransport, RequestVoteRequest, RequestVoteResponse,
+    AppendEntriesRequest, AppendEntriesResponse, LogError, LogResult, MAX_ENTRY_BYTES, NodeId,
+    RaftNode, RaftTransport, RequestVoteRequest, RequestVoteResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +25,10 @@ use tokio::sync::RwLock;
 // The peer routes carry the version of the protocol. Version 1 belonged to the engine before
 // openraft: a member that still speaks it gets 404 instead of a body it cannot read.
 const RAFT_TOKEN_HEADER: &str = "x-chaski-raft-token";
+
+/// Largest body of a peer append. An entry has at most [`MAX_ENTRY_BYTES`], and base64 and JSON
+/// make it longer. With the 2 MB default of axum, a larger entry would stop the cluster for good.
+const MAX_APPEND_BODY: usize = MAX_ENTRY_BYTES * 2;
 
 fn raft_shared_secret_from_env() -> Option<String> {
     std::env::var("CHASKI_RAFT_SHARED_SECRET")
@@ -204,11 +208,13 @@ impl HttpRaftTransport {
     }
 
     /// As [`Self::new`], with an explicit peer secret.
+    ///
+    /// Only connecting has a time limit here. [`RaftNode`] limits each call by its size.
     #[must_use]
     pub fn with_secret(peers: BTreeMap<NodeId, String>, shared_secret: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(2))
+            .connect_timeout(Duration::from_secs(2))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -334,7 +340,10 @@ pub fn build_cluster_router(
             post(forward_publish_to_leader),
         )
         .route("/internal/raft/v2/vote", post(handle_vote))
-        .route("/internal/raft/v2/append", post(handle_append))
+        .route(
+            "/internal/raft/v2/append",
+            post(handle_append).layer(DefaultBodyLimit::max(MAX_APPEND_BODY)),
+        )
         .with_state(state)
 }
 
@@ -486,18 +495,19 @@ async fn handle_vote(
     Json(serde_json::to_value(resp).unwrap_or_default()).into_response()
 }
 
-async fn handle_append(
-    State(state): State<ClusterState>,
-    headers: HeaderMap,
-    Json(req): Json<AppendEntriesRequest>,
-) -> Response {
-    if !verify_raft_token(&state, &headers) {
+async fn handle_append(State(state): State<ClusterState>, request: Request) -> Response {
+    if !verify_raft_token(&state, request.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized internal Raft RPC" })),
         )
             .into_response();
     }
+    // The body can be large, so it is read only for a peer that has the secret.
+    let req = match Json::<AppendEntriesRequest>::from_request(request, &()).await {
+        Ok(Json(req)) => req,
+        Err(e) => return e.into_response(),
+    };
     let resp = state.raft.handle_append_entries(req).await;
     Json(serde_json::to_value(resp).unwrap_or_default()).into_response()
 }
