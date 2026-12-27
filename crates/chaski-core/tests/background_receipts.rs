@@ -216,6 +216,10 @@ async fn receipts_are_rebuilt_from_several_segments() {
         copy(&live, &crashed);
         for n in 0..70 {
             broker.publish("", "orders", large(n)).await.unwrap();
+            if n == 65 {
+                // A segment grows past its limit while the disk is behind. Now it can close.
+                broker.flush().await.unwrap();
+            }
         }
         let streams = crashed.join("data/streams");
         std::fs::remove_dir_all(&streams).unwrap();
