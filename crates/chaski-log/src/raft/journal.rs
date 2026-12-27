@@ -72,13 +72,15 @@ pub(super) struct Prefix {
 
 impl Prefix {
     /// Applies one purged entry with the same rule as the live apply path and as recovery:
-    /// the first append with a dedup key stores, later ones repeat and take no sequences.
+    /// the first append with a dedup key stores, later ones repeat and take no sequences. Nor
+    /// does an append that asked for another sequence.
     fn fold(&mut self, entry: &RaftEntry) {
         let RaftCommand::AppendBatch {
             stream,
             partition,
             records,
             dedup,
+            first: wanted,
             ..
         } = entry.command.as_ref()
         else {
@@ -94,6 +96,9 @@ impl Prefix {
             .entry((stream.clone(), *partition))
             .or_insert(1);
         let first = *cursor;
+        if wanted.is_some_and(|wanted| wanted != first) {
+            return;
+        }
         let count = records.len() as u64;
         *cursor += count;
         if let Some(d) = dedup {

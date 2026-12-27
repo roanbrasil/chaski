@@ -528,13 +528,50 @@ impl RaftNode {
             records,
             context,
             dedup,
+            first: None,
         };
+        self.append_outcome(command).await
+    }
+
+    /// Like [`RaftNode::propose_append`], but stores the batch only if its first record gets the
+    /// sequence `first`. For records that contain their own position, such as a hash chain: after
+    /// [`LogError::NoQuorum`] an earlier batch may still take that position.
+    ///
+    /// # Errors
+    /// Same failures as [`RaftNode::propose_append`], and [`LogError::SequenceMoved`] if the
+    /// partition continues elsewhere. Nothing is stored then.
+    pub async fn propose_append_at(
+        self: &Arc<Self>,
+        stream: StreamId,
+        partition: u32,
+        fsync: FsyncPolicy,
+        batch: Vec<LogRecord>,
+        first: u64,
+    ) -> LogResult<AppendReceipt> {
+        let command = RaftCommand::AppendBatch {
+            stream,
+            partition,
+            fsync,
+            records: batch.iter().map(ReplicatedRecord::from).collect(),
+            context: None,
+            dedup: None,
+            first: Some(first),
+        };
+        self.append_outcome(command)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    async fn append_outcome(&self, command: RaftCommand) -> LogResult<(AppendReceipt, bool)> {
         let (index, term, receipt) = Box::pin(self.propose(command)).await?;
         let (receipt, repeated) = match receipt {
             Some(Applied::Stored(receipt)) => (receipt, false),
             Some(Applied::Repeated(receipt)) => (receipt, true),
             Some(Applied::Conflict { expected, actual }) => {
                 return Err(LogError::IdempotencyConflict { expected, actual });
+            }
+            Some(Applied::Moved { expected, next }) => {
+                return Err(LogError::SequenceMoved { expected, next });
             }
             None => {
                 return Err(LogError::Raft(format!(

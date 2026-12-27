@@ -62,6 +62,13 @@ pub enum Applied {
         /// Digest of the rejected append.
         actual: String,
     },
+    /// The partition did not continue at the sequence the entry asked for. Nothing was stored.
+    Moved {
+        /// Sequence that the entry asked for.
+        expected: u64,
+        /// Sequence at which the partition continues.
+        next: u64,
+    },
 }
 
 openraft::declare_raft_types!(

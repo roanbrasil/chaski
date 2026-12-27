@@ -132,6 +132,10 @@ pub enum RaftCommand {
         /// repeat its receipt, or conflict when their digest differs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedup: Option<DedupKey>,
+        /// The records are stored only if the first one gets this sequence. Every node decides
+        /// that at the same position of the log.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first: Option<u64>,
     },
     /// Opaque control command interpreted only by the [`ApplyHook`].
     Control {
