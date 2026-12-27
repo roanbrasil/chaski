@@ -1,10 +1,10 @@
 # Raft log compaction and snapshot transfer
 
-> **Superseded.** This describes the engine Chaski had before openraft. Its measurements and the
-> reasoning about snapshots are kept for reference. For the current state see
+> **Superseded.** This describes the engine Chaski had before openraft. Its reasoning
+> about snapshots is kept for reference. For the current state see
 > [Consensus with openraft](raft-openraft.md).
 
-Status: steps 1 and 2 implemented (#246, and the compaction PR stacked on it); 3 to 5 are proposals. Items marked **[medido]** were measured on this code; **[código]** were read in
+Status: steps 1 and 2 implemented (#246, and the compaction PR stacked on it); 3 to 5 are proposals. Items marked **[código]** were read in
 `crates/chaski-log/src/raft.rs` and `raft/{durable,snapshot}.rs`; **[proposta]** are design choices.
 
 ## What the code does today
@@ -19,24 +19,6 @@ Status: steps 1 and 2 implemented (#246, and the compaction PR stacked on it); 3
   `lagging_follower_catches_up_in_bounded_batches`.
 - **[código]** Entries are addressed by position (`index - 1`) in `term_at`, `handle_append_entries`,
   `sync_peer`, `apply_entries`, `persist`, `flush_leader` and `restore_applied`.
-
-## Measurement
-
-`memory_of_the_log_grows_with_the_entries_it_keeps` (ignored test in `raft_quorum_tests.rs`),
-three nodes in one process, one 1 KiB record per entry, no fsync:
-
-| entries | `log_len` | RSS growth |
-|---|---|---|
-| 4 000 | 4 000 | 7 MiB |
-| 8 000 | 8 000 | 13 MiB |
-| 12 000 | 12 000 | 19 MiB |
-| 16 000 | 16 000 | 27 MiB |
-| 20 000 | 20 000 | 32 MiB |
-
-**[medido]** Growth is linear (about 1.6 KiB of RSS per 1 KiB entry) and `log_len` equals the
-number of entries written: nothing is released. In this test the three nodes share the same
-`Bytes` buffers, so a real cluster, where each machine holds its own copy, would grow at least
-as fast per node. This is a lower bound for one node, not a prediction for production.
 
 ## Why snapshots alone are not enough
 

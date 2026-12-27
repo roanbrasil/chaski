@@ -123,19 +123,6 @@ encoder local fixo. Esse protocolo de comparação é uma proposta.
 
 A separação de vocabulários já aparece no [S-ToPSS, VLDB 2003](https://www.vldb.org/conf/2003/papers/S36P06.pdf). O [trabalho sobre tópicos em evolução](https://ieeexplore.ieee.org/document/11629459) motiva testar mudanças de assinatura. O [Neural Router](https://arxiv.org/abs/2605.25701) descreve matching com LLM. A prévia aqui usa apenas cálculo local determinístico. A [documentação de cache do RedisVL](https://redis.io/docs/latest/develop/ai/redisvl/api/cache/) oferece outra referência para separar filtros e similaridade. Nenhum desses componentes é dependência de execução.
 
-### Medição local em AMD64
-
-Os [dados brutos](../benchmarks/results/semantic-preview.csv) registram uma rodada inicial de 300 pares durante outros testes e três repetições de 500 pares por tamanho. O binário foi compilado em release e os dois processos rodaram no mesmo host. Cada par teve primeiro uma versão inédita do contrato e depois uma repetição idêntica. O script descarta dez pares de aquecimento por tamanho e confere os candidatos em todas as chamadas. Os valores abaixo medem os 100 assinantes em milissegundos.
-
-| Rodada | p50 sem acerto | p50 com acerto | p99 sem acerto | p99 com acerto |
-|---|---:|---:|---:|---:|
-| Inicial | 1,226 | 1,138 | 4,602 | 6,559 |
-| 1 | 0,359 | 0,293 | 3,687 | 3,669 |
-| 2 | 0,315 | 0,248 | 1,129 | 1,223 |
-| 3 | 0,376 | 0,312 | 1,954 | 2,380 |
-
-Nesse cenário a mediana caiu em todas as rodadas. O p99 subiu em três das quatro. A ordem fixa, o mesmo texto para todas as assinaturas e a carga variável do host limitam a comparação. Não extrapole para tráfego de produção. A operação de prévia é independente da [publicação e entrega](../benchmarks/latency.md).
-
 ## Comparar efeitos entre fontes
 
 A biblioteca Rust `chaski_agents::semantic_effect` oferece uma comparação opcional e local. O consumidor guarda cada evento original, resolve a entidade e consulta o último efeito confirmado no seu registro durável. Em seguida chama `compare(&confirmado, &recebido, Some(&politica))`. Sem política explícita, a função nunca recomenda reaproveitar um efeito.

@@ -1,7 +1,7 @@
 # Chaski — Implementation Roadmap
 
 > **Workflow:** One phase per branch (`phase-N/<slug>`) and Pull Request.  
-> **Quality Gate (Every Phase):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, unit + property/integration tests, runnable example, updated docs, and recorded Criterion benchmark results in `docs/benchmarks/`.
+> **Quality Gate (Every Phase):** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`, unit + property/integration tests, runnable example, updated docs.
 
 ---
 
@@ -42,7 +42,7 @@
 - **Exit Criteria:**
   - Property tests (`proptest`) verifying log ordering, index equivalence, compaction, and idempotency.
   - Crash-recovery tests spawning `chaski-server` and sending `SIGKILL` mid-write, asserting zero corruption and exact durability per fsync mode.
-  - Criterion benchmarks (publish throughput & p50/p99 latency across fsync modes) recorded in `docs/benchmarks/phase-1.md`.
+  - Criterion benchmarks (publish throughput & p50/p99 latency across fsync modes).
   - Runnable Rust pub/sub + request-reply example.
 
 ### Phase 2 — Schema Registry & Broker-Side Validation
@@ -133,7 +133,7 @@
   - Cluster membership management (join, leave, leader transfer), snapshot installation, and linearizable reads where required.
 - **Exit Criteria:**
   - 3-node cluster chaos tests (leader kill, network partition, rolling restart) with zero acknowledged data loss.
-  - Cluster throughput/latency benchmarks recorded in `docs/benchmarks/phase-10.md`.
+  - Cluster throughput/latency benchmarks.
 
 ---
 
