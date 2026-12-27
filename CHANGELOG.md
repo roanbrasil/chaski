@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- Avro streams refused JSON events with an integer in any field.
+- Avro streams whose schema references another one refused every event. A referenced type must be the top level of its schema, and registration now says so.
+- The compatibility check of Avro schemas did not look inside referenced schemas, so it accepted incompatible changes there.
+- An event of a few bytes could make the broker take about 500 MB of memory, if its Avro schema had an array of `null` or of records without data. Such schemas are now refused, at registration and at publication.
 - Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - Pages of `GET /v1/namespaces/{ns}/streams/{stream}/events` were sorted by event time, so events of one partition could come in another order than in the log. They now follow the log. Partitions are still mixed by time.
 - Publishing no longer waits while a consumer, a pipe or a history request reads events of the same partition from the log.
