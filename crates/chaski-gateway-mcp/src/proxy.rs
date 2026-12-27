@@ -1,17 +1,20 @@
 //! MCP Proxy: upstream server federation, `AgentRegistry` capability bridging,
 //! per-agent allowlists, rate limiting, and auth token injection.
+//!
+//! Registrations are saved with the tools that were discovered. The connection is made on the
+//! first call, and its address is checked again then, also after a restart.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chaski_agents::{AgentCard, AgentRegistry, CapabilitySpec};
 use chaski_auth::outbound_client;
-use chaski_core::{normalize_namespace, now_ns};
+use chaski_core::{Durable, Registry, normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::error::{McpError, McpResult};
@@ -322,21 +325,53 @@ impl UpstreamTransport for MockUpstreamTransport {
     }
 }
 
-struct RegisteredUpstream {
+/// Saved form of a registration. The token is a separate field because `config` never serializes
+/// it.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedUpstream {
+    /// Differs for every registration, so that a changed one is noticed.
+    registration: Uuid,
     config: UpstreamServerConfig,
-    transport: Arc<dyn UpstreamTransport>,
+    auth_token: Option<String>,
     tools: Vec<McpTool>,
+}
+
+impl SavedUpstream {
+    fn bridged_agent_id(&self) -> String {
+        format!("mcp-proxy:{}", self.config.name)
+    }
+
+    fn summary(&self) -> UpstreamServerSummary {
+        UpstreamServerSummary {
+            name: self.config.name.clone(),
+            endpoint: self.config.endpoint.clone(),
+            namespace: self.config.namespace.clone(),
+            has_auth_token: self.auth_token.is_some(),
+            allowed_agents: self.config.allowed_agents.clone(),
+            allowed_tools: self.config.allowed_tools.clone(),
+            rate_limit_rpm: self.config.rate_limit_rpm,
+            tools: self.tools.clone(),
+            bridged_agent_id: self.bridged_agent_id(),
+        }
+    }
+}
+
+/// The connection of this process to a registered server.
+#[derive(Debug)]
+struct Connection {
+    registration: Uuid,
+    transport: Arc<dyn UpstreamTransport>,
     /// Sliding 60-second window of invocation timestamps (ns) for rate limiting.
     call_timestamps_ns: Mutex<VecDeque<i64>>,
 }
 
-impl std::fmt::Debug for RegisteredUpstream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegisteredUpstream")
-            .field("name", &self.config.name)
-            .field("endpoint", &self.config.endpoint)
-            .field("tools", &self.tools.len())
-            .finish_non_exhaustive()
+impl Connection {
+    fn new(registration: Uuid, transport: Arc<dyn UpstreamTransport>) -> Arc<Self> {
+        Arc::new(Self {
+            registration,
+            transport,
+            call_timestamps_ns: Mutex::default(),
+        })
     }
 }
 
@@ -344,7 +379,8 @@ impl std::fmt::Debug for RegisteredUpstream {
 /// and enforcing allowlists + rate limits.
 #[derive(Debug)]
 pub struct McpProxy {
-    servers: RwLock<HashMap<String, Arc<RegisteredUpstream>>>,
+    servers: Registry<SavedUpstream>,
+    connections: std::sync::Mutex<HashMap<String, Arc<Connection>>>,
     agent_registry: Arc<AgentRegistry>,
 }
 
@@ -353,9 +389,43 @@ impl McpProxy {
     #[must_use]
     pub fn new(agent_registry: Arc<AgentRegistry>) -> Self {
         Self {
-            servers: RwLock::new(HashMap::new()),
+            servers: Registry::default(),
+            connections: std::sync::Mutex::default(),
             agent_registry,
         }
+    }
+
+    /// Restores the servers saved in `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`McpError::Broker`] if saved servers cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> McpResult<Self> {
+        self.servers = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Connection>>> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection to `server`, made anew after a restart or a changed registration.
+    fn connect(&self, server: &SavedUpstream) -> McpResult<Arc<Connection>> {
+        let mut connections = self.connections();
+        if let Some(open) = connections.get(&server.config.name)
+            && open.registration == server.registration
+        {
+            return Ok(Arc::clone(open));
+        }
+        validate_upstream_url(&server.config.endpoint, server.config.allow_private_urls)?;
+        let transport = StreamableHttpUpstream::new(&UpstreamServerConfig {
+            auth_token: server.auth_token.clone(),
+            ..server.config.clone()
+        })?;
+        let open = Connection::new(server.registration, Arc::new(transport));
+        connections.insert(server.config.name.clone(), Arc::clone(&open));
+        Ok(open)
     }
 
     /// Registers an upstream MCP server over Streamable HTTP, validates SSRF,
@@ -376,6 +446,7 @@ impl McpProxy {
     ///
     /// # Errors
     /// Returns [`McpError::InvalidParams`], [`McpError::SsrfBlocked`], or [`McpError::Upstream`].
+    /// Also fails if the registration cannot be saved.
     pub async fn register_with_transport(
         &self,
         mut config: UpstreamServerConfig,
@@ -399,7 +470,6 @@ impl McpProxy {
                 .collect()
         };
 
-        let bridged_agent_id = format!("mcp-proxy:{}", config.name);
         let capabilities = filtered_tools
             .iter()
             .map(|t| CapabilitySpec {
@@ -415,100 +485,88 @@ impl McpProxy {
         metadata.insert("mcp_server".to_owned(), config.name.clone());
         metadata.insert("endpoint".to_owned(), config.endpoint.clone());
 
+        let auth_token = config.auth_token.take();
+        let server = SavedUpstream {
+            registration: Uuid::now_v7(),
+            config,
+            auth_token,
+            tools: filtered_tools,
+        };
+        let name = server.config.name.clone();
+        self.servers
+            .change(|all| {
+                all.insert(name.clone(), server.clone());
+                Ok(())
+            })
+            .await?;
+        self.connections()
+            .insert(name, Connection::new(server.registration, transport));
+
+        // If this fails, the caller registers again and repeats both steps.
         self.agent_registry
-            .register(AgentCard {
-                agent_id: bridged_agent_id.clone(),
-                namespace: config.namespace.clone(),
-                name: format!("MCP Proxy ({})", config.name),
+            .register_permanent(AgentCard {
+                agent_id: server.bridged_agent_id(),
+                namespace: server.config.namespace.clone(),
+                name: format!("MCP Proxy ({})", server.config.name),
                 version: MCP_PROTOCOL_VERSION.to_owned(),
                 model: "mcp-upstream".to_owned(),
                 capabilities,
                 max_concurrency: 64,
                 in_flight: 0,
-                heartbeat_ttl_ms: 0, // always healthy while registered
+                heartbeat_ttl_ms: 0,
                 last_heartbeat_ns: now_ns(),
                 metadata,
             })
-            .await;
-
-        let summary = UpstreamServerSummary {
-            name: config.name.clone(),
-            endpoint: config.endpoint.clone(),
-            namespace: config.namespace.clone(),
-            has_auth_token: config.auth_token.is_some(),
-            allowed_agents: config.allowed_agents.clone(),
-            allowed_tools: config.allowed_tools.clone(),
-            rate_limit_rpm: config.rate_limit_rpm,
-            tools: filtered_tools.clone(),
-            bridged_agent_id,
-        };
-
-        let entry = Arc::new(RegisteredUpstream {
-            config: config.clone(),
-            transport,
-            tools: filtered_tools,
-            call_timestamps_ns: Mutex::new(VecDeque::new()),
-        });
-        self.servers.write().await.insert(config.name, entry);
-
-        Ok(summary)
+            .await?;
+        Ok(server.summary())
     }
 
     /// Unregisters an upstream MCP server and removes its bridged agent from [`AgentRegistry`].
-    pub async fn unregister_server(&self, name: &str) -> bool {
-        let removed = self.servers.write().await.remove(name);
-        if let Some(entry) = removed {
-            let bridged_id = format!("mcp-proxy:{}", entry.config.name);
-            let _ = self
-                .agent_registry
-                .deregister(&entry.config.namespace, &bridged_id)
-                .await;
-            true
-        } else {
-            false
-        }
+    /// Returns whether it was registered.
+    ///
+    /// # Errors
+    /// Fails if the change cannot be saved.
+    pub async fn unregister_server(&self, name: &str) -> McpResult<bool> {
+        let Some(server) = self.servers.get(name) else {
+            return Ok(false);
+        };
+        self.agent_registry
+            .deregister(&server.config.namespace, &server.bridged_agent_id())
+            .await?;
+        let removed = self
+            .servers
+            .change(|all| Ok(all.remove(name).is_some()))
+            .await?;
+        self.connections().remove(name);
+        Ok(removed)
     }
 
     /// Lists all registered upstream servers (with auth tokens redacted).
-    pub async fn list_servers(&self) -> Vec<UpstreamServerSummary> {
-        let guard = self.servers.read().await;
-        let mut out: Vec<UpstreamServerSummary> = guard
-            .values()
-            .map(|entry| UpstreamServerSummary {
-                name: entry.config.name.clone(),
-                endpoint: entry.config.endpoint.clone(),
-                namespace: entry.config.namespace.clone(),
-                has_auth_token: entry.config.auth_token.is_some(),
-                allowed_agents: entry.config.allowed_agents.clone(),
-                allowed_tools: entry.config.allowed_tools.clone(),
-                rate_limit_rpm: entry.config.rate_limit_rpm,
-                tools: entry.tools.clone(),
-                bridged_agent_id: format!("mcp-proxy:{}", entry.config.name),
-            })
-            .collect();
+    #[must_use]
+    pub fn list_servers(&self) -> Vec<UpstreamServerSummary> {
+        let mut out: Vec<UpstreamServerSummary> = self
+            .servers
+            .read(|all| all.values().map(SavedUpstream::summary).collect());
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
     /// Returns the namespace that owns upstream `name`.
-    pub async fn server_namespace(&self, name: &str) -> Option<String> {
-        self.servers
-            .read()
-            .await
-            .get(name)
-            .map(|entry| entry.config.namespace.clone())
+    #[must_use]
+    pub fn server_namespace(&self, name: &str) -> Option<String> {
+        self.servers.get(name).map(|server| server.config.namespace)
     }
 
     /// Returns the proxied tools of `agent_id` in the namespaces accepted by `visible`, named
     /// `<server>__<tool>`.
-    pub async fn list_proxied_tools_for(
+    pub fn list_proxied_tools_for(
         &self,
         agent_id: &str,
-        visible: impl Fn(&str) -> bool + Send,
+        visible: impl Fn(&str) -> bool,
     ) -> Vec<McpTool> {
-        let guard = self.servers.read().await;
         let mut tools = Vec::new();
-        for entry in guard.values() {
+        let servers: Vec<SavedUpstream> = self.servers.read(|all| all.values().cloned().collect());
+        for entry in servers {
             if !is_agent_allowed(&entry.config.allowed_agents, agent_id)
                 || !visible(&entry.config.namespace)
             {
@@ -545,11 +603,10 @@ impl McpProxy {
         arguments: Value,
         ctx: &RequestContext,
     ) -> McpResult<ToolCallResult> {
-        let entry = {
-            let guard = self.servers.read().await;
-            guard.get(server_name).cloned()
-        }
-        .ok_or_else(|| McpError::NotFound(format!("upstream MCP server '{server_name}'")))?;
+        let entry = self
+            .servers
+            .get(server_name)
+            .ok_or_else(|| McpError::NotFound(format!("upstream MCP server '{server_name}'")))?;
 
         if !is_agent_allowed(&entry.config.allowed_agents, &ctx.agent_id) {
             return Err(McpError::Forbidden(format!(
@@ -564,10 +621,11 @@ impl McpProxy {
             )));
         }
 
+        let connection = self.connect(&entry)?;
         if entry.config.rate_limit_rpm > 0 {
             let now = now_ns();
             let window_ns = 60_i64 * 1_000_000_000_i64;
-            let mut ts = entry.call_timestamps_ns.lock().await;
+            let mut ts = connection.call_timestamps_ns.lock().await;
             while let Some(&front) = ts.front() {
                 if now.saturating_sub(front) > window_ns {
                     ts.pop_front();
@@ -584,15 +642,19 @@ impl McpProxy {
             ts.push_back(now);
         }
 
-        entry.transport.call_tool(tool_name, arguments, ctx).await
+        connection
+            .transport
+            .call_tool(tool_name, arguments, ctx)
+            .await
     }
 
     /// Returns `(server_count, total_proxied_tool_count)`.
-    pub async fn counts(&self) -> (usize, usize) {
-        let guard = self.servers.read().await;
-        let servers = guard.len();
-        let tools = guard.values().map(|e| e.tools.len()).sum();
-        (servers, tools)
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        self.servers.read(|all| {
+            let tools = all.values().map(|server| server.tools.len()).sum();
+            (all.len(), tools)
+        })
     }
 }
 
@@ -604,4 +666,62 @@ fn is_agent_allowed(allowed_agents: &[String], agent_id: &str) -> bool {
         return false;
     }
     allowed_agents.iter().any(|a| a == agent_id || a == "*")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use chaski_core::RegistryStore;
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct Memory(std::sync::Mutex<HashMap<String, Vec<u8>>>);
+
+    impl RegistryStore for Memory {
+        fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        fn write(&self, key: &str, value: &[u8]) -> Result<(), String> {
+            self.0.lock().unwrap().insert(key.into(), value.into());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_restored_server_is_checked_again() {
+        let store = Arc::new(Memory::default());
+        let open = || {
+            McpProxy::new(Arc::default())
+                .with_durable(Durable::new(store.clone(), "servers"))
+                .unwrap()
+        };
+        let tool = json!({ "name": "t", "description": "", "inputSchema": {} });
+        let mock = MockUpstreamTransport::new(
+            vec![serde_json::from_value(tool).unwrap()],
+            Arc::new(|_, _| Err(McpError::NotFound("mock".to_owned()))),
+        );
+        let config = json!({ "name": "s", "endpoint": "http://127.0.0.1:1/mcp",
+            "allow_private_urls": true });
+        let config = serde_json::from_value(config).unwrap();
+        open()
+            .register_with_transport(config, Arc::new(mock))
+            .await
+            .unwrap();
+
+        // Private addresses are no longer allowed.
+        let saved = String::from_utf8(store.read("servers").unwrap().unwrap()).unwrap();
+        let strict = saved.replace(
+            "\"allow_private_urls\":true",
+            "\"allow_private_urls\":false",
+        );
+        assert_ne!(saved, strict);
+        store.write("servers", strict.as_bytes()).unwrap();
+        let restored = open();
+        assert_eq!(restored.counts(), (1, 1));
+        let context = RequestContext::default();
+        let refused = restored.call_proxied_tool("s", "t", Value::Null, &context);
+        assert!(matches!(refused.await, Err(McpError::SsrfBlocked(_))));
+    }
 }

@@ -11,6 +11,11 @@ use crate::error::{AgentError, AgentResult};
 /// Finished records of one kind that stay readable. Each change saves the whole collection.
 const KEEP_FINISHED: usize = 1_000;
 
+/// Where a record with two names is saved. No two pairs of names share a key.
+pub(crate) fn key(first: &str, second: &str) -> String {
+    serde_json::json!([first, second]).to_string()
+}
+
 /// Applies `change` to the records and saves them. Nothing changes if `change` or saving fails.
 pub(crate) async fn change<T, R: Send>(
     records: &Registry<T>,

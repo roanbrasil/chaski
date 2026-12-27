@@ -128,7 +128,6 @@ async fn list_agents(
     let agents: Vec<serde_json::Value> = state
         .registry
         .list(&q.namespace)
-        .await
         .into_iter()
         .map(|a| {
             let healthy = a.is_healthy(current);
@@ -145,17 +144,17 @@ async fn list_agents(
 async fn register_agent(
     State(state): State<AgentsState>,
     Json(card): Json<AgentCard>,
-) -> (StatusCode, Json<AgentCard>) {
-    let saved = state.registry.register(card).await;
-    (StatusCode::CREATED, Json(saved))
+) -> Result<(StatusCode, Json<AgentCard>), AgentHttpError> {
+    let saved = state.registry.register(card).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 async fn deregister_agent(
     State(state): State<AgentsState>,
     Path((ns, agent_id)): Path<(String, String)>,
-) -> Json<serde_json::Value> {
-    let removed = state.registry.deregister(&ns, &agent_id).await;
-    Json(serde_json::json!({ "deleted": removed }))
+) -> Result<Json<serde_json::Value>, AgentHttpError> {
+    let removed = state.registry.deregister(&ns, &agent_id).await?;
+    Ok(Json(serde_json::json!({ "deleted": removed })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,7 +220,7 @@ async fn agent_circuit_reset(
 }
 
 async fn list_canary_policies(State(state): State<AgentsState>) -> impl IntoResponse {
-    let policies = state.registry.list_canary_policies().await;
+    let policies = state.registry.list_canary_policies();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "policies": policies })),
@@ -231,22 +230,25 @@ async fn list_canary_policies(State(state): State<AgentsState>) -> impl IntoResp
 async fn set_canary_policy(
     State(state): State<AgentsState>,
     Json(policy): Json<chaski_agents::CanaryPolicy>,
-) -> (StatusCode, Json<chaski_agents::CanaryPolicy>) {
-    let saved = state.registry.set_canary_policy(policy).await;
-    (StatusCode::CREATED, Json(saved))
+) -> Result<(StatusCode, Json<chaski_agents::CanaryPolicy>), AgentHttpError> {
+    let saved = state.registry.set_canary_policy(policy).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 async fn delete_canary_policy(
     State(state): State<AgentsState>,
     Path((ns, capability)): Path<(String, String)>,
-) -> impl IntoResponse {
-    let deleted = state.registry.delete_canary_policy(&ns, &capability).await;
+) -> Result<Response, AgentHttpError> {
+    let deleted = state
+        .registry
+        .delete_canary_policy(&ns, &capability)
+        .await?;
     let status = if deleted {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     };
-    (status, Json(serde_json::json!({ "deleted": deleted })))
+    Ok((status, Json(serde_json::json!({ "deleted": deleted }))).into_response())
 }
 
 #[derive(Debug, Deserialize)]

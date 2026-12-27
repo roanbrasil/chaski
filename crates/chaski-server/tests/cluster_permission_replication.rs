@@ -393,6 +393,17 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         );
     }
 
+    let agents = "/admin/v1/agents";
+    let worker = json!({ "agent_id": "worker", "capabilities": [{ "name": "audit" }] });
+    let made = change(&http, &servers, None, Method::POST, agents, &worker).await;
+    assert_eq!(made.0, 201, "{}", made.1);
+    // Only the leader hands out work, so a heartbeat has to reach it.
+    let beat = "/admin/v1/agents/default/worker/heartbeat";
+    let at = leader(&servers).await;
+    let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
+    let refused = http.post(format!("http://{other}{beat}")).json(&json!({}));
+    assert_eq!(refused.send().await.unwrap().status(), 503);
+
     // A prompt with two versions, and a policy for rejected events.
     let prompts = "/admin/v1/prompts";
     let policies = "/admin/v1/reflection/policies";
@@ -494,6 +505,16 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         body["spent_tokens"] == 50 && body["reserved_tokens"] == 30
     })
     .await;
+    agree(&http, &servers, agents, |body| {
+        body["agents"][0]["agent_id"] == "worker" && body["agents"][0]["healthy"] == false
+    })
+    .await;
+    let alive = change(&http, &servers, None, Method::POST, beat, &json!({})).await;
+    assert_eq!(alive.0, 200, "{}", alive.1);
+    let route = json!({ "capability": "audit" });
+    let path = "/admin/v1/agents/route";
+    let routed = change(&http, &servers, None, Method::POST, path, &route).await;
+    assert_eq!(routed.1["agent_id"], "worker", "{}", routed.1);
     agree(
         &http,
         &servers,

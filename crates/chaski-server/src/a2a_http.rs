@@ -15,11 +15,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chaski_auth::{Action, SecurityManager};
+use chaski_core::BrokerError;
 use chaski_core::normalize_namespace;
 use chaski_gateway_a2a::{
     A2aError, A2aGateway, A2aRpcRequest, A2aRpcResponse, A2aStreamEvent, A2aTask, A2aTaskState,
     PushNotificationConfig, RemoteA2aConfig, SendMessageParams,
 };
+use chaski_log::LogError;
 use futures::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -589,7 +591,7 @@ async fn rest_get_push_config(
 }
 
 async fn list_remotes(State(state): State<A2aState>) -> Json<Value> {
-    let remotes = state.gateway.list_remotes().await;
+    let remotes = state.gateway.list_remotes();
     Json(json!({ "remotes": remotes }))
 }
 
@@ -608,7 +610,7 @@ async fn unregister_remote(
     State(state): State<A2aState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, A2aHttpError> {
-    if state.gateway.unregister_remote(&name).await {
+    if state.gateway.unregister_remote(&name).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(A2aHttpError(A2aError::TaskNotFound(format!(
@@ -618,7 +620,7 @@ async fn unregister_remote(
 }
 
 async fn gateway_stats(State(state): State<A2aState>) -> Json<Value> {
-    let snapshot = state.gateway.stats().await;
+    let snapshot = state.gateway.stats();
     Json(serde_json::to_value(snapshot).unwrap_or_default())
 }
 
@@ -634,6 +636,20 @@ impl From<A2aError> for A2aHttpError {
     }
 }
 
+/// Whether another member of the cluster, or a later attempt, can answer.
+fn retryable(error: &A2aError) -> bool {
+    let (A2aError::Broker(error) | A2aError::Agent(chaski_agents::AgentError::Broker(error))) =
+        error
+    else {
+        return false;
+    };
+    matches!(
+        error,
+        BrokerError::ControlPlane(_)
+            | BrokerError::Log(LogError::NotLeader { .. } | LogError::NoQuorum { .. })
+    )
+}
+
 impl IntoResponse for A2aHttpError {
     fn into_response(self) -> Response {
         let status = match &self.0 {
@@ -643,6 +659,7 @@ impl IntoResponse for A2aHttpError {
             A2aError::TaskNotFound(_) | A2aError::MethodNotFound(_) => StatusCode::NOT_FOUND,
             A2aError::UnsupportedOperation(_) => StatusCode::CONFLICT,
             A2aError::Remote { .. } => StatusCode::BAD_GATEWAY,
+            error if retryable(error) => StatusCode::SERVICE_UNAVAILABLE,
             A2aError::Agent(_) | A2aError::Broker(_) | A2aError::Json(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -657,6 +674,7 @@ impl IntoResponse for A2aHttpError {
                 ("INVALID_ARGUMENT", "INVALID_PARAMS")
             }
             A2aError::Remote { .. } => ("UNAVAILABLE", "REMOTE_AGENT_FAILED"),
+            error if retryable(error) => ("UNAVAILABLE", "NOT_READY"),
             A2aError::Agent(_) | A2aError::Broker(_) | A2aError::Json(_) => {
                 ("INTERNAL", "INTERNAL_ERROR")
             }

@@ -127,7 +127,7 @@ impl Node {
             let tasks = self.running.task_manager.list_tasks("").await;
             let open = tasks.iter().filter(|t| !t.state.is_terminal()).count();
             let now = (tasks.len(), open);
-            calm = if now == last && open == self.slots().await as usize {
+            calm = if now == last && open == self.slots() as usize {
                 calm + 1
             } else {
                 0
@@ -139,12 +139,12 @@ impl Node {
         }
         panic!(
             "open tasks and taken slots differ: {last:?}, {}",
-            self.slots().await
+            self.slots()
         );
     }
 
-    async fn slots(&self) -> u32 {
-        self.running.agent_registry.list("default").await[0].in_flight
+    fn slots(&self) -> u32 {
+        self.running.agent_registry.list("default")[0].in_flight
     }
 }
 
@@ -188,7 +188,7 @@ async fn an_agent_can_refuse_a_task() {
     let (status, body) = node.transition(&task, "REJECTED").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(finals(&mut events, &task).await, ["TASK_STATE_REJECTED"]);
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 
@@ -200,12 +200,12 @@ async fn success_and_cancellation_free_the_slot_and_notify_once() {
     let mut events = node.running.a2a_gateway.subscribe_events();
 
     let done = node.new_task("m1").await;
-    assert_eq!(node.slots().await, 1);
+    assert_eq!(node.slots(), 1);
     assert_eq!(node.transition(&done, "COMPLETED").await.0, StatusCode::OK);
     let again = node.transition(&done, "FAILED").await.0;
     assert_eq!(again, StatusCode::CONFLICT);
     assert_eq!(finals(&mut events, &done).await, ["TASK_STATE_COMPLETED"]);
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
 
     let canceled = node.new_task("m2").await;
     for _ in 0..2 {
@@ -216,7 +216,7 @@ async fn success_and_cancellation_free_the_slot_and_notify_once() {
         finals(&mut events, &canceled).await,
         ["TASK_STATE_CANCELED"]
     );
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 
@@ -232,10 +232,10 @@ async fn a_deadline_notifies_and_frees_the_slot() {
             json!({ "capability": "work", "deadline_ns": now_ns() + 3_000_000_000 }),
         )
         .await;
-    assert_eq!(node.slots().await, 1);
+    assert_eq!(node.slots(), 1);
     let id = task["task_id"].as_str().unwrap();
     assert_eq!(finals(&mut events, id).await, ["TASK_STATE_CANCELED"]);
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 
@@ -246,10 +246,10 @@ async fn a_repeated_message_does_not_repeat_the_work() {
     node.agent("worker").await;
     let first = node.new_task("m1").await;
     assert_eq!(node.new_task("m1").await, first);
-    assert_eq!(node.slots().await, 1);
+    assert_eq!(node.slots(), 1);
     let (status, body) = node.send("m1", "something else").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(node.slots().await, 1);
+    assert_eq!(node.slots(), 1);
 
     // A message may continue a task, but it cannot name one that does not exist.
     let message = |task: &str| {
@@ -314,7 +314,7 @@ async fn tasks_and_approvals_survive_a_restart() {
         finals(&mut events, &waiting).await,
         ["TASK_STATE_COMPLETED"]
     );
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 
@@ -405,7 +405,7 @@ async fn only_the_assigned_agent_reports_on_a_task() {
     }
 
     assert_eq!(finish(Some(&worker)).await, StatusCode::OK);
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 
@@ -434,7 +434,7 @@ async fn clients_that_disconnect_leave_no_task_halfway() {
     node.settle().await;
     let tasks = node.running.task_manager.list_tasks("").await;
     assert_ne!(tasks.len(), 0);
-    assert_eq!(node.slots().await as usize, tasks.len());
+    assert_eq!(node.slots() as usize, tasks.len());
     for (i, task) in (0_u64..).zip(&tasks) {
         let path = format!("/admin/v1/tasks/{}/transition", task.task_id);
         abandon(path, json!({ "state": "COMPLETED" }), i * 15).await;
@@ -442,7 +442,7 @@ async fn clients_that_disconnect_leave_no_task_halfway() {
     node.settle().await;
     let live = node.running.task_manager.list_tasks("").await;
     let open = live.iter().filter(|t| !t.state.is_terminal()).count();
-    assert_eq!(node.slots().await as usize, open);
+    assert_eq!(node.slots() as usize, open);
     node.stop().await;
     let node = Node::start(dir.path()).await;
     for task in live {
@@ -485,7 +485,7 @@ async fn an_agent_can_answer_at_once() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     agent.await.unwrap();
-    assert_eq!(node.slots().await, 0);
+    assert_eq!(node.slots(), 0);
     node.stop().await;
 }
 

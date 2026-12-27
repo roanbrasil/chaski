@@ -63,7 +63,8 @@ async fn signed_agent_card_local_rpc_lifecycle_and_ssrf_push_guard() {
             last_heartbeat_ns: now_ns(),
             metadata: BTreeMap::new(),
         })
-        .await;
+        .await
+        .unwrap();
 
     let secret = b"chaski-signing-secret-v1";
     gw.set_card_signing_key("key-2026", secret.to_vec()).await;
@@ -200,7 +201,7 @@ async fn a2a_client_federation_bridges_and_delegates_tasks() {
     assert_eq!(summary.bridged_agent_id, "a2a-remote:legal");
 
     // Verify AgentRegistry knows about `a2a.legal.contract.review`.
-    let registered = agents.list("default").await;
+    let registered = agents.list("default");
     assert_eq!(registered.len(), 1);
     assert_eq!(
         registered[0].capabilities[0].name,
@@ -228,7 +229,7 @@ async fn a2a_client_federation_bridges_and_delegates_tasks() {
     assert_eq!(delegated.id, "remote-task-77");
     assert_eq!(delegated.status.state, A2aTaskState::Completed);
 
-    let stats = gw.stats().await;
+    let stats = gw.stats();
     assert_eq!(stats.messages_received, 1);
     assert_eq!(stats.remote_delegations, 1);
     assert_eq!(stats.federated_agents, 1);

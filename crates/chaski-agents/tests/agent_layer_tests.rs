@@ -43,9 +43,11 @@ fn make_agent(id: &str, cap: &str, max_conc: u32) -> AgentCard {
 async fn agent_registry_and_capability_load_balancing() {
     let reg = AgentRegistry::new();
     reg.register(make_agent("worker-a", "invoice.audit", 2))
-        .await;
+        .await
+        .unwrap();
     reg.register(make_agent("worker-b", "invoice.audit", 2))
-        .await;
+        .await
+        .unwrap();
 
     let first = reg
         .route_capability(
@@ -99,7 +101,7 @@ async fn agent_registry_and_capability_load_balancing() {
     ));
 
     // Releasing a slot allows routing again
-    reg.release_slot("default", "worker-a").await;
+    reg.release_slot("default", "worker-a");
     let fifth = reg
         .route_capability(
             "default",

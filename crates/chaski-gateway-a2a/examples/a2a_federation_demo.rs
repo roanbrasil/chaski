@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
             last_heartbeat_ns: now_ns(),
             metadata: BTreeMap::new(),
         })
-        .await;
+        .await?;
 
     let secret = b"demo-a2a-jws-secret";
     gateway

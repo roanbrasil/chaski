@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 last_heartbeat_ns: 0,
                 metadata: BTreeMap::new(),
             })
-            .await;
+            .await?;
     }
 
     // Route & submit a $480 refund case (requires HITL approval)

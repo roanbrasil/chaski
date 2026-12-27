@@ -393,7 +393,8 @@ where
         Ok("false") | Err(std::env::VarError::NotPresent) => None,
         _ => anyhow::bail!("CHASKI_NATIVE_ROUTING must be false or true with protected streams"),
     };
-    let agent_registry = Arc::new(AgentRegistry::new());
+    let agent_registry =
+        Arc::new(AgentRegistry::new().with_durable(durable("agents"), durable("agents.canaries"))?);
     agent_registry
         .set_semantic_router(Arc::new(CosineSemanticRouter::default()))
         .await;
@@ -453,13 +454,17 @@ where
             Arc::clone(&pipes),
         )
         .with_security(Arc::clone(&security))
-        .with_durable_triggers(durable("mcp.triggers"))?,
+        .with_durable_triggers(durable("mcp.triggers"))?
+        .with_durable_servers(durable("mcp.servers"))?,
     );
-    let a2a_gateway = Arc::new(A2aGateway::new(
-        Arc::clone(&broker),
-        Arc::clone(&agent_registry),
-        Arc::clone(&task_manager),
-    ));
+    let a2a_gateway = Arc::new(
+        A2aGateway::new(
+            Arc::clone(&broker),
+            Arc::clone(&agent_registry),
+            Arc::clone(&task_manager),
+        )
+        .with_durable_remotes(durable("a2a.remotes"))?,
+    );
     // In quorum mode no operator calls an election: the node elects and heartbeats on its own.
     let quorum_driver = replicated
         .as_ref()

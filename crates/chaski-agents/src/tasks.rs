@@ -780,8 +780,7 @@ impl Inner {
         }
 
         if release {
-            self.release(&task.namespace, task.assigned_agent_id.as_deref())
-                .await;
+            self.release(&task.namespace, task.assigned_agent_id.as_deref());
         }
         if changed {
             for observer in self
@@ -804,9 +803,9 @@ impl Inner {
         Ok(task)
     }
 
-    async fn release(&self, namespace: &str, agent_id: Option<&str>) {
+    fn release(&self, namespace: &str, agent_id: Option<&str>) {
         if let (Some(agents), Some(agent_id)) = (&self.agents, agent_id) {
-            agents.release_slot(namespace, agent_id).await;
+            agents.release_slot(namespace, agent_id);
         }
     }
 
@@ -851,7 +850,7 @@ impl Inner {
         };
         if let Some(known) = known {
             if reserved {
-                self.release(&namespace, agent.as_deref()).await;
+                self.release(&namespace, agent.as_deref());
             }
             return if known.capability == new.capability && known.input == new.input {
                 Ok(known)
@@ -869,7 +868,7 @@ impl Inner {
             && parent.state == TaskState::Canceled
         {
             if reserved {
-                self.release(&namespace, agent.as_deref()).await;
+                self.release(&namespace, agent.as_deref());
             }
             return Err(AgentError::InvalidTransition {
                 from: "CANCELED (parent task)".to_owned(),
@@ -912,7 +911,7 @@ impl Inner {
             Ok(record) => record,
             Err(err) => {
                 if reserved {
-                    self.release(&namespace, agent.as_deref()).await;
+                    self.release(&namespace, agent.as_deref());
                 }
                 return Err(err);
             }

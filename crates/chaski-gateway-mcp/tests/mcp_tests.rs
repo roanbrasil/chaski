@@ -336,7 +336,7 @@ async fn mcp_proxy_bridges_agents_enforces_allowlist_and_rate_limit() {
     assert_eq!(limited.error.as_ref().unwrap().code, -32002);
 
     // Check stats & audit stream.
-    let stats = gateway.stats().await;
+    let stats = gateway.stats();
     assert_eq!(stats.total_tool_calls, 4);
     assert_eq!(stats.proxied_tool_calls, 4);
     assert_eq!(stats.denied_calls, 2);

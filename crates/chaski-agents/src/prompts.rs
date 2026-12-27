@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
-use crate::saved;
+use crate::saved::{self, key};
 
 /// System stream recording prompt version publications and alias promotions.
 pub const PROMPTS_STREAM: &str = "_sys.prompts";
@@ -117,11 +117,6 @@ impl PromptEntry {
             aliases: self.aliases.clone(),
         }
     }
-}
-
-/// Where a prompt is saved. No two pairs of names share a key.
-fn key(namespace: &str, name: &str) -> String {
-    json!([namespace, name]).to_string()
 }
 
 /// Thread-safe Versioned Agent Prompt Registry.
