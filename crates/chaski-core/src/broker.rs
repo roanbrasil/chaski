@@ -1060,10 +1060,14 @@ impl Broker {
     /// Write internal audit payloads in chain order, as one batch with one sync policy.
     /// IDs are generated here and never submitted by clients or retried by ID.
     ///
+    /// `first` is the sequence of the first entry, which the payloads contain. In a cluster nothing
+    /// is stored if another batch took it, and the error is [`chaski_log::LogError::SequenceMoved`].
+    ///
     /// # Errors
     /// Rejects incompatible streams and propagates capacity, disk and consensus errors.
     pub async fn append_security_audit(
         &self,
+        first: u64,
         entries: Vec<(String, Vec<u8>)>,
         policy: chaski_log::FsyncPolicy,
     ) -> BrokerResult<()> {
@@ -1102,7 +1106,8 @@ impl Broker {
             })
             .collect();
         if let Some(node) = self.raft() {
-            node.propose_append(id.clone(), 0, policy, records).await?;
+            node.propose_append_at(id.clone(), 0, policy, records, first)
+                .await?;
         } else {
             self.log.append(&id, 0, policy, records).await?;
         }

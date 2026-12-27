@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- Quorum cluster: after a lost majority, two security audit entries could get the same number. The chain then counted as tampered, and no further entry was stored. An audit batch is now stored only at the position its entries name. Chains that are already damaged are not repaired.
 - ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
 - ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
 - Avro streams refused JSON events with an integer in any field.

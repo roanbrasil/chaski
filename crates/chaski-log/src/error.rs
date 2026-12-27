@@ -86,6 +86,15 @@ pub enum LogError {
         needed: usize,
     },
 
+    /// A conditional append found the partition at another sequence and stored nothing.
+    #[error("the partition continues at sequence {next}, not at {expected}")]
+    SequenceMoved {
+        /// Sequence that the append asked for.
+        expected: u64,
+        /// Sequence at which the partition continues.
+        next: u64,
+    },
+
     /// An earlier append with the same key stored different content.
     #[error("idempotency conflict: stored digest {expected}, new digest {actual}")]
     IdempotencyConflict {
