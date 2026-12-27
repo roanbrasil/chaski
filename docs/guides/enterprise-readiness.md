@@ -105,7 +105,7 @@ The lightweight profile exposes no metrics endpoint. Omit `--metrics` and retain
 dispatch lag across all attempts and call time across accepted requests.
 Call time includes serialization, HTTP and response handling. Compute each
 percentile independently. The deadline always includes dispatch lag.
-Up to version 0.10.4, history pages can be ordered by event timestamp. The drill checks the
+Up to version 0.10.5, history pages can be ordered by event timestamp. The drill checks the
 partition, sequence, ID and payload of each receipt after restart. Treat a
 failed generator as an invalid run even when it wrote a complete CSV. Keep
 each scheduled run below nine minutes to avoid grant expiry. Use separate

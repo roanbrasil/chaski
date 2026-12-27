@@ -32,17 +32,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
-- ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
-- ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
-- Avro streams refused JSON events with an integer in any field.
-- Avro streams whose schema references another one refused every event. A referenced type must be the top level of its schema, and registration now says so.
-- The compatibility check of Avro schemas did not look inside referenced schemas, so it accepted incompatible changes there.
-- An event of a few bytes could make the broker take about 500 MB of memory, if its Avro schema had an array of `null` or of records without data. Such schemas are now refused, at registration and at publication.
 - Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - Pages of `GET /v1/namespaces/{ns}/streams/{stream}/events` were sorted by event time, so events of one partition could come in another order than in the log. They now follow the log. Partitions are still mixed by time.
 - Publishing no longer waits while a consumer, a pipe or a history request reads events of the same partition from the log.
 - Memory no longer grows with the size of the retained log. Only the segment that takes new events keeps its index in memory. Earlier versions needed about 6 to 8 GiB of memory per TiB retained. The files on disk are the same.
 - `lakehouse_sink` started again at the first batch after a restart and replaced the files of the earlier run. Two connectors with the same table replaced each other's files as well. Batch numbers now only go up, even if a loader takes files away.
+
+## [0.10.5] - 2026-12-27 (Pre-GA)
+
+### Security
+- An event of a few bytes could make the broker take a large amount of memory, if its Avro schema had an array of `null` or of records without data. Such schemas are now refused, at registration and at publication. **Streams that already use one refuse their events until the schema changes.**
+
+### Fixed
+- ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
+- ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
+- Avro streams refused JSON events with an integer in any field.
+- Avro streams whose schema references another one refused every event. A referenced type must be the top level of its schema, and registration now says so.
+- The compatibility check of Avro schemas did not look inside referenced schemas, so it accepted incompatible changes there.
 
 ## [0.10.4] - 2026-12-26 (Pre-GA)
 
