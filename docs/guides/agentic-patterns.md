@@ -32,6 +32,26 @@ client.create_pipe(
 - A pipe that copies everything slows down publishing to a very busy stream. It can also fall behind there and catch up later. Make sure that retention keeps the events until then.
 - After you delete a pipe, its consumer group stays in the list of consumers.
 
+### Wire taps and splitters
+
+Both work like event pipes. They read the log of the source stream, see every event however it was published, are saved, and go on after a restart.
+
+This splitter stores one event for each entry of `batch.items`:
+
+```sh
+curl -X POST http://localhost:8080/admin/v1/splitters \
+  -H 'content-type: application/json' \
+  -d '{"id": "invoices", "source_stream": "invoices.batch",
+       "target_stream": "invoices.single", "array_field": "batch.items"}'
+```
+
+- They start with the events stored after their creation. The results are stored after the producer has its answer.
+- The consumer groups `tap:<id>` and `split:<id>` keep the positions.
+- Copies have the ID `tap:<id>:<event id>`, and child events `split:<id>:<event id>:<index>`. The broker stores a repetition once.
+- An event does not go through the same rule twice, so two wire taps can point at each other's stream.
+- If the target can never accept a result, the source event goes to `<source stream>.dlq`. The other child events of that source event are still stored.
+- `last_error`, `rejected_count` and `missed_count` mean the same as for a pipe.
+
 ### Outbound webhooks
 
 A webhook sends the matching events of a stream to an HTTP address, with a signature if it has a secret:

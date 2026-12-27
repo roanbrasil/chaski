@@ -534,8 +534,13 @@ where
         .with_durable(durable("connectors"))?,
     );
     connectors.start();
-    let wiretaps = Arc::new(WireTapEngine::new(Arc::clone(&broker)));
-    let splitters = Arc::new(MessageSplitterEngine::new(Arc::clone(&broker)));
+    let wiretaps =
+        Arc::new(WireTapEngine::new(Arc::clone(&broker)).with_durable(durable("wiretaps"))?);
+    wiretaps.start();
+    let splitters = Arc::new(
+        MessageSplitterEngine::new(Arc::clone(&broker)).with_durable(durable("splitters"))?,
+    );
+    splitters.start();
     let priority_queues = Arc::new(PriorityQueueEngine::new());
 
     spawn_timeout_watcher(&task_manager, &gathers);
@@ -596,8 +601,6 @@ where
             Arc::clone(&sec_for_task),
             Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
-            Arc::clone(&wiretaps),
-            Arc::clone(&splitters),
         )
         .merge(webhooks_http::build_webhooks_router(webhooks))
         .merge(connect_http::build_connect_router(connectors))

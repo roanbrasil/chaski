@@ -16,6 +16,7 @@ pub mod error;
 pub mod eval;
 mod finish;
 mod fork;
+pub mod forward;
 pub mod inbox;
 pub mod journal;
 pub mod key_shared;
