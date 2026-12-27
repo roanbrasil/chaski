@@ -3,14 +3,14 @@
 //!   source stream to a shadow/audit/eval stream without affecting production consumers.
 //! - **Message Splitter**: explode a batch/document event's JSON array field into $N$ child
 //!   events stamped with shared `correlation_id`, `x-chaski-split-index`, and `x-chaski-split-total`.
+//!   Both read the log of their source stream, and consumer groups (`tap:<id>`, `split:<id>`) keep
+//!   their positions.
 //! - **Priority Channel with Anti-Starvation Aging**: priority-ordered dispatch (`1..=10`) whose
 //!   effective priority grows with age so lower-priority tasks never starve under high load.
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +19,10 @@ use twox_hash::XxHash3_64;
 use uuid::Uuid;
 
 use crate::broker::Broker;
+use crate::durable::Durable;
 use crate::envelope::{normalize_namespace, now_ns};
+use crate::error::{BrokerError, BrokerResult};
+use crate::forward::{Progress, Rule, Rules, matches_event_type};
 
 // ---------------------------------------------------------------------------
 // 1. Wire Tap (Shadow Mirroring)
@@ -51,7 +54,7 @@ const fn default_sample_rate() -> f64 {
 }
 
 /// Active Wire Tap rule and live telemetry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireTapRule {
     /// Rule identifier.
     pub id: String,
@@ -67,14 +70,20 @@ pub struct WireTapRule {
     pub sample_rate: f64,
     /// Cumulative mirrored events.
     pub tapped_count: u64,
+    /// How the rule gets on.
+    #[serde(flatten)]
+    pub progress: Progress,
 }
 
 /// Engine managing silent shadow-mirroring Wire Tap rules.
-#[derive(Debug)]
 pub struct WireTapEngine {
-    broker: Arc<Broker>,
-    rules: RwLock<HashMap<String, WireTapRule>>,
-    seq: AtomicU64,
+    rules: Arc<Rules<WireTapRule>>,
+}
+
+impl std::fmt::Debug for WireTapEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireTapEngine").finish_non_exhaustive()
+    }
 }
 
 impl WireTapEngine {
@@ -82,99 +91,112 @@ impl WireTapEngine {
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
-            broker,
-            rules: RwLock::new(HashMap::new()),
-            seq: AtomicU64::new(1),
+            rules: Arc::new(Rules::new(broker)),
         }
     }
 
-    /// Registers a new Wire Tap rule.
+    /// Restores the rules saved in `durable` and keeps it up to date.
     ///
     /// # Errors
-    /// Returns an error message if stream names are empty or identical.
-    pub async fn create(&self, req: CreateWireTapRequest) -> Result<WireTapRule, String> {
-        if req.source_stream.trim().is_empty() || req.tap_stream.trim().is_empty() {
-            return Err("source_stream and tap_stream must not be empty".to_owned());
-        }
-        if req.source_stream == req.tap_stream {
-            return Err("tap_stream must differ from source_stream".to_owned());
-        }
-        let id = if req.id.trim().is_empty() {
-            format!("wt-{}", self.seq.fetch_add(1, Ordering::Relaxed))
-        } else {
-            req.id.trim().to_owned()
-        };
+    /// Returns [`BrokerError::ControlPlane`] if saved rules cannot be read.
+    pub fn with_durable(self, durable: Durable) -> BrokerResult<Self> {
+        let rules = Rules::new(Arc::clone(self.rules.broker())).with_durable(durable)?;
+        Ok(Self {
+            rules: Arc::new(rules),
+        })
+    }
+
+    /// Starts to mirror events, until the engine is dropped. Call it once.
+    pub fn start(&self) {
+        self.rules.start();
+    }
+
+    /// Registers a new Wire Tap rule. It mirrors the events stored from now on.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::InvalidArgument`] if stream names are empty or identical.
+    pub async fn create(&self, req: CreateWireTapRequest) -> BrokerResult<WireTapRule> {
         let rule = WireTapRule {
-            id: id.clone(),
+            id: id_or_new(&req.id, "wt"),
             namespace: normalize_namespace(&req.namespace),
             source_stream: req.source_stream,
             tap_stream: req.tap_stream,
             event_type_filter: req.event_type_filter.filter(|s| !s.trim().is_empty()),
             sample_rate: req.sample_rate.clamp(0.0, 1.0),
             tapped_count: 0,
+            progress: Progress::default(),
         };
-        self.rules.write().await.insert(id, rule.clone());
-        Ok(rule)
+        self.rules.create(rule).await
     }
 
-    /// Lists all Wire Tap rules sorted by `id`.
-    pub async fn list(&self) -> Vec<WireTapRule> {
-        let mut out: Vec<WireTapRule> = self.rules.read().await.values().cloned().collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        out
+    /// Lists all rules sorted by `id`.
+    #[must_use]
+    pub fn list(&self) -> Vec<WireTapRule> {
+        self.rules.list(None)
     }
 
-    /// Deletes a Wire Tap rule by `id`.
-    pub async fn delete(&self, id: &str) -> bool {
-        self.rules.write().await.remove(id).is_some()
+    /// Deletes a rule by `id`. Returns whether it existed.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
+        self.rules.delete(id).await
+    }
+}
+
+impl Rule for WireTapRule {
+    const KIND: &'static str = "tap";
+
+    fn id(&self) -> &str {
+        &self.id
     }
 
-    /// Mirrors `env` to all matching shadow tap streams (respecting deterministic `sample_rate`).
-    pub async fn tap_event(&self, namespace: &str, stream: &str, env: &CloudEventEnvelope) {
-        let ns = normalize_namespace(namespace);
-        let matching: Vec<WireTapRule> = {
-            let guard = self.rules.read().await;
-            guard
-                .values()
-                .filter(|r| {
-                    r.namespace == ns
-                        && r.source_stream == stream
-                        && matches_event_filter(r.event_type_filter.as_deref(), &env.event_type)
-                })
-                .cloned()
-                .collect()
-        };
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
 
-        for rule in matching {
-            if !should_sample(&env.id, rule.sample_rate) {
-                continue;
-            }
-            if self.broker.get_stream(&ns, &rule.tap_stream).await.is_err() {
-                let mut cfg = StreamConfig::new(&ns, &rule.tap_stream);
-                cfg.schemaless = true;
-                let _ = self.broker.create_stream(cfg);
-            }
-            let mut copy = env.clone();
-            copy.id = Uuid::now_v7().to_string();
-            copy.headers
-                .insert("x-chaski-wiretap-source".to_owned(), stream.to_owned());
-            copy.headers
-                .insert("x-chaski-wiretap-rule".to_owned(), rule.id.clone());
-            copy.headers
-                .insert("x-chaski-wiretap-origin-id".to_owned(), env.id.clone());
+    fn source_stream(&self) -> &str {
+        &self.source_stream
+    }
 
-            if self
-                .broker
-                .publish(&ns, &rule.tap_stream, copy)
-                .await
-                .is_ok()
-            {
-                let mut guard = self.rules.write().await;
-                if let Some(stored) = guard.get_mut(&rule.id) {
-                    stored.tapped_count = stored.tapped_count.saturating_add(1);
-                }
-            }
+    fn target_stream(&self) -> &str {
+        &self.tap_stream
+    }
+
+    fn results(&self, event: CloudEventEnvelope) -> Vec<CloudEventEnvelope> {
+        if self.made(&event)
+            || !matches_event_type(self.event_type_filter.as_deref(), &event.event_type)
+            || !should_sample(&event.id, self.sample_rate)
+        {
+            return Vec::new();
         }
+        let mut copy = event;
+        let origin = std::mem::take(&mut copy.id);
+        copy.id = format!("{}:{origin}", self.name());
+        for (name, value) in [
+            ("source", self.source_stream.clone()),
+            ("rule", self.id.clone()),
+            ("origin-id", origin),
+        ] {
+            copy.headers
+                .insert(format!("x-chaski-wiretap-{name}"), value);
+        }
+        vec![copy]
+    }
+
+    fn count(&mut self, _events: u64, results: u64) {
+        self.tapped_count = self.tapped_count.saturating_add(results);
+    }
+
+    fn progress(&mut self) -> &mut Progress {
+        &mut self.progress
+    }
+}
+
+fn id_or_new(id: &str, prefix: &str) -> String {
+    match id.trim() {
+        "" => format!("{prefix}-{}", Uuid::now_v7()),
+        id => id.to_owned(),
     }
 }
 
@@ -219,7 +241,7 @@ pub struct CreateSplitterRequest {
 }
 
 /// Active Message Splitter rule and telemetry.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitterRule {
     /// Rule identifier.
     pub id: String,
@@ -239,14 +261,21 @@ pub struct SplitterRule {
     pub split_parents: u64,
     /// Cumulative child events emitted.
     pub emitted_children: u64,
+    /// How the rule gets on.
+    #[serde(flatten)]
+    pub progress: Progress,
 }
 
 /// Engine managing EIP Message Splitter rules for parallel fan-out + `GatherBarrier` fan-in.
-#[derive(Debug)]
 pub struct MessageSplitterEngine {
-    broker: Arc<Broker>,
-    rules: RwLock<HashMap<String, SplitterRule>>,
-    seq: AtomicU64,
+    rules: Arc<Rules<SplitterRule>>,
+}
+
+impl std::fmt::Debug for MessageSplitterEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageSplitterEngine")
+            .finish_non_exhaustive()
+    }
 }
 
 impl MessageSplitterEngine {
@@ -254,33 +283,38 @@ impl MessageSplitterEngine {
     #[must_use]
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
-            broker,
-            rules: RwLock::new(HashMap::new()),
-            seq: AtomicU64::new(1),
+            rules: Arc::new(Rules::new(broker)),
         }
     }
 
-    /// Registers a new Message Splitter rule.
+    /// Restores the rules saved in `durable` and keeps it up to date.
     ///
     /// # Errors
-    /// Returns an error message if stream names or `array_field` are invalid.
-    pub async fn create(&self, req: CreateSplitterRequest) -> Result<SplitterRule, String> {
-        if req.source_stream.trim().is_empty()
-            || req.target_stream.trim().is_empty()
-            || req.array_field.trim().is_empty()
-        {
-            return Err("source_stream, target_stream, and array_field are required".to_owned());
+    /// Returns [`BrokerError::ControlPlane`] if saved rules cannot be read.
+    pub fn with_durable(self, durable: Durable) -> BrokerResult<Self> {
+        let rules = Rules::new(Arc::clone(self.rules.broker())).with_durable(durable)?;
+        Ok(Self {
+            rules: Arc::new(rules),
+        })
+    }
+
+    /// Starts to split events, until the engine is dropped. Call it once.
+    pub fn start(&self) {
+        self.rules.start();
+    }
+
+    /// Registers a new Message Splitter rule. It splits the events stored from now on.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::InvalidArgument`] if stream names or `array_field` are invalid.
+    pub async fn create(&self, req: CreateSplitterRequest) -> BrokerResult<SplitterRule> {
+        if req.array_field.trim().is_empty() {
+            return Err(BrokerError::InvalidArgument(
+                "array_field must not be empty".to_owned(),
+            ));
         }
-        if req.source_stream == req.target_stream {
-            return Err("target_stream must differ from source_stream".to_owned());
-        }
-        let id = if req.id.trim().is_empty() {
-            format!("split-{}", self.seq.fetch_add(1, Ordering::Relaxed))
-        } else {
-            req.id.trim().to_owned()
-        };
         let rule = SplitterRule {
-            id: id.clone(),
+            id: id_or_new(&req.id, "split"),
             namespace: normalize_namespace(&req.namespace),
             source_stream: req.source_stream,
             target_stream: req.target_stream,
@@ -289,125 +323,104 @@ impl MessageSplitterEngine {
             child_event_type: req.child_event_type.filter(|s| !s.trim().is_empty()),
             split_parents: 0,
             emitted_children: 0,
+            progress: Progress::default(),
         };
-        self.rules.write().await.insert(id, rule.clone());
-        Ok(rule)
+        self.rules.create(rule).await
     }
 
-    /// Lists all Message Splitter rules sorted by `id`.
-    pub async fn list(&self) -> Vec<SplitterRule> {
-        let mut out: Vec<SplitterRule> = self.rules.read().await.values().cloned().collect();
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        out
+    /// Lists all rules sorted by `id`.
+    #[must_use]
+    pub fn list(&self) -> Vec<SplitterRule> {
+        self.rules.list(None)
     }
 
-    /// Deletes a Message Splitter rule by `id`.
-    pub async fn delete(&self, id: &str) -> bool {
-        self.rules.write().await.remove(id).is_some()
+    /// Deletes a rule by `id`. Returns whether it existed.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if the deletion cannot be saved.
+    pub async fn delete(&self, id: &str) -> BrokerResult<bool> {
+        self.rules.delete(id).await
+    }
+}
+
+impl Rule for SplitterRule {
+    const KIND: &'static str = "split";
+
+    fn id(&self) -> &str {
+        &self.id
     }
 
-    /// Splits a matching composite event into $N$ correlated child events.
-    pub async fn split_event(&self, namespace: &str, stream: &str, env: &CloudEventEnvelope) {
-        let ns = normalize_namespace(namespace);
-        let matching: Vec<SplitterRule> = {
-            let guard = self.rules.read().await;
-            guard
-                .values()
-                .filter(|r| {
-                    r.namespace == ns
-                        && r.source_stream == stream
-                        && matches_event_filter(r.event_type_filter.as_deref(), &env.event_type)
-                })
-                .cloned()
-                .collect()
-        };
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
 
-        if matching.is_empty() {
-            return;
+    fn source_stream(&self) -> &str {
+        &self.source_stream
+    }
+
+    fn target_stream(&self) -> &str {
+        &self.target_stream
+    }
+
+    fn results(&self, event: CloudEventEnvelope) -> Vec<CloudEventEnvelope> {
+        if self.made(&event)
+            || !matches_event_type(self.event_type_filter.as_deref(), &event.event_type)
+        {
+            return Vec::new();
         }
-        let Ok(payload_val) = serde_json::from_slice::<Value>(&env.payload) else {
-            return;
+        let Ok(payload) = serde_json::from_slice::<Value>(&event.payload) else {
+            return Vec::new();
         };
-
-        for rule in matching {
-            let Some(items) =
-                resolve_dot_path(&payload_val, &rule.array_field).and_then(Value::as_array)
-            else {
-                continue;
-            };
-            if items.is_empty() {
-                continue;
+        let Some(items) = resolve_dot_path(&payload, &self.array_field).and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        let correlation_id = if event.correlation_id.is_empty() {
+            &event.id
+        } else {
+            &event.correlation_id
+        };
+        let event_type = self
+            .child_event_type
+            .clone()
+            .unwrap_or_else(|| format!("{}.item", event.event_type));
+        let total = items.len();
+        let child = |(index, item): (usize, &Value)| {
+            let payload = json!({
+                "item": item,
+                "split_index": index,
+                "split_total": total,
+                "parent_event_id": event.id,
+            });
+            let mut headers = event.headers.clone();
+            headers.insert("x-chaski-split-index".to_owned(), index.to_string());
+            headers.insert("x-chaski-split-total".to_owned(), total.to_string());
+            headers.insert("x-chaski-split-parent-id".to_owned(), event.id.clone());
+            CloudEventEnvelope {
+                id: format!("{}:{}:{index}", self.name(), event.id),
+                source: "chaski://eip/splitter".to_owned(),
+                event_type: event_type.clone(),
+                datacontenttype: "application/json".to_owned(),
+                partition_key: format!("{correlation_id}-{index}"),
+                correlation_id: correlation_id.clone(),
+                causation_id: event.id.clone(),
+                traceparent: event.traceparent.clone(),
+                headers,
+                payload: payload.to_string().into(),
+                time_ns: now_ns(),
+                ..Default::default()
             }
-            if self
-                .broker
-                .get_stream(&ns, &rule.target_stream)
-                .await
-                .is_err()
-            {
-                let mut cfg = StreamConfig::new(&ns, &rule.target_stream);
-                cfg.schemaless = true;
-                let _ = self.broker.create_stream(cfg);
-            }
+        };
+        items.iter().enumerate().map(child).collect()
+    }
 
-            let corr_id = if env.correlation_id.is_empty() {
-                env.id.clone()
-            } else {
-                env.correlation_id.clone()
-            };
-            let total = items.len();
-            let child_type = rule
-                .child_event_type
-                .clone()
-                .unwrap_or_else(|| format!("{}.item", env.event_type));
-            let mut emitted = 0u64;
+    fn count(&mut self, events: u64, results: u64) {
+        self.split_parents = self.split_parents.saturating_add(events);
+        self.emitted_children = self.emitted_children.saturating_add(results);
+    }
 
-            for (idx, item) in items.iter().enumerate() {
-                let child_payload = json!({
-                    "item": item,
-                    "split_index": idx,
-                    "split_total": total,
-                    "parent_event_id": env.id,
-                });
-                let Ok(bytes) = serde_json::to_vec(&child_payload) else {
-                    continue;
-                };
-                let mut headers = env.headers.clone();
-                headers.insert("x-chaski-split-index".to_owned(), idx.to_string());
-                headers.insert("x-chaski-split-total".to_owned(), total.to_string());
-                headers.insert("x-chaski-split-parent-id".to_owned(), env.id.clone());
-
-                let child_env = CloudEventEnvelope {
-                    id: Uuid::now_v7().to_string(),
-                    source: "chaski://eip/splitter".to_owned(),
-                    event_type: child_type.clone(),
-                    datacontenttype: "application/json".to_owned(),
-                    partition_key: format!("{corr_id}-{idx}"),
-                    correlation_id: corr_id.clone(),
-                    causation_id: env.id.clone(),
-                    traceparent: env.traceparent.clone(),
-                    headers,
-                    payload: bytes.into(),
-                    time_ns: now_ns(),
-                    ..Default::default()
-                };
-                if self
-                    .broker
-                    .publish(&ns, &rule.target_stream, child_env)
-                    .await
-                    .is_ok()
-                {
-                    emitted += 1;
-                }
-            }
-
-            if emitted > 0 {
-                let mut guard = self.rules.write().await;
-                if let Some(stored) = guard.get_mut(&rule.id) {
-                    stored.split_parents = stored.split_parents.saturating_add(1);
-                    stored.emitted_children = stored.emitted_children.saturating_add(emitted);
-                }
-            }
-        }
+    fn progress(&mut self) -> &mut Progress {
+        &mut self.progress
     }
 }
 
@@ -579,17 +592,6 @@ fn compute_effective_priority(item: &PriorityItem, now_ns: i64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let age_secs = age_ns as f64 / 1_000_000_000.0;
     f64::from(item.priority) + (age_secs / item.aging_interval_secs)
-}
-
-fn matches_event_filter(filter: Option<&str>, event_type: &str) -> bool {
-    let Some(pat) = filter else {
-        return true;
-    };
-    if let Some(prefix) = pat.strip_suffix('*') {
-        event_type.starts_with(prefix)
-    } else {
-        event_type == pat
-    }
 }
 
 fn resolve_dot_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {

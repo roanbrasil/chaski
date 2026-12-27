@@ -7,6 +7,18 @@ use chaski_server::{ServerConfig, spawn_server};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+/// Reads a stream until it holds `count` events.
+async fn wait_for(client: &reqwest::Client, url: &str, count: usize) -> Value {
+    for _ in 0..250 {
+        let page: Value = client.get(url).send().await.unwrap().json().await.unwrap();
+        if page["events"].as_array().is_some_and(|e| e.len() >= count) {
+            return page;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{url} never held {count} events");
+}
+
 #[tokio::test]
 async fn eip_wiretap_splitter_and_priority_channel_e2e() {
     let dir = tempdir().unwrap();
@@ -97,16 +109,12 @@ async fn eip_wiretap_splitter_and_priority_channel_e2e() {
     );
 
     // Verify Wire Tap mirrored the original event with x-chaski-wiretap-source header
-    let shadow: Value = client
-        .get(format!(
-            "{base}/v1/namespaces/default/streams/invoices.shadow/events"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let shadow = wait_for(
+        &client,
+        &format!("{base}/v1/namespaces/default/streams/invoices.shadow/events"),
+        1,
+    )
+    .await;
     assert_eq!(shadow["events"].as_array().unwrap().len(), 1);
     assert_eq!(
         shadow["events"][0]["headers"]["x-chaski-wiretap-source"],
@@ -114,16 +122,12 @@ async fn eip_wiretap_splitter_and_priority_channel_e2e() {
     );
 
     // Verify Message Splitter emitted 3 correlated child events
-    let children: Value = client
-        .get(format!(
-            "{base}/v1/namespaces/default/streams/invoices.single/events"
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let children = wait_for(
+        &client,
+        &format!("{base}/v1/namespaces/default/streams/invoices.single/events"),
+        3,
+    )
+    .await;
     let arr = children["events"].as_array().unwrap();
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["headers"]["x-chaski-split-total"], "3");

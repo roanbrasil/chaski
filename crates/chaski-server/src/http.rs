@@ -18,9 +18,9 @@ use chaski_auth::{
     extract_pii_fields_from_json_schema,
 };
 use chaski_core::{
-    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, MessageSplitterEngine,
-    REPAIR_ATTEMPT_HEADER, ReflectionGuard, StreamQuery, SubscriptionOptions, WireTapEngine,
-    format_positions, normalize_namespace, parse_positions, query_stream,
+    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, REPAIR_ATTEMPT_HEADER,
+    ReflectionGuard, StreamQuery, SubscriptionOptions, format_positions, normalize_namespace,
+    parse_positions, query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -44,8 +44,6 @@ struct AppState {
 struct Extensions {
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
-    wiretaps: Arc<WireTapEngine>,
-    splitters: Arc<MessageSplitterEngine>,
 }
 
 /// Builds the `axum` HTTP/SSE/WebSocket/Admin router.
@@ -56,8 +54,6 @@ pub fn build_router(
     security: Arc<SecurityManager>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
-    wiretaps: Arc<WireTapEngine>,
-    splitters: Arc<MessageSplitterEngine>,
 ) -> Router {
     broker_router(AppState {
         broker,
@@ -66,8 +62,6 @@ pub fn build_router(
         extensions: Some(Extensions {
             windows,
             reflection,
-            wiretaps,
-            splitters,
         }),
         started_at: Instant::now(),
     })
@@ -609,8 +603,6 @@ async fn publish_event(
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
         let _ = ext.windows.ingest_event(&ns, &stream, &routed_env).await;
-        ext.wiretaps.tap_event(&ns, &stream, &routed_env).await;
-        ext.splitters.split_event(&ns, &stream, &routed_env).await;
     }
     Ok((
         StatusCode::ACCEPTED,
