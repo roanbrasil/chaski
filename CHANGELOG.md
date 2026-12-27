@@ -186,7 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Semantic Idempotency & Multi-Source Event Deduplication** (`/v1/events/idempotency/*`) distinguishing exact duplicates, same-source semantic duplicates, and independent multi-source corroborations.
   - **Minimum Sufficient Context Selector** (`/v1/context/select`) using cost-aware submodular MMR with early stopping at `1 - epsilon`.
   - **Event Storm Prevention** (`/v1/events/storm/*`) halting indirect multi-agent cycles, hop-depth loops, and fan-out storms (`409 Conflict` + `cycle_path`).
-  - Full Python & TypeScript SDK parity + reproducible Montreal YUL POI benchmark (`examples/research-semantic-cache-invalidation/`, achieving `97.30%` token reduction, `0.00%` stale rate, `0` false invalidations, and `J = 14.19`).
+  - Full Python & TypeScript SDK parity + reproducible Montreal YUL POI benchmark (`examples/research-semantic-cache-invalidation/`).
 
 ### Added (Security Hardening, Storage & Cluster Prep)
 - **Security Hardening & Supply-Chain Controls** (`#218`, `#219`, `#220`, `#221`, `#222`)
