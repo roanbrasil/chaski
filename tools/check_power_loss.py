@@ -3,11 +3,13 @@
 The broker runs in a virtual machine on ext4. Its disk is a small NBD server that keeps writes in
 memory until the guest flushes them. A cut kills the machine and drops a random part of the writes
 that were not flushed, as a disk with a volatile cache does. Every confirmed event of a
-`sync_on_publish` stream must then exist. As a control, the last round uses a disk that confirms
+`sync_on_publish` stream must then exist. Events sent again must be stored if the cut lost them and
+recognized if it did not. With `split`, metadata has a disk of its own, which loses other writes at
+the same moment. As a control, the last round uses a disk that confirms
 flushes without doing them, and the check must notice the loss.
 
     CHASKI_BIN=target/release/chaski-server CHASKI_KERNEL=/path/to/vmlinuz \
-        python3 tools/check_power_loss.py [cuts]
+        python3 tools/check_power_loss.py [cuts] [split]
 """
 
 import http.client
@@ -15,6 +17,7 @@ import json
 import os
 import random
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -37,6 +40,14 @@ mount -t sysfs sys /sys
 ifconfig lo 127.0.0.1 up
 ifconfig eth0 10.0.2.15 netmask 255.255.255.0 up
 mount -t ext4 /dev/vda /data || { echo MOUNT-FAILED; poweroff -f; }
+if [ -e /dev/vdb ]; then
+    mount -t ext4 /dev/vdb /metadata || { echo MOUNT-FAILED; poweroff -f; }
+    export CHASKI_METADATA_DIR=/metadata/broker
+    if ! [ -d /metadata/broker ]; then
+        mkdir -p /data/broker /metadata/broker
+        /chaski-server --init-split-storage
+    fi
+fi
 cd /data
 /chaski-server; echo "BROKER-EXITED $?"
 poweroff -f
@@ -152,7 +163,7 @@ class Disk:
 
 def initramfs(root):
     tree = root / "tree"
-    for name in ("bin", "dev", "proc", "sys", "data", "lib64", "tmp"):
+    for name in ("bin", "dev", "proc", "sys", "data", "metadata", "lib64", "tmp"):
         (tree / name).mkdir(parents=True)
     shutil.copy(shutil.which("busybox"), tree / "bin/busybox")
     server = tree / "chaski-server"
@@ -178,8 +189,9 @@ def initramfs(root):
 
 
 class Machine:
-    def __init__(self, root, archive, image, name, lies=False):
-        self.disk = Disk(root / f"{name}.sock", image, lies)
+    def __init__(self, root, archive, images, name, lies=False):
+        sockets = [root / f"{name}-{i}.sock" for i in range(len(images))]
+        self.disks = [Disk(*pair, lies) for pair in zip(sockets, images)]
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             self.port = free.getsockname()[1]
@@ -190,7 +202,11 @@ class Machine:
             + (["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else [])
             + ["-kernel", KERNEL, "-initrd", str(archive)]
             + ["-append", f"console=ttyS0 quiet panic=-1 {settings}"]
-            + ["-drive", f"file=nbd:unix:{root / f'{name}.sock'},format=raw,if=virtio,cache=writeback"]
+            + [
+                word
+                for path in sockets
+                for word in ("-drive", f"file=nbd:unix:{path},format=raw,if=virtio,cache=writeback")
+            ]
             + ["-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{self.port}-:8080"]
             + ["-device", "virtio-net-pci,netdev=n"],
             stdin=subprocess.DEVNULL,
@@ -221,19 +237,25 @@ class Machine:
         return self.log.read_text(errors="replace")[-1500:]
 
     def cut(self, rng):
-        # Cut the disk first, so nothing the dying machine still sends can be flushed.
-        lost = self.disk.cut(rng)
+        # Stop the machine first, so both disks lose power at the same moment.
+        self.process.send_signal(signal.SIGSTOP)
+        lost = sum(disk.cut(rng) for disk in self.disks)
         self.process.kill()
         self.process.wait()
         return lost
 
 
-def publish(machine, prefix, stream, confirmed, stop):
+def message(name):
+    return {"id": name, "type": "t", "payload": {"n": name.rpartition("-")[0], "x": "y" * 700}}
+
+
+def publish(machine, prefix, stream, sent, confirmed, stop):
     link = http.client.HTTPConnection("127.0.0.1", machine.port, timeout=10)
     path = f"/v1/namespaces/default/streams/{stream}/events"
     number = 0
     while not stop.is_set():
-        event = {"id": f"{prefix}-{number}", "type": "t", "payload": {"n": prefix, "x": "y" * 700}}
+        event = message(f"{prefix}-{number}")
+        sent.add(event["id"])
         try:
             if machine.call("POST", path, event, link)[0] == 202:
                 confirmed.add(event["id"])
@@ -256,20 +278,37 @@ def stored(machine, stream):
             start = max(start, event["sequence"] + 1)
 
 
-def main(cuts):
+def send_again(machine, stream, sent, kept):
+    """Every receipt must agree with the log: known if the event is there, new if it is not."""
+    link = http.client.HTTPConnection("127.0.0.1", machine.port, timeout=10)
+    path = f"/v1/namespaces/default/streams/{stream}/events"
+    for name in sorted(sent):
+        status, answer = machine.call("POST", path, message(name), link)
+        assert status == 202, answer
+        assert answer["deduplicated"] == (name in kept), f"{stream} {name}: {answer}"
+    after = stored(machine, stream)
+    assert len(after) == len(set(after)), "an event is stored twice"
+    assert sent <= set(after), "an event sent again is not stored"
+
+
+def main(cuts, split):
     seed = int(os.environ.get("CHASKI_SEED", time.time()))
     rng = random.Random(seed)
     print(f"seed {seed}")
     with tempfile.TemporaryDirectory(prefix="chaski-power-") as directory:
         root = Path(directory)
-        archive, image = initramfs(root), root / "disk"
-        with open(image, "wb") as disk:
-            disk.truncate(SIZE)
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", image], check=True)
+        archive = initramfs(root)
+        images = [root / name for name in (("data", "metadata") if split else ("data",))]
+        for image in images:
+            with open(image, "wb") as disk:
+                disk.truncate(SIZE)
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", image], check=True)
         synced, relaxed = set(), set()
+        # Events of the last turn, confirmed or not.
+        sent = {"synced": set(), "relaxed": set()}
         for turn in range(cuts + 1):
             lies = turn == cuts
-            machine = Machine(root, archive, image, f"vm{turn}", lies)
+            machine = Machine(root, archive, images, f"vm{turn}", lies)
             try:
                 machine.ready()
                 if turn == 0:
@@ -282,13 +321,17 @@ def main(cuts):
                 assert not missing, f"{len(missing)} confirmed events lost: {sorted(missing)[:5]}"
                 kept = set(stored(machine, "relaxed"))
                 gone = len(relaxed - kept)
-                relaxed &= kept
+                send_again(machine, "synced", sent["synced"], set(found))
+                send_again(machine, "relaxed", sent["relaxed"], kept)
+                synced |= sent["synced"]
+                relaxed = kept | sent["relaxed"]
+                sent = {"synced": set(), "relaxed": set()}
                 print(f"start {turn}: {len(synced)} confirmed events present, relaxed lost {gone}")
                 stop = threading.Event()
                 workers = [
                     threading.Thread(
                         target=publish,
-                        args=(machine, f"{turn}-{name}-{i}", name, group, stop),
+                        args=(machine, f"{turn}-{name}-{i}", name, sent[name], group, stop),
                     )
                     for name, group in (("synced", synced), ("relaxed", relaxed))
                     for i in range(4)
@@ -297,7 +340,7 @@ def main(cuts):
                 for worker in workers:
                     worker.start()
                 time.sleep(rng.uniform(1.0, 3.0))
-                flushes, lost = machine.disk.flushes, machine.cut(rng)
+                flushes, lost = sum(d.flushes for d in machine.disks), machine.cut(rng)
                 stop.set()
                 for worker in workers:
                     worker.join()
@@ -307,7 +350,7 @@ def main(cuts):
                 if machine.process.poll() is None:
                     machine.process.kill()
                     machine.process.wait()
-        machine = Machine(root, archive, image, "control")
+        machine = Machine(root, archive, images, "control")
         try:
             machine.ready()
             missing = synced - set(stored(machine, "synced"))
@@ -320,4 +363,5 @@ def main(cuts):
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 6)
+    words = sys.argv[1:]
+    main(next((int(w) for w in words if w.isdigit()), 6), "split" in words)
