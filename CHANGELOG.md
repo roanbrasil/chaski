@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
+- ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
 - Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - Pages of `GET /v1/namespaces/{ns}/streams/{stream}/events` were sorted by event time, so events of one partition could come in another order than in the log. They now follow the log. Partitions are still mixed by time.
 - Publishing no longer waits while a consumer, a pipe or a history request reads events of the same partition from the log.
