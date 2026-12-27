@@ -24,7 +24,7 @@
 <p align="center">
   <a href="#how-chaski-works">Architecture</a> ·
   <a href="#why-chaski">Why Chaski?</a> ·
-  <a href="#ai-native-governance--research-benchmarks">AI-Native Governance</a> ·
+  <a href="#ai-native-governance">AI-Native Governance</a> ·
   <a href="#visual-tour">Visual Tour</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#documentation-hub">Docs</a>
@@ -91,14 +91,14 @@ Traditional brokers (Kafka, NATS, RabbitMQ) were designed for deterministic micr
 
 ### Core Highlights
 
-- **Sub-Millisecond Hybrid Retrieval (`ChaskiDB`):** Pure-Rust HNSW v2 (`SQ8` quantization + `f32` rescore + `MMR`) + `BM25` (`RRF`) + HippoRAG Personalized PageRank — measured at **`208.9 µs` p50**, **`3,011 QPS`** (single-threaded), and **`96.2% Recall@10`**, with persisted checkpoints for instant warm boot.
+- **Hybrid Retrieval (`ChaskiDB`):** Pure-Rust HNSW v2 (`SQ8` quantization + `f32` rescore + `MMR`) + `BM25` (`RRF`) + HippoRAG Personalized PageRank, with persisted checkpoints for instant warm boot.
 - **Zero-Trust & Privacy Built Into the Data Plane:** SSRF Egress Firewall (DNS-pinned), Secret Redaction & Prompt-Injection Guardrails, **Ed25519 Provenance & Attenuated Delegation Chains**, **LGPD/GDPR `AES-256-GCM` PII Envelope Encryption & Crypto-Shredding**, and **Policy-as-Code MCP Tool Sandboxing with Auto-HITL Escalation**.
 - **Standards-First & Framework-Agnostic:** Native support for **MCP `2026-07-28`**, **A2A `v1.0`**, **OpenAPI 3.1**, **AsyncAPI 3.0**, **LLMAPI 1.0 / `llms.txt`**, **AAIF `AGENTS.md`**, and **CSA/OWASP `AgBOM`**. Works with **LangGraph, CrewAI, OpenAI Agents SDK, Claude Agent SDK**, or plain HTTP/gRPC.
 - **Edge-to-Cluster:** Runs smoothly on a laptop or Raspberry Pi 5 (`lightweight` profile) and includes experimental multi-node **Raft clustering** with follower-to-leader forwarding.
 
 ---
 
-## AI-Native Governance & Research Benchmarks
+## AI-Native Governance
 
 Chaski ships five first-class AI-Native governance engines (all fail-closed under `SecurityManager` and available in Rust, Python, and TypeScript SDKs):
 
@@ -110,20 +110,13 @@ Chaski ships five first-class AI-Native governance engines (all fail-closed unde
 | **Minimum Sufficient Context Selector** | `/v1/context/select` | Cost-aware submodular MMR selection with early stopping at `1 - epsilon` to cut redundant/noisy prompt tokens before LLM inference. |
 | **Event Storm Prevention** | `/v1/events/storm/*` | Halts indirect multi-agent causal cycles (`agent-a -> agent-b -> agent-a`), hop-depth loops, and fan-out amplification with `409 Conflict` + full `cycle_path`. |
 
-### Reproducible Benchmark: Dynamic Geographic POIs (Montreal YUL)
+### Example: Dynamic Geographic POIs (Montreal YUL)
 
-Run `python3 examples/research-semantic-cache-invalidation/benchmark_invalidation.py --seed 42 --steps 600` (offline or live via `--chaski-url`):
+Compare five cache strategies on your machine, offline or against a broker with `--chaski-url`:
 
-| Strategy | Hit Rate | Stale Answer Rate | False Invalidations | Token Reduction | Total Cost $J$ |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `NoCache` | 0.00% | 0.00% | 0 | 0.00% | 481.00 |
-| `ExactCache` | 98.96% | 95.63% | 0 | 98.96% | 4,605.00 |
-| `SemanticCache+TTL` | 95.22% | 20.79% | 0 | 95.22% | 1,023.00 |
-| `ExplicitDepInvalidation` | 98.96% | 85.65% | 3 | 98.96% | 4,126.19 |
-| `Chaski Event-Driven (Static BBox)` | 94.39% | 0.00% | 14 | 94.39% | 28.19 |
-| **`Chaski Event-Driven (Dynamic R_k)`** | **97.30%** | **0.00%** | **0** | **97.30%** | **14.19** |
-
-> Tightening implicit spatial invalidation to the exact Haversine top-K radius (`GeoRadiusScope`) achieves **0.00% stale answers**, **0 false invalidations**, **97.30% token reduction**, and a **72× lower total cost $J$** than `SemanticCache+TTL`.
+```bash
+python3 examples/research-semantic-cache-invalidation/benchmark_invalidation.py --seed 42 --steps 600
+```
 
 ---
 
@@ -244,7 +237,7 @@ crates/
 web/                    # Embedded Web Console v8 (React + TypeScript -> single-file HTML)
 sdks/                   # Zero-dependency Python & TypeScript SDKs (full API parity)
 examples/               # Runnable demos (`edaa-support-triage`, `chaskidb-zero-trust-rag`, `agentic-commerce-b2b`, `research-semantic-cache-invalidation`)
-docs/                   # MkDocs Material documentation site + Mermaid diagrams gallery + benchmarks
+docs/                   # MkDocs Material documentation site + Mermaid diagrams gallery
 deploy/                 # Docker Compose lab, Helm chart, systemd unit & Prometheus config
 ```
 
@@ -273,7 +266,7 @@ For `POST /v1/db/impact`, submit transitions such as `{"state":"transition","id"
 | **Getting Started & Ops** | [Quickstart & SDKs](docs/guides/quickstart.md) · [Web Console v8](docs/guides/web-console.md) · [Runtime, Docker, K8s & ARM64](docs/guides/runtime.md) · [Helm Chart](deploy/helm/chaski/) · [Systemd Unit](deploy/systemd/chaski.service) |
 | **Core & Security** | [Zero-Trust Security & Privacy](docs/guides/security.md) · [Enterprise Readiness & Evidence](docs/guides/enterprise-readiness.md) · [Delivery & Recovery (PT-BR)](docs/guides/delivery.md) · [Stream Forks](docs/guides/stream-forks.md) · [Action Ledger](docs/guides/action-ledger.md) · [Agent Tasks](docs/guides/tasks.md) · [Stream Access & Encryption](docs/guides/stream-access.md) · [RELIABILITY.md](RELIABILITY.md) |
 | **AI-Native Design** | [Event-Driven Semantic Cache](docs/design/event-driven-semantic-cache.md) · [Semantic Contract Drift](docs/design/semantic-contract-drift.md) · [Semantic Idempotency](docs/design/semantic-idempotency.md) · [Minimum Sufficient Context](docs/design/minimum-sufficient-context.md) · [Event Storm Prevention](docs/design/event-storm-prevention.md) · [Agentic Commerce Broker](docs/design/agentic-commerce-broker.md) |
-| **Benchmarks & Strategy** | [Phase 1 Benchmarks](docs/benchmarks/phase-1.md) · [Kafka Comparison](docs/benchmarks/kafka-flush.md) · [Latency & Storage](docs/benchmarks/latency.md) · [Reliability Comparison](docs/benchmarks/reliability.md) · [AI Strategy](AI-STRATEGY.md) · [Roadmap](docs/design/01-roadmap.md) · [Changelog](CHANGELOG.md) |
+| **Strategy** | [AI Strategy](AI-STRATEGY.md) · [Roadmap](docs/design/01-roadmap.md) · [Changelog](CHANGELOG.md) |
 
 ---
 

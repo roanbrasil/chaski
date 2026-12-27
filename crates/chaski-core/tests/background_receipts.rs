@@ -187,6 +187,56 @@ async fn synced_events_rebuild_their_receipts() {
     }
 }
 
+/// The log went on for more than one segment after the last receipt reached the disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_are_rebuilt_from_several_segments() {
+    let large = |n: usize| CloudEventEnvelope {
+        payload: vec![b'x'; 1 << 20].into(),
+        ..event(&format!("e{n}"))
+    };
+    for lightweight in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let [live, crashed] = ["live", "crashed"].map(|name| dir.path().join(name));
+        // The lightweight round has its metadata on a volume of its own.
+        let open = |root: &Path| {
+            let metadata = lightweight.then(|| root.join("metadata"));
+            Broker::open_profile(root.join("data"), lightweight, metadata.as_deref()).unwrap()
+        };
+        if lightweight {
+            let volumes = [live.join("data"), live.join("metadata")];
+            for volume in &volumes {
+                std::fs::create_dir_all(volume).unwrap();
+            }
+            chaski_core::volumes::initialize(&volumes[0], &volumes[1]).unwrap();
+        }
+        let broker = open(&live);
+        stream(&broker);
+        broker.publish("", "orders", event("first")).await.unwrap();
+        broker.flush().await.unwrap();
+        copy(&live, &crashed);
+        for n in 0..70 {
+            broker.publish("", "orders", large(n)).await.unwrap();
+        }
+        let streams = crashed.join("data/streams");
+        std::fs::remove_dir_all(&streams).unwrap();
+        copy(&live.join("data/streams"), &streams);
+        drop(broker);
+        let segments = std::fs::read_dir(streams.join("default/orders/p0000")).unwrap();
+        let segments = segments.filter(|f| {
+            let path = f.as_ref().unwrap().path();
+            path.extension().is_some_and(|e| e == "seg")
+        });
+        assert!(segments.count() > 1);
+
+        let broker = open(&crashed);
+        for n in 0..70 {
+            let again = broker.publish("", "orders", large(n)).await.unwrap();
+            assert!(again.deduplicated, "e{n} was stored twice");
+            assert_eq!(again.sequence, n as u64 + 2);
+        }
+    }
+}
+
 #[tokio::test]
 async fn unreadable_stream_refuses_even_known_ids_then_retries_after_repair() {
     let dir = tempfile::tempdir().unwrap();

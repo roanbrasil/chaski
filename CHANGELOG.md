@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
 - ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
+- Avro streams refused JSON events with an integer in any field.
+- Avro streams whose schema references another one refused every event. A referenced type must be the top level of its schema, and registration now says so.
+- The compatibility check of Avro schemas did not look inside referenced schemas, so it accepted incompatible changes there.
+- An event of a few bytes could make the broker take about 500 MB of memory, if its Avro schema had an array of `null` or of records without data. Such schemas are now refused, at registration and at publication.
 - Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
 - Pages of `GET /v1/namespaces/{ns}/streams/{stream}/events` were sorted by event time, so events of one partition could come in another order than in the log. They now follow the log. Partitions are still mixed by time.
 - Publishing no longer waits while a consumer, a pipe or a history request reads events of the same partition from the log.
@@ -217,7 +221,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Semantic Idempotency & Multi-Source Event Deduplication** (`/v1/events/idempotency/*`) distinguishing exact duplicates, same-source semantic duplicates, and independent multi-source corroborations.
   - **Minimum Sufficient Context Selector** (`/v1/context/select`) using cost-aware submodular MMR with early stopping at `1 - epsilon`.
   - **Event Storm Prevention** (`/v1/events/storm/*`) halting indirect multi-agent cycles, hop-depth loops, and fan-out storms (`409 Conflict` + `cycle_path`).
-  - Full Python & TypeScript SDK parity + reproducible Montreal YUL POI benchmark (`examples/research-semantic-cache-invalidation/`, achieving `97.30%` token reduction, `0.00%` stale rate, `0` false invalidations, and `J = 14.19`).
+  - Full Python & TypeScript SDK parity + reproducible Montreal YUL POI benchmark (`examples/research-semantic-cache-invalidation/`).
 
 ### Added (Security Hardening, Storage & Cluster Prep)
 - **Security Hardening & Supply-Chain Controls** (`#218`, `#219`, `#220`, `#221`, `#222`)
