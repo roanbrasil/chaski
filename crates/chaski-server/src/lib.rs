@@ -503,7 +503,8 @@ where
     let gathers =
         Arc::new(GatherCoordinator::new(Arc::clone(&broker)).with_durable(durable("gathers"))?);
     let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)).with_durable(durable("dags"))?);
-    let prompts = Arc::new(PromptRegistry::new(Arc::clone(&broker)));
+    let prompts =
+        Arc::new(PromptRegistry::new(Arc::clone(&broker)).with_durable(durable("prompts"))?);
     let chaskidb = Arc::new(ChaskiDb::open(
         &config.data_dir.join("chaskidb.redb"),
         Some(Arc::clone(&broker)),
@@ -512,7 +513,8 @@ where
     ai_gateway
         .set_revision_source(Arc::new(move |ns| knowledge.cache_revision(ns)))
         .await;
-    let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
+    let reflection =
+        Arc::new(ReflectionGuard::new(Arc::clone(&broker)).with_durable(durable("reflection"))?);
     let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
     let webhooks = Arc::new(
         webhooks_http::OutboundWebhookEngine::new(Arc::clone(&broker), security.egress())

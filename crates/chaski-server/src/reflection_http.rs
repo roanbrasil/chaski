@@ -11,7 +11,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Json, Router};
-use chaski_core::{BrokerError, ReflectionGuard, ReflectionPolicy};
+use chaski_core::{ReflectionGuard, ReflectionPolicy};
+
+use crate::http::HttpError;
 
 #[derive(Clone)]
 struct ReflectionState {
@@ -34,7 +36,7 @@ pub fn build_reflection_router(guard: Arc<ReflectionGuard>) -> Router {
 }
 
 async fn list_policies(State(state): State<ReflectionState>) -> impl IntoResponse {
-    let policies = state.guard.list_policies().await;
+    let policies = state.guard.list_policies();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "policies": policies })),
@@ -44,30 +46,20 @@ async fn list_policies(State(state): State<ReflectionState>) -> impl IntoRespons
 async fn register_policy(
     State(state): State<ReflectionState>,
     Json(policy): Json<ReflectionPolicy>,
-) -> Result<(StatusCode, Json<ReflectionPolicy>), Response> {
-    state
-        .guard
-        .register_policy(policy)
-        .await
-        .map(|p| (StatusCode::CREATED, Json(p)))
-        .map_err(|e| {
-            let status = match e {
-                BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
-        })
+) -> Result<(StatusCode, Json<ReflectionPolicy>), HttpError> {
+    let policy = state.guard.register_policy(policy).await?;
+    Ok((StatusCode::CREATED, Json(policy)))
 }
 
 async fn delete_policy(
     State(state): State<ReflectionState>,
     Path((ns, stream)): Path<(String, String)>,
-) -> impl IntoResponse {
-    let deleted = state.guard.delete_policy(&ns, &stream).await;
+) -> Result<Response, HttpError> {
+    let deleted = state.guard.delete_policy(&ns, &stream).await?;
     let status = if deleted {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     };
-    (status, Json(serde_json::json!({ "deleted": deleted })))
+    Ok((status, Json(serde_json::json!({ "deleted": deleted }))).into_response())
 }
