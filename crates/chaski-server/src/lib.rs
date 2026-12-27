@@ -429,7 +429,7 @@ where
     if let Err(err) = sagas.rebuild_all().await {
         tracing::error!(error = %err, "sagas could not be restored");
     }
-    let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)));
+    let budgets = Arc::new(BudgetGuard::new(Arc::clone(&broker)).with_durable(durable("budgets"))?);
 
     let actions = if let Some(actions) = cluster_actions {
         actions.attach(&broker);

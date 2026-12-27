@@ -133,3 +133,35 @@ async fn budget_guard_prevents_fanout_overrun_and_settles_actual_spend() {
     let _ = tx.send(());
     srv.handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn limits_and_spend_survive_a_restart() {
+    let dir = tempdir().unwrap();
+    let http = reqwest::Client::new();
+    for start in 0..2 {
+        let cfg = ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            grpc_addr: "127.0.0.1:0".parse().unwrap(),
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move { rx.await.unwrap_or(()) };
+        let srv = spawn_server(cfg, stop).await.unwrap();
+        let url = format!("http://{}/admin/v1/budgets", srv.http_addr);
+        let post = |path: &str, body: serde_json::Value| {
+            http.post(format!("{url}{path}")).json(&body).send()
+        };
+        let call = serde_json::json!({ "reservation_id": "r", "estimated_tokens": 60 });
+        if start == 0 {
+            let budget = serde_json::json!({ "budget_id": "b", "max_tokens": 100 });
+            assert_eq!(post("", budget).await.unwrap().status(), 201);
+            assert_eq!(post("/b/reserve", call).await.unwrap().status(), 201);
+            let used = serde_json::json!({ "reservation_id": "r", "actual_tokens": 50 });
+            assert_eq!(post("/b/settle", used).await.unwrap().status(), 200);
+        } else {
+            assert_eq!(post("/b/reserve", call).await.unwrap().status(), 402);
+        }
+        let _ = tx.send(());
+        srv.handle.await.unwrap().unwrap();
+    }
+}

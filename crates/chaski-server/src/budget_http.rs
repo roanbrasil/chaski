@@ -38,7 +38,7 @@ pub fn build_budget_router(guard: Arc<BudgetGuard>) -> Router {
 }
 
 async fn list_budgets(State(state): State<BudgetState>) -> impl IntoResponse {
-    let budgets = state.guard.list_budgets().await;
+    let budgets = state.guard.list_budgets();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "budgets": budgets })),
@@ -48,16 +48,18 @@ async fn list_budgets(State(state): State<BudgetState>) -> impl IntoResponse {
 async fn upsert_budget(
     State(state): State<BudgetState>,
     Json(req): Json<CreateBudgetRequest>,
-) -> (StatusCode, Json<BudgetSnapshot>) {
-    let snap = state.guard.upsert_budget(req).await;
-    (StatusCode::CREATED, Json(snap))
+) -> Result<(StatusCode, Json<BudgetSnapshot>), Response> {
+    let created = state.guard.upsert_budget(req).await;
+    created
+        .map(|snap| (StatusCode::CREATED, Json(snap)))
+        .map_err(agent_err_to_http)
 }
 
 async fn get_budget(
     State(state): State<BudgetState>,
     Path(id): Path<String>,
 ) -> Result<Json<BudgetSnapshot>, Response> {
-    state.guard.get_budget(&id).await.map(Json).ok_or_else(|| {
+    state.guard.get_budget(&id).map(Json).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("budget not found: {id}") })),
@@ -76,7 +78,7 @@ async fn reserve_budget(
         .reserve(&id, req)
         .await
         .map(|r| (StatusCode::CREATED, Json(r)))
-        .map_err(|e| agent_err_to_http(&e))
+        .map_err(agent_err_to_http)
 }
 
 async fn settle_budget(
@@ -89,7 +91,7 @@ async fn settle_budget(
         .settle(&id, req)
         .await
         .map(Json)
-        .map_err(|e| agent_err_to_http(&e))
+        .map_err(agent_err_to_http)
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,11 +109,12 @@ async fn release_budget(
         .release(&id, &body.reservation_id)
         .await
         .map(Json)
-        .map_err(|e| agent_err_to_http(&e))
+        .map_err(agent_err_to_http)
 }
 
-fn agent_err_to_http(e: &AgentError) -> Response {
+fn agent_err_to_http(e: AgentError) -> Response {
     let status = match e {
+        AgentError::Broker(err) => return crate::http::HttpError(err).into_response(),
         AgentError::BudgetNotFound(_) | AgentError::ReservationNotFound(_) => StatusCode::NOT_FOUND,
         AgentError::BudgetExceeded(_) => StatusCode::PAYMENT_REQUIRED,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

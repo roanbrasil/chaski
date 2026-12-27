@@ -393,6 +393,37 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         );
     }
 
+    // One call of an agent is paid, another one is in flight.
+    let budgets = "/admin/v1/budgets";
+    let reserve = "/admin/v1/budgets/team/reserve";
+    let settle = "/admin/v1/budgets/team/settle";
+    let slow = json!({ "reservation_id": "slow", "estimated_tokens": 30, "ttl_ms": hour });
+    for (path, body, expected) in [
+        (
+            budgets,
+            json!({ "budget_id": "team", "max_tokens": 100 }),
+            201,
+        ),
+        (
+            reserve,
+            json!({ "reservation_id": "paid", "estimated_tokens": 60 }),
+            201,
+        ),
+        (
+            settle,
+            json!({ "reservation_id": "paid", "actual_tokens": 50 }),
+            200,
+        ),
+        (reserve, slow.clone(), 201),
+    ] {
+        let done = change(&http, &servers, None, Method::POST, path, &body).await;
+        assert_eq!(done.0, expected, "{path}: {}", done.1);
+    }
+    let at = leader(&servers).await;
+    let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
+    let refused = http.post(format!("http://{other}{reserve}")).json(&slow);
+    assert_eq!(refused.send().await.unwrap().status(), 503);
+
     // A budget is counted in one place.
     let at = leader(&servers).await;
     let other = servers[(at + 1) % 3].as_ref().unwrap().http_addr;
@@ -423,6 +454,16 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
             && body["keys"][0]["reserved_cost_usd_micros"] == 0
     })
     .await;
+    agree(&http, &servers, "/admin/v1/budgets/team", |body| {
+        body["spent_tokens"] == 50 && body["reserved_tokens"] == 30
+    })
+    .await;
+    let more = json!({ "reservation_id": "more", "estimated_tokens": 21 });
+    let refused = change(&http, &servers, None, Method::POST, reserve, &more).await;
+    assert_eq!(refused.0, 402, "{}", refused.1);
+    let used = json!({ "reservation_id": "slow", "actual_tokens": 40 });
+    let settled = change(&http, &servers, None, Method::POST, settle, &used).await;
+    assert_eq!(settled.1["available_tokens"], 10, "{}", settled.1);
     agree(&http, &servers, "/admin/v1/ai/pricing", |body| {
         body["m"]["input_per_1m_usd_micros"] == 7
     })
