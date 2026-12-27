@@ -17,6 +17,8 @@ use chaski_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::http::HttpError;
+
 #[derive(Clone)]
 struct EipState {
     wiretaps: Arc<WireTapEngine>,
@@ -54,7 +56,7 @@ pub fn build_eip_router(
 }
 
 async fn list_wiretaps(State(state): State<EipState>) -> Json<Value> {
-    let rules = state.wiretaps.list().await;
+    let rules = state.wiretaps.list();
     Json(json!({ "wiretaps": rules }))
 }
 
@@ -72,24 +74,24 @@ async fn create_wiretap(
                 Json(serde_json::to_value(r).unwrap_or_default()),
             )
         })
-        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        .map_err(|err| HttpError(err).into_response())
 }
 
 async fn delete_wiretap(
     State(state): State<EipState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let deleted = state.wiretaps.delete(&id).await;
+) -> Result<(StatusCode, Json<Value>), HttpError> {
+    let deleted = state.wiretaps.delete(&id).await.map_err(HttpError)?;
     let status = if deleted {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     };
-    (status, Json(json!({ "deleted": deleted })))
+    Ok((status, Json(json!({ "deleted": deleted }))))
 }
 
 async fn list_splitters(State(state): State<EipState>) -> Json<Value> {
-    let rules = state.splitters.list().await;
+    let rules = state.splitters.list();
     Json(json!({ "splitters": rules }))
 }
 
@@ -107,20 +109,20 @@ async fn create_splitter(
                 Json(serde_json::to_value(r).unwrap_or_default()),
             )
         })
-        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response())
+        .map_err(|err| HttpError(err).into_response())
 }
 
 async fn delete_splitter(
     State(state): State<EipState>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    let deleted = state.splitters.delete(&id).await;
+) -> Result<(StatusCode, Json<Value>), HttpError> {
+    let deleted = state.splitters.delete(&id).await.map_err(HttpError)?;
     let status = if deleted {
         StatusCode::OK
     } else {
         StatusCode::NOT_FOUND
     };
-    (status, Json(json!({ "deleted": deleted })))
+    Ok((status, Json(json!({ "deleted": deleted }))))
 }
 
 async fn priority_enqueue(

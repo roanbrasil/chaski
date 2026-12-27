@@ -263,7 +263,7 @@ async fn an_event_that_the_target_refuses_goes_to_the_dead_letters() {
     wait_for_position(&broker, "in", "pipe:p").await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let rule = &engine.list(None)[0];
-    assert_eq!((rule.forwarded_count, rule.rejected_count), (1, 1));
+    assert_eq!((rule.forwarded_count, rule.progress.rejected_count), (1, 1));
 }
 
 /// A rule of an earlier version does not repeat the events that it forwarded then.
@@ -363,7 +363,7 @@ async fn a_damaged_partition_does_not_stop_the_others() {
     wait_for(&broker, "out", good).await;
     for _ in 0..500 {
         // It is noted at the end of the pass.
-        if engine.list(None)[0].last_error.is_some() {
+        if engine.list(None)[0].progress.last_error.is_some() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -398,10 +398,10 @@ async fn events_missing_in_the_middle_are_counted() {
     wait_for(&broker, "out", 8).await;
     wait_for_position(&broker, "in", "pipe:p").await;
     for _ in 0..500 {
-        if engine.list(None)[0].missed_count == 2 {
+        if engine.list(None)[0].progress.missed_count == 2 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("counted {}", engine.list(None)[0].missed_count);
+    panic!("counted {}", engine.list(None)[0].progress.missed_count);
 }
