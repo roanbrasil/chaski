@@ -21,8 +21,8 @@ pub mod impact;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use chaski_agents::{DEFAULT_VECTOR_DIM, hash_embed};
@@ -33,7 +33,6 @@ use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::RwLock;
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -534,10 +533,50 @@ struct DbMem {
 /// Embedded Hybrid Vector (HNSW) + BM25 + Bi-Temporal Knowledge Graph database persisted on `redb`.
 pub struct ChaskiDb {
     db: Database,
+    /// Held from the first look at the graph until disk and memory both have the change. Without
+    /// it, two writers of one record could end in a different order on disk and in memory.
+    writes: Mutex<()>,
     boot: Uuid,
     broker: Option<Arc<Broker>>,
     mem: RwLock<DbMem>,
     telemetry: DbTelemetry,
+}
+
+/// A record to store, or to remove if there is no value.
+struct Write {
+    table: TableDefinition<'static, &'static str, &'static [u8]>,
+    key: String,
+    value: Option<Vec<u8>>,
+}
+
+impl Write {
+    fn node(node: &GraphNode) -> DbResult<Self> {
+        Ok(Self {
+            table: NODES_TABLE,
+            key: storage_key(&node.namespace, &node.id),
+            value: Some(serde_json::to_vec(node)?),
+        })
+    }
+
+    fn edge(edge: &GraphEdge) -> DbResult<Self> {
+        Ok(Self {
+            table: EDGES_TABLE,
+            key: storage_key(&edge.namespace, &edge.id),
+            value: Some(serde_json::to_vec(edge)?),
+        })
+    }
+
+    fn delete(
+        table: TableDefinition<'static, &'static str, &'static [u8]>,
+        ns: &str,
+        id: &str,
+    ) -> Self {
+        Self {
+            table,
+            key: storage_key(ns, id),
+            value: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for ChaskiDb {
@@ -548,6 +587,9 @@ impl std::fmt::Debug for ChaskiDb {
     }
 }
 
+// The methods stay `async` for their callers. No lock is held across an `await`, so a caller that
+// leaves cannot separate a change on disk from the one in memory.
+#[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
 impl ChaskiDb {
     /// Opens (or creates) a durable [`ChaskiDb`] backed by `redb` at `path` and rebuilds
     /// the in-memory HNSW vector indices and graph structures.
@@ -645,6 +687,7 @@ impl ChaskiDb {
 
         Ok(Self {
             db,
+            writes: Mutex::new(()),
             boot: Uuid::now_v7(),
             broker,
             mem: RwLock::new(mem),
@@ -661,7 +704,7 @@ impl ChaskiDb {
     /// Returns [`DbError::Storage`] or [`DbError::Serialization`] if persistence fails.
     pub async fn checkpoint_hnsw(&self) -> DbResult<usize> {
         let snapshots: Vec<(String, Vec<u8>, usize)> = {
-            let mem = self.mem.read().await;
+            let mem = self.mem();
             let mut out = Vec::with_capacity(mem.hnsw_by_ns.len());
             for (ns, index) in &mem.hnsw_by_ns {
                 let bytes = serde_json::to_vec(index)?;
@@ -736,12 +779,10 @@ impl ChaskiDb {
             updated_at_ns: now,
         };
 
-        let key = storage_key(&ns, &id);
-        let bytes = serde_json::to_vec(&node)?;
-        self.persist_kv(NODES_TABLE, &key, &bytes)?;
-
         {
-            let mut guard = self.mem.write().await;
+            let _writing = self.start_write();
+            self.commit(&[Write::node(&node)?])?;
+            let mut guard = self.mem_mut();
             guard
                 .hnsw_by_ns
                 .entry(ns.clone())
@@ -766,21 +807,14 @@ impl ChaskiDb {
     /// Retrieves a [`GraphNode`] by `(namespace, id)`.
     pub async fn get_node(&self, namespace: &str, id: &str) -> Option<GraphNode> {
         let ns = normalize_namespace(namespace);
-        self.mem
-            .read()
-            .await
-            .nodes
-            .get(&(ns, id.to_owned()))
-            .cloned()
+        self.mem().nodes.get(&(ns, id.to_owned())).cloned()
     }
 
     /// Lists nodes in `namespace`, optionally filtered by `kind`.
     pub async fn list_nodes(&self, namespace: &str, kind: Option<&str>) -> Vec<GraphNode> {
         let ns = normalize_namespace(namespace);
         let mut out: Vec<GraphNode> = self
-            .mem
-            .read()
-            .await
+            .mem()
             .nodes
             .values()
             .filter(|n| n.namespace == ns && kind.is_none_or(|k| n.kind == k))
@@ -796,32 +830,37 @@ impl ChaskiDb {
     /// Returns [`DbError::Storage`] on persistence failure.
     pub async fn delete_node(&self, namespace: &str, id: &str) -> DbResult<bool> {
         let ns = normalize_namespace(namespace);
-        let (existed, removed_edges) = {
-            let mut guard = self.mem.write().await;
-            let existed = guard.nodes.remove(&(ns.clone(), id.to_owned())).is_some();
-            if existed && let Some(hnsw) = guard.hnsw_by_ns.get_mut(&ns) {
-                hnsw.remove(id);
-            }
-            let edge_ids: Vec<String> = guard
-                .edges
-                .values()
-                .filter(|e| e.namespace == ns && (e.from_id == id || e.to_id == id))
-                .map(|e| e.id.clone())
-                .collect();
-            for eid in &edge_ids {
-                guard.edges.remove(&(ns.clone(), eid.clone()));
-            }
+        let existed = {
+            let _writing = self.start_write();
+            let (existed, edge_ids) = {
+                let guard = self.mem();
+                let edges = guard
+                    .edges
+                    .values()
+                    .filter(|e| e.namespace == ns && (e.from_id == id || e.to_id == id));
+                (
+                    guard.nodes.contains_key(&(ns.clone(), id.to_owned())),
+                    edges.map(|e| e.id.clone()).collect::<Vec<_>>(),
+                )
+            };
             if existed || !edge_ids.is_empty() {
+                let mut changes = vec![Write::delete(NODES_TABLE, &ns, id)];
+                changes.extend(edge_ids.iter().map(|e| Write::delete(EDGES_TABLE, &ns, e)));
+                self.commit(&changes)?;
+                let mut guard = self.mem_mut();
+                guard.nodes.remove(&(ns.clone(), id.to_owned()));
+                if let Some(hnsw) = guard.hnsw_by_ns.get_mut(&ns) {
+                    hnsw.remove(id);
+                }
+                for edge in edge_ids {
+                    guard.edges.remove(&(ns.clone(), edge));
+                }
                 guard.versions.insert(ns.clone(), Uuid::now_v7());
             }
-            (existed, edge_ids)
+            existed
         };
 
         if existed {
-            self.delete_kv(NODES_TABLE, &storage_key(&ns, id))?;
-            for eid in removed_edges {
-                self.delete_kv(EDGES_TABLE, &storage_key(&ns, &eid))?;
-            }
             self.emit_audit(&ns, id, "chaskidb.node.deleted", "", json!({ "id": id }))
                 .await;
         }
@@ -833,6 +872,18 @@ impl ChaskiDb {
     /// # Errors
     /// Returns [`DbError::NotFound`] if either endpoint node does not exist, or [`DbError::InvalidArgument`] if invalid.
     pub async fn upsert_edge(&self, req: UpsertEdgeRequest) -> DbResult<GraphEdge> {
+        let edge = {
+            let _writing = self.start_write();
+            let edge = self.new_edge(req)?;
+            self.store_edges(std::slice::from_ref(&edge))?;
+            edge
+        };
+        self.audit_edge(&edge).await;
+        Ok(edge)
+    }
+
+    /// Checks a new edge. The caller holds the write lock, so its nodes cannot disappear.
+    fn new_edge(&self, req: UpsertEdgeRequest) -> DbResult<GraphEdge> {
         if req.relation.trim().is_empty() {
             return Err(DbError::InvalidArgument(
                 "edge relation must not be empty".to_owned(),
@@ -841,7 +892,7 @@ impl ChaskiDb {
 
         let ns = normalize_namespace(&req.namespace);
         {
-            let guard = self.mem.read().await;
+            let guard = self.mem();
             if !guard.nodes.contains_key(&(ns.clone(), req.from_id.clone())) {
                 return Err(DbError::NotFound(format!(
                     "source node '{}' not found in namespace '{ns}'",
@@ -862,9 +913,9 @@ impl ChaskiDb {
             req.id.trim().to_owned()
         };
         let now = now_ns();
-        let edge = GraphEdge {
-            id: id.clone(),
-            namespace: ns.clone(),
+        Ok(GraphEdge {
+            id,
+            namespace: ns,
             from_id: req.from_id,
             to_id: req.to_id,
             relation: req.relation.trim().to_owned(),
@@ -874,31 +925,41 @@ impl ChaskiDb {
             valid_to_ns: req.valid_to_ns,
             ingested_at_ns: now,
             updated_at_ns: now,
-        };
+        })
+    }
 
-        let bytes = serde_json::to_vec(&edge)?;
-        self.persist_kv(EDGES_TABLE, &storage_key(&ns, &id), &bytes)?;
-        {
-            let mut guard = self.mem.write().await;
-            guard.edges.insert((ns.clone(), id.clone()), edge.clone());
+    /// Stores edges in one transaction. The caller holds the write lock.
+    fn store_edges(&self, edges: &[GraphEdge]) -> DbResult<()> {
+        let changes = edges
+            .iter()
+            .map(Write::edge)
+            .collect::<DbResult<Vec<_>>>()?;
+        self.commit(&changes)?;
+        let mut guard = self.mem_mut();
+        for edge in edges {
+            let ns = &edge.namespace;
+            guard
+                .edges
+                .insert((ns.clone(), edge.id.clone()), edge.clone());
             guard.versions.insert(ns.clone(), Uuid::now_v7());
         }
+        Ok(())
+    }
 
+    async fn audit_edge(&self, edge: &GraphEdge) {
         self.emit_audit(
-            &ns,
-            &id,
+            &edge.namespace,
+            &edge.id,
             "chaskidb.edge.upserted",
             "",
             json!({
-                "id": id,
+                "id": edge.id,
                 "from_id": edge.from_id,
                 "to_id": edge.to_id,
                 "relation": edge.relation,
             }),
         )
         .await;
-
-        Ok(edge)
     }
 
     /// Bi-temporal fact superseding (Zep/Graphiti style): invalidates `old_edge_id` by setting
@@ -917,26 +978,6 @@ impl ChaskiDb {
         let now = now_ns();
         let cutoff = replacement.valid_from_ns.unwrap_or(now);
 
-        let superseded_edge = {
-            let mut guard = self.mem.write().await;
-            let edge = guard
-                .edges
-                .get_mut(&(ns.clone(), old_edge_id.to_owned()))
-                .ok_or_else(|| {
-                    DbError::NotFound(format!(
-                        "edge '{old_edge_id}' not found in namespace '{ns}'"
-                    ))
-                })?;
-            edge.valid_to_ns = Some(cutoff);
-            edge.updated_at_ns = now;
-            let changed = edge.clone();
-            guard.versions.insert(ns.clone(), Uuid::now_v7());
-            changed
-        };
-
-        let old_bytes = serde_json::to_vec(&superseded_edge)?;
-        self.persist_kv(EDGES_TABLE, &storage_key(&ns, old_edge_id), &old_bytes)?;
-
         replacement.namespace = ns.clone();
         replacement.valid_from_ns = Some(cutoff);
         if let Value::Object(ref mut map) = replacement.properties {
@@ -947,7 +988,26 @@ impl ChaskiDb {
         } else {
             replacement.properties = json!({ "supersedes_edge_id": old_edge_id });
         }
-        let new_edge = self.upsert_edge(replacement).await?;
+
+        let (superseded_edge, new_edge) = {
+            let _writing = self.start_write();
+            let old = self
+                .mem()
+                .edges
+                .get(&(ns.clone(), old_edge_id.to_owned()))
+                .cloned();
+            let mut old = old.ok_or_else(|| {
+                DbError::NotFound(format!(
+                    "edge '{old_edge_id}' not found in namespace '{ns}'"
+                ))
+            })?;
+            old.valid_to_ns = Some(cutoff);
+            old.updated_at_ns = now;
+            let edges = [old, self.new_edge(replacement)?];
+            self.store_edges(&edges)?;
+            edges.into()
+        };
+        self.audit_edge(&new_edge).await;
         self.telemetry
             .facts_superseded
             .fetch_add(1, Ordering::Relaxed);
@@ -990,53 +1050,50 @@ impl ChaskiDb {
         let ns = normalize_namespace(namespace);
         let now = now_ns();
 
+        let _writing = self.start_write();
         let rewired_edges: Vec<GraphEdge> = {
-            let mut guard = self.mem.write().await;
-            if !guard
-                .nodes
-                .contains_key(&(ns.clone(), source_id.to_owned()))
-            {
-                return Err(DbError::NotFound(format!("source node '{source_id}'")));
+            let guard = self.mem();
+            for (role, id) in [("source", source_id), ("target", target_id)] {
+                if !guard.nodes.contains_key(&(ns.clone(), id.to_owned())) {
+                    return Err(DbError::NotFound(format!("{role} node '{id}'")));
+                }
             }
-            if !guard
-                .nodes
-                .contains_key(&(ns.clone(), target_id.to_owned()))
-            {
-                return Err(DbError::NotFound(format!("target node '{target_id}'")));
-            }
-
-            let mut updated = Vec::new();
-            for edge in guard.edges.values_mut() {
-                if edge.namespace != ns {
-                    continue;
-                }
-                let mut touched = false;
-                if edge.from_id == source_id {
-                    target_id.clone_into(&mut edge.from_id);
-                    touched = true;
-                }
-                if edge.to_id == source_id {
-                    target_id.clone_into(&mut edge.to_id);
-                    touched = true;
-                }
-                if touched {
+            let touched = guard
+                .edges
+                .values()
+                .filter(|e| e.namespace == ns && (e.from_id == source_id || e.to_id == source_id));
+            touched
+                .cloned()
+                .map(|mut edge| {
+                    for end in [&mut edge.from_id, &mut edge.to_id] {
+                        if end == source_id {
+                            target_id.clone_into(end);
+                        }
+                    }
                     edge.updated_at_ns = now;
-                    updated.push(edge.clone());
-                }
+                    edge
+                })
+                .collect()
+        };
+        let mut changes = rewired_edges
+            .iter()
+            .map(Write::edge)
+            .collect::<DbResult<Vec<_>>>()?;
+        changes.push(Write::delete(NODES_TABLE, &ns, source_id));
+        self.commit(&changes)?;
+        {
+            let mut guard = self.mem_mut();
+            for edge in &rewired_edges {
+                guard
+                    .edges
+                    .insert((ns.clone(), edge.id.clone()), edge.clone());
             }
             guard.nodes.remove(&(ns.clone(), source_id.to_owned()));
             if let Some(hnsw) = guard.hnsw_by_ns.get_mut(&ns) {
                 hnsw.remove(source_id);
             }
             guard.versions.insert(ns.clone(), Uuid::now_v7());
-            updated
-        };
-
-        for edge in &rewired_edges {
-            let bytes = serde_json::to_vec(edge)?;
-            self.persist_kv(EDGES_TABLE, &storage_key(&ns, &edge.id), &bytes)?;
         }
-        self.delete_kv(NODES_TABLE, &storage_key(&ns, source_id))?;
 
         Ok(MergeNodesResult {
             target_id: target_id.to_owned(),
@@ -1169,7 +1226,7 @@ impl ChaskiDb {
         let query_terms = tokenize(&req.query);
 
         let (candidates, hnsw_rank_map): (Vec<GraphNode>, HashMap<String, (usize, f32)>) = {
-            let guard = self.mem.read().await;
+            let guard = self.mem();
             let cands: Vec<GraphNode> = guard
                 .nodes
                 .values()
@@ -1295,7 +1352,7 @@ impl ChaskiDb {
         let max_nodes = req.max_nodes.clamp(1, 500);
         let rel_filter: HashSet<&str> = req.relations.iter().map(String::as_str).collect();
 
-        let guard = self.mem.read().await;
+        let guard = self.mem();
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
         let mut nodes_out: Vec<GraphNode> = Vec::new();
@@ -1382,7 +1439,7 @@ impl ChaskiDb {
     ) -> Option<Vec<String>> {
         let ns = normalize_namespace(namespace);
         let at_ns = at_time_ns.unwrap_or_else(now_ns);
-        let guard = self.mem.read().await;
+        let guard = self.mem();
 
         if !guard
             .nodes
@@ -1451,7 +1508,7 @@ impl ChaskiDb {
     ) -> Vec<GraphCommunity> {
         let ns = normalize_namespace(namespace);
         let at_ns = at_time_ns.unwrap_or_else(now_ns);
-        let guard = self.mem.read().await;
+        let guard = self.mem();
         let mut adj: HashMap<String, Vec<(String, f32)>> = HashMap::new();
         for node in guard.nodes.values() {
             if node.namespace == ns && node.is_valid_at(at_ns) {
@@ -1628,7 +1685,7 @@ impl ChaskiDb {
         let filter_ns = namespace
             .filter(|s| !s.trim().is_empty())
             .map(normalize_namespace);
-        let guard = self.mem.read().await;
+        let guard = self.mem();
         let mut out = String::new();
         for node in guard.nodes.values() {
             if filter_ns.as_ref().is_none_or(|ns| &node.namespace == ns)
@@ -1686,16 +1743,14 @@ impl ChaskiDb {
         let nodes_restored = nodes_to_load.len();
         let edges_restored = edges_to_load.len();
 
-        for node in &nodes_to_load {
-            let bytes = serde_json::to_vec(node)?;
-            self.persist_kv(NODES_TABLE, &storage_key(&node.namespace, &node.id), &bytes)?;
-        }
-        for edge in &edges_to_load {
-            let bytes = serde_json::to_vec(edge)?;
-            self.persist_kv(EDGES_TABLE, &storage_key(&edge.namespace, &edge.id), &bytes)?;
-        }
+        let nodes = nodes_to_load.iter().map(Write::node);
+        let changes = nodes
+            .chain(edges_to_load.iter().map(Write::edge))
+            .collect::<DbResult<Vec<_>>>()?;
+        let _writing = self.start_write();
+        self.commit(&changes)?;
 
-        let mut guard = self.mem.write().await;
+        let mut guard = self.mem_mut();
         for node in nodes_to_load {
             guard
                 .versions
@@ -1726,7 +1781,7 @@ impl ChaskiDb {
 
     /// Returns global [`ChaskiDbStats`] and runtime observability counters.
     pub async fn stats(&self) -> ChaskiDbStats {
-        let guard = self.mem.read().await;
+        let guard = self.mem();
         let mut ns_set: HashSet<String> =
             guard.nodes.values().map(|n| n.namespace.clone()).collect();
         for e in guard.edges.values() {
@@ -1871,41 +1926,37 @@ impl ChaskiDb {
             .map_or(0, |v| v.value()))
     }
 
-    fn persist_kv(
-        &self,
-        table: TableDefinition<'_, &str, &[u8]>,
-        key: &str,
-        value: &[u8],
-    ) -> DbResult<()> {
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(|e| DbError::Storage(e.to_string()))?;
-        {
-            let mut tbl = txn
-                .open_table(table)
-                .map_err(|e| DbError::Storage(e.to_string()))?;
-            tbl.insert(key, value)
-                .map_err(|e| DbError::Storage(e.to_string()))?;
-        }
-        advance_revision(&txn, key)?;
-        txn.commit().map_err(|e| DbError::Storage(e.to_string()))
+    fn start_write(&self) -> MutexGuard<'_, ()> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn delete_kv(&self, table: TableDefinition<'_, &str, &[u8]>, key: &str) -> DbResult<()> {
+    fn mem(&self) -> RwLockReadGuard<'_, DbMem> {
+        self.mem.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn mem_mut(&self) -> RwLockWriteGuard<'_, DbMem> {
+        self.mem.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stores all changes or none. The caller holds the write lock and updates the memory after.
+    fn commit(&self, changes: &[Write]) -> DbResult<()> {
         let txn = self
             .db
             .begin_write()
             .map_err(|e| DbError::Storage(e.to_string()))?;
-        {
-            let mut tbl = txn
-                .open_table(table)
+        for change in changes {
+            {
+                let mut table = txn
+                    .open_table(change.table)
+                    .map_err(|e| DbError::Storage(e.to_string()))?;
+                match &change.value {
+                    Some(value) => table.insert(change.key.as_str(), value.as_slice()),
+                    None => table.remove(change.key.as_str()),
+                }
                 .map_err(|e| DbError::Storage(e.to_string()))?;
-            let _ = tbl
-                .remove(key)
-                .map_err(|e| DbError::Storage(e.to_string()))?;
+            }
+            advance_revision(&txn, &change.key)?;
         }
-        advance_revision(&txn, key)?;
         txn.commit().map_err(|e| DbError::Storage(e.to_string()))
     }
 
