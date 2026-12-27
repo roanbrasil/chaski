@@ -165,6 +165,9 @@ async fn a_snapshot_taken_under_load_is_one_position_and_restarts_a_whole_cluste
     assert!(restored[2].node.start_election().await);
     let leader = &restored[2].broker;
     let mut in_flight = leader.list_group_in_flight("default", "jobs", "w").unwrap();
+    // The subscription may reserve one more event before it notices that its consumer left. Such
+    // an event was not handed over, has no deadline, and goes to the next consumer.
+    in_flight.retain(|lease| lease.visible_at_ns != 0);
     in_flight.sort_by(|a, b| a.delivery_id.cmp(&b.delivery_id));
     leased.sort_by(|a, b| a.delivery_id.cmp(&b.delivery_id));
     assert_eq!(
