@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-27 (Pre-GA)
+
+### Security
+- An event of a few bytes could make the broker take a large amount of memory, if its Avro schema had an array of `null` or of records without data. Such schemas are now refused, at registration and at publication. **Streams that already use one refuse their events until the schema changes.**
+
+### Fixed
+- ChaskiDB: when several clients wrote or deleted the same record at once, readers could see one version and the restart brought back another. Disk and memory now change in the same order.
+- ChaskiDB: merging two nodes, deleting a node with its edges, replacing an edge and restoring a snapshot are stored completely or not at all. Replacing an edge with an invalid one no longer ends the old edge.
+- Avro streams refused JSON events with an integer in any field.
+- Avro streams whose schema references another one refused every event. A referenced type must be the top level of its schema, and registration now says so.
+- The compatibility check of Avro schemas did not look inside referenced schemas, so it accepted incompatible changes there.
+
 ## [0.10.4] - 2026-12-26 (Pre-GA)
 
 ### Fixed
