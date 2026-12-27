@@ -514,9 +514,10 @@ where
     let reflection = Arc::new(ReflectionGuard::new(Arc::clone(&broker)));
     let inbox = Arc::new(DurableInbox::open(&config.data_dir.join("inbox.redb"))?);
     let webhooks = Arc::new(
-        webhooks_http::OutboundWebhookEngine::with_egress(security.egress())
+        webhooks_http::OutboundWebhookEngine::new(Arc::clone(&broker), security.egress())
             .with_durable(durable("webhooks"))?,
     );
+    webhooks.start();
     let ingest = ingest_http::build_ingest_router(
         Arc::clone(&broker),
         Arc::clone(&security),
@@ -595,7 +596,6 @@ where
             Arc::clone(&sec_for_task),
             Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
-            Arc::clone(&webhooks),
             Arc::clone(&wiretaps),
             Arc::clone(&splitters),
         )

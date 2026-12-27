@@ -689,6 +689,7 @@ export interface OutboundWebhookRule {
   timeout_ms: number;
   delivered_count: number;
   failed_count: number;
+  missed_count: number;
   last_status?: number;
   last_error?: string;
 }

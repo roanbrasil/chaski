@@ -30,7 +30,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::boundary::{Caller, auth_error_response};
 type RequestCaller = Option<axum::Extension<Caller>>;
-use crate::webhooks_http::OutboundWebhookEngine;
 
 #[derive(Clone)]
 struct AppState {
@@ -45,7 +44,6 @@ struct AppState {
 struct Extensions {
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
-    webhooks: Arc<OutboundWebhookEngine>,
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
 }
@@ -58,7 +56,6 @@ pub fn build_router(
     security: Arc<SecurityManager>,
     windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
-    webhooks: Arc<OutboundWebhookEngine>,
     wiretaps: Arc<WireTapEngine>,
     splitters: Arc<MessageSplitterEngine>,
 ) -> Router {
@@ -69,7 +66,6 @@ pub fn build_router(
         extensions: Some(Extensions {
             windows,
             reflection,
-            webhooks,
             wiretaps,
             splitters,
         }),
@@ -613,7 +609,6 @@ async fn publish_event(
         let mut routed_env = env;
         routed_env.id.clone_from(&out.message_id);
         let _ = ext.windows.ingest_event(&ns, &stream, &routed_env).await;
-        ext.webhooks.dispatch_event(&ns, &stream, &routed_env).await;
         ext.wiretaps.tap_event(&ns, &stream, &routed_env).await;
         ext.splitters.split_event(&ns, &stream, &routed_env).await;
     }
@@ -921,6 +916,7 @@ impl IntoResponse for HttpError {
             | BrokerError::Log(
                 chaski_log::LogError::NotLeader { .. } | chaski_log::LogError::NoQuorum { .. },
             ) => StatusCode::SERVICE_UNAVAILABLE,
+            BrokerError::Delivery(_) => StatusCode::BAD_GATEWAY,
             BrokerError::Log(_) | BrokerError::Decode(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
