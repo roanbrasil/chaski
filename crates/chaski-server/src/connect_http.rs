@@ -740,8 +740,12 @@ impl Worker for Running {
         if self.holds() { 256 } else { 16 }
     }
 
-    async fn work(&self, events: Vec<CloudEventEnvelope>) -> Result<(), (usize, Failure)> {
-        for (at, event) in events.iter().enumerate() {
+    async fn work(
+        &self,
+        _partition: u32,
+        events: Vec<(u64, CloudEventEnvelope)>,
+    ) -> Result<(), (usize, Failure)> {
+        for (at, (_, event)) in events.iter().enumerate() {
             self.work_on(event).await.map_err(|failure| (at, failure))?;
         }
         Ok(())

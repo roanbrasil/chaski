@@ -380,7 +380,11 @@ impl Worker for Deliveries {
         AT_ONCE
     }
 
-    async fn work(&self, events: Vec<CloudEventEnvelope>) -> Result<(), (usize, Failure)> {
+    async fn work(
+        &self,
+        _partition: u32,
+        events: Vec<(u64, CloudEventEnvelope)>,
+    ) -> Result<(), (usize, Failure)> {
         let Some(webhook) = self.webhook.get() else {
             return Ok(());
         };
@@ -390,7 +394,7 @@ impl Worker for Deliveries {
         {
             let progress = self.engine.progress();
             let ahead = progress.get(&self.id).map(|p| &p.ahead);
-            for (place, event) in events.iter().enumerate() {
+            for (place, (_, event)) in events.iter().enumerate() {
                 if matches_event_type(rule.event_type_filter.as_deref(), &event.event_type)
                     && !ahead.is_some_and(|ahead| ahead.contains(&event.id))
                 {
@@ -440,16 +444,16 @@ impl Worker for Deliveries {
         let mut progress = self.engine.progress();
         let progress = progress.entry(self.id.clone()).or_default();
         for place in &delivered {
-            progress.refused.remove(&events[*place].id);
+            progress.refused.remove(&events[*place].1.id);
             if *place > end {
-                progress.ahead.insert(events[*place].id.clone());
+                progress.ahead.insert(events[*place].1.id.clone());
             }
         }
         for event in &events[..end] {
-            progress.ahead.remove(&event.id);
+            progress.ahead.remove(&event.1.id);
         }
         if let Some((place, Failure::Never(_))) = &failed {
-            progress.refused.remove(&events[*place].id);
+            progress.refused.remove(&events[*place].1.id);
         }
         if !delivered.is_empty() {
             self.engine.rules.note(&self.id, |stored| {

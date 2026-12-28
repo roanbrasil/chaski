@@ -235,13 +235,17 @@ impl<R: Rule> Worker for Forwarder<R> {
         Ok(Some(source))
     }
 
-    async fn work(&self, events: Vec<CloudEventEnvelope>) -> Result<(), (usize, Failure)> {
+    async fn work(
+        &self,
+        _partition: u32,
+        events: Vec<(u64, CloudEventEnvelope)>,
+    ) -> Result<(), (usize, Failure)> {
         let Some(rule) = self.rule.get() else {
             return Ok(());
         };
         // The place of the event that each result belongs to.
         let (mut places, mut results) = (Vec::new(), Vec::new());
-        for (place, event) in events.into_iter().enumerate() {
+        for (place, (_, event)) in events.into_iter().enumerate() {
             for result in rule.results(event) {
                 places.push(place);
                 results.push(result);

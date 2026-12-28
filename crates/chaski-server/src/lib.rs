@@ -504,7 +504,10 @@ where
         }
     };
 
-    let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
+    let windows = Arc::new(
+        CoalescingWindowEngine::new(Arc::clone(&broker)).with_durable(durable("windows"))?,
+    );
+    windows.start();
     let gathers =
         Arc::new(GatherCoordinator::new(Arc::clone(&broker)).with_durable(durable("gathers"))?);
     let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)).with_durable(durable("dags"))?);
@@ -607,7 +610,6 @@ where
             Arc::clone(&broker_for_task),
             Arc::clone(&schema_for_task),
             Arc::clone(&sec_for_task),
-            Arc::clone(&windows_for_task),
             Arc::clone(&reflection_for_task),
         )
         .merge(webhooks_http::build_webhooks_router(webhooks))

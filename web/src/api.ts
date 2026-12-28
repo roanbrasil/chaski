@@ -758,12 +758,12 @@ export interface CoalescingWindowRule {
   namespace: string;
   source_stream: string;
   target_stream: string;
-  max_events: number;
-  max_wait_ms: number;
+  max_items: number;
+  window_ms: number;
   debounce_ms: number;
   event_type_filter?: string;
-  flushed_batches: number;
-  coalesced_events: number;
+  flushed_batches_count: number;
+  accepted_count: number;
 }
 
 export interface GatherBarrier {
