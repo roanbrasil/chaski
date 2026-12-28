@@ -43,6 +43,44 @@ async fn concurrent_dispatch_and_ack_preserve_one_cursor_on_restart() {
     assert_eq!(db.list_in_flight(&stream, "workers").unwrap().len(), 0);
 }
 
+#[test]
+fn a_group_reads_only_its_own_leases_and_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = MetaStore::open(&dir.path().join("meta.redb")).unwrap();
+    let stream = StreamId::new("default", "queue");
+    let lease = |id: &str| InFlightRecord {
+        delivery_id: id.into(),
+        partition: 0,
+        sequence: 1,
+        consumer_id: "worker".into(),
+        attempt: 1,
+        visible_at_ns: 1000,
+    };
+    let groups = ["a", "a-b", "a/b", "ab", "b"];
+    let streams = ["queu", "queue", "queue-2", "queue2"];
+    for (n, name) in streams.iter().enumerate() {
+        let stream = StreamId::new("default", *name);
+        for (g, group) in groups.iter().enumerate() {
+            db.put_in_flight(&stream, group, &lease(&format!("{name}-{g}")))
+                .unwrap();
+            db.set_cursor(&stream, group, 0, (n * 10 + g) as u64)
+                .unwrap();
+        }
+    }
+    for (g, group) in groups.iter().enumerate() {
+        assert_eq!(
+            db.list_in_flight(&stream, group).unwrap(),
+            [lease(&format!("queue-{g}"))]
+        );
+    }
+    let cursors = db.list_consumer_group_cursors(&stream).unwrap();
+    let cursors: Vec<_> = cursors.iter().map(|(g, c)| (g.as_str(), c[&0])).collect();
+    assert_eq!(
+        cursors,
+        [("a", 10), ("a-b", 11), ("a/b", 12), ("ab", 13), ("b", 14)]
+    );
+}
+
 #[tokio::test]
 async fn ack_receipt_is_atomic_scoped_and_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
