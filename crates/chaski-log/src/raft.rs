@@ -158,6 +158,10 @@ impl RaftCommand {
     }
 }
 
+/// Largest payload of one replicated entry. A larger one is refused before it enters the log,
+/// where an entry that no peer accepts would block every later one.
+pub const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Side effects applied on every node after an entry commits.
 ///
 /// The hook must be idempotent. After a restart every entry above
