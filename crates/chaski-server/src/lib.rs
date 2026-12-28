@@ -174,6 +174,10 @@ where
         Ok("false") | Err(std::env::VarError::NotPresent) => false,
         _ => anyhow::bail!("CHASKI_CLUSTER_QUORUM must be true or false"),
     };
+    anyhow::ensure!(
+        quorum || cluster.peers.is_empty(),
+        "CHASKI_CLUSTER_PEERS needs CHASKI_CLUSTER_QUORUM=true. Without it, events are stored on this node only. For a standalone broker, remove CHASKI_CLUSTER_PEERS"
+    );
     let running = if quorum {
         spawn_quorum_server(config, cluster, shutdown).await?
     } else {

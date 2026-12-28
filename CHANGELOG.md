@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Upgrade notes
+- A broker with `CHASKI_CLUSTER_PEERS` but without `CHASKI_CLUSTER_QUORUM=true` no longer starts. It never replicated its events, although it looked like a cluster member. To keep running it as a standalone broker with its data, stop it, remove `CHASKI_CLUSTER_PEERS` and move the directory `raft` out of the data directory. It has the state of the unused consensus node and no events. For a quorum cluster, set `CHASKI_CLUSTER_QUORUM=true` on every member and start with empty data directories.
 - Quorum clusters cannot be upgraded member by member, and a cluster log written by an earlier version is refused with an error. The file is not changed. Start the cluster on empty data directories, or stay on the earlier version. Standalone brokers need no action. See [Consensus with openraft](docs/design/raft-openraft.md#upgrade).
 - Peer calls moved from `/internal/raft/{vote,append}` to `/internal/raft/v2/{vote,append}`. Update network rules that name the paths.
 - `POST /admin/v1/cluster/elect` no longer deposes a leader that is alive. On the leader itself it keeps the term.
