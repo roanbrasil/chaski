@@ -642,7 +642,8 @@ impl ChaskiDb {
                 }
             }
 
-            // 2. Load nodes and only incrementally upsert delta nodes missing from the HNSW snapshot
+            // 2. Load nodes. The snapshot is as old as the last checkpoint, so nodes that were
+            // added or changed since then are indexed again.
             let nodes_tbl = read_txn
                 .open_table(NODES_TABLE)
                 .map_err(|e| DbError::Storage(e.to_string()))?;
@@ -653,13 +654,22 @@ impl ChaskiDb {
                 let (_, val) = entry.map_err(|e| DbError::Storage(e.to_string()))?;
                 if let Ok(node) = serde_json::from_slice::<GraphNode>(val.value()) {
                     let idx = mem.hnsw_by_ns.entry(node.namespace.clone()).or_default();
-                    if !idx.contains(&node.id) {
+                    if idx.vector(&node.id) != Some(node.embedding.as_slice()) {
+                        idx.remove(&node.id);
                         idx.upsert(node.id.clone(), node.embedding.clone());
                         hnsw_rebuilt += 1;
                     }
                     mem.nodes
                         .insert((node.namespace.clone(), node.id.clone()), node);
                 }
+            }
+
+            // Nodes deleted since the checkpoint are still in it.
+            let DbMem {
+                nodes, hnsw_by_ns, ..
+            } = &mut mem;
+            for (ns, index) in hnsw_by_ns {
+                index.retain(|id| nodes.contains_key(&(ns.clone(), id.to_owned())));
             }
 
             let edges_tbl = read_txn

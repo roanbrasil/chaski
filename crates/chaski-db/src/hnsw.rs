@@ -240,6 +240,25 @@ impl HnswIndex {
         self.key_to_idx.contains_key(key)
     }
 
+    /// The vector indexed for `key`.
+    pub(crate) fn vector(&self, key: &str) -> Option<&[f32]> {
+        let node = self.nodes.get(*self.key_to_idx.get(key)?)?;
+        Some(&node.raw_vec)
+    }
+
+    /// Removes every key for which `keep` is false.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        let gone: Vec<String> = self
+            .key_to_idx
+            .keys()
+            .filter(|key| !keep(key))
+            .cloned()
+            .collect();
+        for key in gone {
+            self.remove(&key);
+        }
+    }
+
     /// Marks an existing key as logically deleted.
     pub fn remove(&mut self, key: &str) -> bool {
         if let Some(idx) = self.key_to_idx.remove(key) {

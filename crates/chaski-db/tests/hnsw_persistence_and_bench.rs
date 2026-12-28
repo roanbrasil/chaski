@@ -91,6 +91,59 @@ async fn hnsw_checkpoint_persists_and_accelerates_warm_boot() {
     eprintln!("[ChaskiDB HNSW Checkpoint] {count} vectors warm-booted in {warm_boot_ms:.2} ms");
 }
 
+#[tokio::test]
+async fn changes_after_a_checkpoint_are_searched_with_their_own_vectors() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("chaskidb.redb");
+    let node = |id: usize, seed: u64| UpsertNodeRequest {
+        id: format!("n-{id}"),
+        namespace: "default".to_owned(),
+        kind: "Doc".to_owned(),
+        label: "same".to_owned(),
+        content: "same".to_owned(),
+        embedding: Some(deterministic_vec(seed, 32)),
+        properties: json!({}),
+        valid_from_ns: None,
+        valid_to_ns: None,
+    };
+    {
+        let db = ChaskiDb::open(&path, None).unwrap();
+        for i in 0..200 {
+            db.upsert_node(node(i, i as u64)).await.unwrap();
+        }
+        db.checkpoint_hnsw().await.unwrap();
+        // Closed without another checkpoint, as after a crash.
+        db.upsert_node(node(7, 1_007)).await.unwrap();
+        db.upsert_node(node(200, 200)).await.unwrap();
+        assert!(db.delete_node("default", "n-9").await.unwrap());
+    }
+
+    let db = ChaskiDb::open(&path, None).unwrap();
+    let nearest = async |seed: u64| {
+        let found = db
+            .hybrid_search(HybridSearchRequest {
+                namespace: "default".to_owned(),
+                query: String::new(),
+                query_embedding: Some(deterministic_vec(seed, 32)),
+                metric: DistanceMetric::Cosine,
+                kind: None,
+                filters: Vec::new(),
+                top_k: 1,
+                at_time_ns: None,
+                mmr_lambda: None,
+            })
+            .await;
+        found[0].node.id.clone()
+    };
+    assert_eq!(nearest(1_007).await, "n-7", "changed");
+    assert_ne!(nearest(7).await, "n-7", "old vector");
+    assert_eq!(nearest(200).await, "n-200", "added");
+    assert_ne!(nearest(9).await, "n-9", "deleted");
+    assert_eq!(nearest(8).await, "n-8", "unchanged");
+    // The deleted node is no longer counted, so the next checkpoint drops it.
+    assert_eq!(db.checkpoint_hnsw().await.unwrap(), 200);
+}
+
 #[test]
 fn hnsw_v2_sq8_recall_and_latency_benchmark() {
     let dim = 128;
