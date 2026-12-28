@@ -569,8 +569,10 @@ dependencies = [
  "clap",
  "reqwest",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
+ "tonic",
  "tracing-subscriber",
 ]
 

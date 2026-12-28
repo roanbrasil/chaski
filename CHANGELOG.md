@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `POST /admin/v1/cluster/elect` no longer deposes a leader that is alive. On the leader itself it keeps the term.
 
 ### Added
+- The CLI can use a broker that requires a credential. Set `CHASKI_TOKEN_FILE` (or `--token-file`) to a file with the API key or token, or `CHASKI_TOKEN` to its value.
 - Snapshots of a quorum member: `POST /admin/v1/cluster/snapshot` writes one while the cluster runs, and `chaski cluster-snapshot verify` and `restore` check it and start members from it. A restored cluster keeps events, deduplication, consumer progress and the replicated control plane. **Data keys of personal fields are not in the package**, so fields encrypted before cannot be read on a cluster restored only from it. Members do not send snapshots to each other yet (#240). See [Cluster snapshots](docs/guides/cluster-snapshots.md).
 - For embedders: `ControlHandler`, `ApplyHook` and `RegistryStore` have an `export` method. Without an implementation, everything works as before except snapshots, which fail.
 
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- Several CLI commands printed the error of the broker and ended with status 0. A refused command now ends with status 1 and writes the answer to the error output. **Scripts that read the error from the standard output need a change.**
 - A quorum cluster no longer stops for good when a replication batch is large or the network is slow. Peer requests over 2 MB were refused, and a batch that needed longer than one second was sent again without end. One publication or a short burst of that size was enough, on any network. Batches now fit the link, and a large entry gets time for its size. An entry over 64 MiB is refused before it enters the log.
 - Quorum cluster: after a lost majority, two security audit entries could get the same number. The chain then counted as tampered, and no further entry was stored. An audit batch is now stored only at the position its entries name. Chains that are already damaged are not repaired.
 - Paging through `GET /v1/namespaces/{ns}/streams/{stream}/events` could miss events in streams with several partitions, and repeat events when their times were out of order (#286). The response now has `next_cursor` and `has_more`. **Clients that compute the next `from_sequence` from a page must send `next_cursor` back as `cursor` instead.** Requests with `from_sequence` and `limit` still work. The SDKs have `iter_events` and `read_event_page` (Python) and `iterEvents` (TypeScript) for whole streams.
