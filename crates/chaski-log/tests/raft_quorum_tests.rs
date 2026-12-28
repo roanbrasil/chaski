@@ -1150,3 +1150,30 @@ async fn an_entry_that_no_peer_would_accept_never_enters_the_log() {
     assert!(matches!(refused, Err(LogError::RecordTooLarge { .. })));
     assert_eq!(c.nodes[0].status().await.log_len, last);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_cut_off_for_longer_than_its_lease_refuses_a_publication() {
+    let timing = RaftTiming::default();
+    let c = cluster(true, HashMap::new(), timing).await;
+    let stream = StreamId::new("default", "alone");
+    let leader = &c.nodes[0];
+    assert!(leader.start_election().await);
+    let publish = |id: &'static str| {
+        leader.propose_append(stream.clone(), 0, FsyncPolicy::Always, vec![record(id)])
+    };
+    publish("before").await.unwrap();
+
+    c.network.isolate(1).await;
+    tokio::time::sleep(timing.election_min * 3).await;
+    assert!(leader.is_leader());
+    let answer = tokio::time::timeout(timing.commit_timeout * 2, publish("alone")).await;
+    let refused = answer.expect("the publication waits for ever");
+    assert!(
+        matches!(refused, Err(LogError::NoQuorum { .. })),
+        "{refused:?}"
+    );
+
+    // Nothing was stored, and the leader goes on once it is back.
+    c.network.heal(1).await;
+    assert_eq!(publish("after").await.unwrap().first_sequence, 2);
+}
