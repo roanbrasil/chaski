@@ -633,11 +633,12 @@ impl RaftNode {
                     if f.reason == ForwardReason::LeaseExpired =>
                 {
                     let _ = core.trigger().heartbeat().await;
-                    self.unless_quorum_lost(started, tokio::time::sleep(POLL))
-                        .await?;
+                    tokio::time::sleep(POLL).await;
                     if !self.is_leader() {
                         return Err(self.not_leader());
                     }
+                    // Each answer comes at once, so the wait for one never notices this.
+                    self.check_quorum(started).await?;
                 }
                 Err(RaftError::APIError(
                     ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),
@@ -655,8 +656,7 @@ impl RaftNode {
         }
     }
 
-    /// Waits for `work`, but gives up when it exceeds the commit timeout or when too many peers
-    /// failed twice in a row since `started` for a majority to remain.
+    /// Waits for `work`, but gives up when [`Self::check_quorum`] fails meanwhile.
     async fn unless_quorum_lost<T>(
         &self,
         started: Instant,
@@ -667,17 +667,24 @@ impl RaftNode {
             if let Ok(done) = tokio::time::timeout(POLL * 4, work.as_mut()).await {
                 return Ok(done);
             }
-            if self.resigned.load(Ordering::Acquire) {
-                return Err(self.not_leader());
-            }
-            let peers: Vec<(NodeId, Peer)> = self.links().await.peers().collect();
-            let lost = peers.iter().filter(|(_, p)| p.lost_since(started)).count();
-            if self.peers.len() + 1 - lost < self.quorum_size()
-                || started.elapsed() >= self.timing.commit_timeout
-            {
-                return Err(self.no_quorum(started, &peers));
-            }
+            self.check_quorum(started).await?;
         }
+    }
+
+    /// Fails once the commit timeout has passed since `started`, or when too many peers failed
+    /// twice in a row since then for a majority to remain.
+    async fn check_quorum(&self, started: Instant) -> LogResult<()> {
+        if self.resigned.load(Ordering::Acquire) {
+            return Err(self.not_leader());
+        }
+        let peers: Vec<(NodeId, Peer)> = self.links().await.peers().collect();
+        let lost = peers.iter().filter(|(_, p)| p.lost_since(started)).count();
+        if self.peers.len() + 1 - lost < self.quorum_size()
+            || started.elapsed() >= self.timing.commit_timeout
+        {
+            return Err(self.no_quorum(started, &peers));
+        }
+        Ok(())
     }
 
     fn no_quorum(&self, started: Instant, peers: &[(NodeId, Peer)]) -> LogError {
