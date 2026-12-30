@@ -32,6 +32,7 @@ mod close;
 mod consumer;
 mod delayed;
 mod replication;
+mod replies;
 pub use batch::BatchOutcome;
 pub use replication::ControlHandler;
 
@@ -174,6 +175,7 @@ pub struct Broker {
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     pub(crate) delayed_failures: delayed::Failures,
+    pub(crate) replies: replies::Replies,
     /// Receipts stored since the last durable commit.
     pub(crate) stored: AtomicUsize,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
@@ -377,6 +379,7 @@ impl Broker {
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
             delayed_failures: delayed::Failures::default(),
+            replies: replies::Replies::default(),
             stored: AtomicUsize::new(0),
             notifiers: RwLock::new(HashMap::new()),
             schema_validator: RwLock::new(None),
@@ -923,6 +926,9 @@ impl Broker {
         self.ready_leader().await?;
         let ns = normalize_namespace(namespace);
         let id = StreamId::new(&ns, stream);
+        if self.awaits_reply(&id) {
+            return self.reply(&id, event).await;
+        }
         let epoch = self.meta.stream_epoch();
         let meta = self
             .meta
@@ -1972,156 +1978,6 @@ impl Broker {
             ));
         }
         self.group_set_cursor(&id, group, partition, sequence).await
-    }
-
-    // --- Request-Reply & Streaming Replies ---
-
-    /// Executes a synchronous request-reply on top of the event log.
-    ///
-    /// Creates an ephemeral reply stream `_reply.<correlation_id>`, publishes the
-    /// request with `reply_to` and `correlation_id`, awaits the first matching reply
-    /// up to `timeout_ms`, and cleans up the ephemeral reply stream.
-    ///
-    /// # Errors
-    /// Returns [`BrokerError::Timeout`] if no reply arrives within `timeout_ms`.
-    pub async fn request(
-        self: &Arc<Self>,
-        namespace: &str,
-        stream: &str,
-        mut event: CloudEventEnvelope,
-        timeout_ms: u64,
-    ) -> BrokerResult<CloudEventEnvelope> {
-        let ns = normalize_namespace(namespace);
-        normalize_envelope(&mut event);
-        if event.correlation_id.is_empty() {
-            event.correlation_id = Uuid::now_v7().to_string();
-        }
-        let corr_id = event.correlation_id.clone();
-        let reply_stream = format!("_reply.{corr_id}");
-        event.reply_to.clone_from(&reply_stream);
-
-        let mut reply_cfg = StreamConfig::new(&ns, &reply_stream);
-        reply_cfg.schemaless = true;
-        reply_cfg.fsync_policy = chaski_log::FsyncPolicy::Os;
-        let _ = self.create_stream(reply_cfg)?;
-
-        let mut rx = self
-            .subscribe(SubscriptionOptions {
-                namespace: ns.clone(),
-                stream: reply_stream.clone(),
-                consumer_group: String::new(),
-                consumer_id: format!("req-{corr_id}"),
-                start_position: StartPosition::Earliest,
-                start_sequence: 1,
-                start_timestamp_ns: 0,
-                max_in_flight: 1,
-                visibility_timeout_ms: 0,
-                max_deliveries: 1,
-            })
-            .await?;
-
-        self.publish(&ns, stream, event).await?;
-
-        let timeout = Duration::from_millis(if timeout_ms == 0 { 10_000 } else { timeout_ms });
-        let result = tokio::time::timeout(timeout, async {
-            while let Some(delivery) = rx.recv().await {
-                if let Some(reply_env) = delivery.event
-                    && (reply_env.correlation_id.is_empty() || reply_env.correlation_id == corr_id)
-                {
-                    return Some(reply_env);
-                }
-            }
-            None
-        })
-        .await;
-
-        drop(rx);
-        let _ = self.delete_stream(&ns, &reply_stream).await;
-
-        match result {
-            Ok(Some(reply)) => Ok(reply),
-            _ => Err(BrokerError::Timeout(
-                timeout.as_millis().try_into().unwrap_or(u64::MAX),
-            )),
-        }
-    }
-
-    /// Executes a streaming request-reply on top of the event log.
-    ///
-    /// Replies are streamed until a reply carries header `x-chaski-final = "true"`
-    /// or `timeout_ms` elapses.
-    ///
-    /// # Errors
-    /// Returns [`BrokerError`] if stream setup or publish fails.
-    pub async fn request_stream(
-        self: &Arc<Self>,
-        namespace: &str,
-        stream: &str,
-        mut event: CloudEventEnvelope,
-        timeout_ms: u64,
-    ) -> BrokerResult<mpsc::Receiver<(CloudEventEnvelope, bool)>> {
-        let ns = normalize_namespace(namespace);
-        normalize_envelope(&mut event);
-        if event.correlation_id.is_empty() {
-            event.correlation_id = Uuid::now_v7().to_string();
-        }
-        let corr_id = event.correlation_id.clone();
-        let reply_stream = format!("_reply.{corr_id}");
-        event.reply_to.clone_from(&reply_stream);
-
-        let mut reply_cfg = StreamConfig::new(&ns, &reply_stream);
-        reply_cfg.schemaless = true;
-        reply_cfg.fsync_policy = chaski_log::FsyncPolicy::Os;
-        let _ = self.create_stream(reply_cfg)?;
-
-        let mut sub_rx = self
-            .subscribe(SubscriptionOptions {
-                namespace: ns.clone(),
-                stream: reply_stream.clone(),
-                consumer_group: String::new(),
-                consumer_id: format!("reqstream-{corr_id}"),
-                start_position: StartPosition::Earliest,
-                start_sequence: 1,
-                start_timestamp_ns: 0,
-                max_in_flight: 16,
-                visibility_timeout_ms: 0,
-                max_deliveries: 1,
-            })
-            .await?;
-
-        self.publish(&ns, stream, event).await?;
-
-        let (out_tx, out_rx) = mpsc::channel(64);
-        let broker = Arc::clone(self);
-        let timeout = Duration::from_millis(if timeout_ms == 0 { 30_000 } else { timeout_ms });
-
-        tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + timeout;
-            loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(remaining, sub_rx.recv()).await {
-                    Ok(Some(delivery)) => {
-                        if let Some(reply_env) = delivery.event {
-                            let is_final = reply_env
-                                .headers
-                                .get("x-chaski-final")
-                                .is_some_and(|v| v == "true");
-                            if out_tx.send((reply_env, is_final)).await.is_err() || is_final {
-                                break;
-                            }
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            drop(sub_rx);
-            let _ = broker.delete_stream(&ns, &reply_stream).await;
-        });
-
-        Ok(out_rx)
     }
 }
 

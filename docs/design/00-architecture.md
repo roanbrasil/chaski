@@ -294,7 +294,7 @@ Every message in Chaski is wrapped in a **CloudEvents v1.0.2** envelope extended
 | `budget` | `Budget` | `{ max_input_tokens, max_output_tokens, max_cost_usd_micros, spent_* }` enforced across hops and LLM calls. |
 | `traceparent` | `string` | W3C Trace Context (`00-<trace_id>-<span_id>-<flags>`) propagated across gRPC, HTTP, A2A, MCP, and LLM calls. |
 | `schema_id` | `u32` | Global schema registry ID validated on publish; carried in wire header `x-chaski-schema-id`. |
-| `reply_to` | `string` (optional) | Ephemeral or named reply stream for request-reply / streaming replies. |
+| `reply_to` | `string` (optional) | Address for replies. Publish the reply to it as to a stream. The broker hands it to the waiting request and does not store it. |
 
 ---
 
