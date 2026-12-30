@@ -91,6 +91,24 @@ chaski webhook create orders https://example.com/hook --secret s3cr3t
 
 ---
 
+### Limit chains of events
+
+Two agents that answer each other's events can go on forever and spend money. Set the longest chain that you allow:
+
+```sh
+export CHASKI_MAX_EVENT_CHAIN=100
+```
+
+An agent names the event that it answers in `causation_id`. The broker finds that event in its log, adds one to the length of its chain and stores the result in the header `x-chaski-chain-length`. A publisher cannot choose this value, and `hop_count` has no influence on it. The limit applies to events published over HTTP, gRPC and MCP, and to the results of pipes, connectors, wire taps and splitters.
+
+- **Too long:** the event is refused with HTTP `422` or gRPC `FAILED_PRECONDITION`. The answer and the broker log name the last stored event of the chain. Look it up with `GET /admin/v1/causation`. Publishing again does not help. A pipe or connector puts its source event into the dead letters.
+- **Unknown cause:** an event whose cause is not in a stream of the same namespace, or was removed by retention, begins a new chain.
+- **No cause:** the broker cannot connect an event without `causation_id` to others. Let your agents always send it.
+- **Same ID in several streams:** the longest chain counts.
+- **Cluster:** use the same value on every member.
+
+The limit is off by default, because a long sequence can be intended, for example when each step of a process names the one before it. Only events with a `causation_id` need the lookup, which takes longer the more streams a namespace has. `chaski_event_chain_refused_total` counts refused events.
+
 ## Goal Watchdog, Feedback Loop & Reasoning Policy
 
 - **Goal Setting & Monitoring (Watchdog)** (`/admin/v1/goals*`, `_sys.goals`): monitors objectives and SLA deadlines; `POST /admin/v1/goals/sweep` emits `goal.replan_requested` or `goal.hitl_escalated` on breach.

@@ -380,6 +380,8 @@ impl McpGateway {
                         "stream": { "type": "string" },
                         "event_type": { "type": "string" },
                         "partition_key": { "type": "string" },
+                        "causation_id": { "type": "string", "description": "ID of the event that this one answers or follows from." },
+                        "correlation_id": { "type": "string" },
                         "payload": {}
                     }
                 }),
@@ -1095,11 +1097,11 @@ impl McpGateway {
         let payload = args
             .get("payload")
             .ok_or_else(|| McpError::InvalidParams("missing 'payload'".to_owned()))?;
-        let partition_key = args
-            .get("partition_key")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let text = |name: &str| {
+            let given = args.get(name).and_then(Value::as_str);
+            given.unwrap_or_default().to_owned()
+        };
+        let partition_key = text("partition_key");
 
         let payload_bytes = serde_json::to_vec(payload)?;
         let mut env = CloudEventEnvelope {
@@ -1114,6 +1116,8 @@ impl McpGateway {
             datacontenttype: "application/json".to_owned(),
             payload: payload_bytes.into(),
             partition_key,
+            causation_id: text("causation_id"),
+            correlation_id: text("correlation_id"),
             sender: ctx.agent_id.clone(),
             task_id: ctx.task_id.clone(),
             traceparent: ctx.traceparent.clone(),

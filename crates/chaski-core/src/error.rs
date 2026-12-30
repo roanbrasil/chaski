@@ -71,6 +71,19 @@ pub enum BrokerError {
         actual_sha256: String,
     },
 
+    /// Too many events led to this one, one after the other. Trying again does not help.
+    #[error(
+        "event '{message_id}' was refused: more than {limit} events led to it, the last one is '{causation_id}'"
+    )]
+    ChainTooLong {
+        /// The refused event.
+        message_id: String,
+        /// The stored event that it names as its cause.
+        causation_id: String,
+        /// The longest chain that is allowed.
+        limit: u32,
+    },
+
     /// A fork cannot be promoted, because its source changed.
     #[error("fork {fork} cannot be promoted to {source_stream}: {reason}")]
     ForkConflict {

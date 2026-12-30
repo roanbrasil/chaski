@@ -364,7 +364,7 @@ impl Broker {
     }
 
     /// Receipt applied by Raft whose metadata commit is still in flight.
-    pub(super) fn recent_receipt(&self, stream: &StreamId, id: &str) -> Option<IdempotencyRecord> {
+    pub(crate) fn recent_receipt(&self, stream: &StreamId, id: &str) -> Option<IdempotencyRecord> {
         self.raft()?;
         self.replication
             .recent

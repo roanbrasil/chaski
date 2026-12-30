@@ -384,7 +384,7 @@ pub trait SchemaFormat: Send + Sync {
 - **Interceptor Chain:** Ordered pipeline on `on_publish` and `on_deliver`:
   1. `AuthzInterceptor`
   2. `SchemaValidationInterceptor`
-  3. `LoopDetectionInterceptor` (checks `hop_count <= max_hops` and detects `causation_id` cycles per `task_id`)
+  3. `LoopDetectionInterceptor` (checks `hop_count <= max_hops` and detects `causation_id` cycles per `task_id`). For embedders; the server uses the [event chain limit](../guides/agentic-patterns.md#limit-chains-of-events) instead.
   4. `DeadlineInterceptor` (rejects expired tasks)
   5. `BudgetInterceptor` (enforces token/cost ceiling)
   6. `RateLimitInterceptor` (token bucket per agent/stream/capability)
@@ -448,7 +448,7 @@ pub trait SchemaFormat: Send + Sync {
 | Threat | Vector | Mitigation |
 | :--- | :--- | :--- |
 | **Prompt Injection Escalation** | Malicious text inside an event payload attempts to redirect routing, override budgets, or invoke unauthorized tools. | Broker control plane **never** parses payload text for routing, authz, or budgets. All control fields live in typed, broker-verified envelope headers; `sender` is stamped from authenticated credentials. |
-| **Infinite Agent / Causation Loops** | Cyclic delegation (`A -> B -> A`) causing runaway LLM spend. | `LoopDetectionInterceptor` enforces `max_hops` and detects `causation_id` cycles; `BudgetInterceptor` enforces hard token/USD ceilings per task tree. |
+| **Infinite Agent / Causation Loops** | Cyclic delegation (`A -> B -> A`) causing runaway LLM spend. | The broker counts how many events led to a new one, from the stored event that `causation_id` names, and refuses it beyond `CHASKI_MAX_EVENT_CHAIN`; `BudgetInterceptor` enforces hard token/USD ceilings per task tree. |
 | **Credential / Provider Key Leakage** | Compromised disk or logs expose OpenAI/Anthropic keys. | Provider secrets encrypted at rest (AEAD); virtual keys hashed (Argon2id); payload capture off by default; secrets scrubbed from logs/traces. |
 | **Schema Smuggling / Poisoning** | Agent publishes malformed or PII-laden data to downstream agents. | Broker-side schema validation on every publish; compatibility checks block breaking changes; `PiiPolicyInterceptor` enforces redaction/blocking on tagged fields. |
 | **SSRF via A2A / MCP Gateways** | Attacker registers internal metadata IPs (`169.254.169.254`, `127.0.0.1`) as A2A push webhooks or external MCP servers. | Outbound HTTP client enforces CIDR blocklists (loopback, link-local, RFC1918 unless explicitly allowlisted) and DNS rebinding protection. |

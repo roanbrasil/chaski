@@ -614,3 +614,36 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_length_of_a_chain_survives_the_loss_of_the_leader() {
+    use reqwest::Method;
+
+    let dirs = [tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap()];
+    let (mut servers, mut shutdown) = cluster(&dirs).await;
+    for server in servers.iter().flatten() {
+        server.broker.limit_chains(3).unwrap();
+    }
+    let http = reqwest::Client::new();
+    let stream = json!({ "name": "talk", "schemaless": true });
+    let path = "/admin/v1/streams";
+    let made = change(&http, &servers, None, Method::POST, path, &stream).await;
+    assert!((200..300).contains(&made.0), "{}", made.1);
+    let path = "/v1/namespaces/default/streams/talk/events";
+    for (id, cause, status) in [
+        ("e0", "", 202),
+        ("e1", "e0", 202),
+        ("e2", "e1", 202),
+        ("lost", "", 0),
+        ("e3", "e2", 202),
+        ("e4", "e3", 422),
+    ] {
+        if id == "lost" {
+            lose_leader(&mut servers, &mut shutdown).await;
+            continue;
+        }
+        let event = json!({ "id": id, "type": "t", "causation_id": cause, "payload": id });
+        let sent = change(&http, &servers, None, Method::POST, path, &event).await;
+        assert_eq!(sent.0, status, "{id}: {}", sent.1);
+    }
+}

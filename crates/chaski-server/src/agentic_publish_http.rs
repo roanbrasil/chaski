@@ -79,6 +79,9 @@ struct GuardedPublishRequest {
     source: Option<String>,
     #[serde(default)]
     correlation_id: Option<String>,
+    /// ID of the event that this one answers or follows from.
+    #[serde(default)]
+    causation_id: String,
     #[serde(default)]
     hop_depth: u32,
     #[serde(default)]
@@ -253,6 +256,7 @@ async fn guarded_publish(
         datacontenttype: "application/json".to_owned(),
         sender: effective_agent,
         correlation_id: req.correlation_id.unwrap_or_default(),
+        causation_id: req.causation_id,
         payload: payload_bytes,
         ..Default::default()
     };

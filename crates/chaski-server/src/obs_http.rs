@@ -115,6 +115,16 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
             "chaski_publish_limit {limit}\nchaski_publish_refused_total {refused}"
         );
     }
+    if let Some((limit, refused)) = state.broker.chain_metrics() {
+        let _ = writeln!(
+            out,
+            "# HELP chaski_event_chain_refused_total Events refused because too many others led to them.\n\
+             # TYPE chaski_event_chain_refused_total counter\n\
+             chaski_event_chain_refused_total {refused}\n\
+             # TYPE chaski_event_chain_limit gauge\n\
+             chaski_event_chain_limit {limit}"
+        );
+    }
     let uptime = state.started_at.elapsed().as_secs();
     let _ = writeln!(
         out,
