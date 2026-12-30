@@ -3,10 +3,22 @@
  */
 
 export interface ChaskiClientOptions {
-  baseUrl?: string;
+  /**
+   * Address of the broker. For a cluster, pass the addresses of all members: the client goes to
+   * another member when one fails, and to the leader when a member names it.
+   */
+  baseUrl?: string | string[];
   apiKey?: string;
   agentId?: string;
   namespace?: string;
+  /**
+   * How long reads and publications are tried again. Default 30000 with several addresses, 0 with
+   * one. A publication keeps its event ID, so the broker stores it once. Other changes are tried
+   * again only if they were never sent. After an error, the next call uses the other member.
+   */
+  retryMs?: number;
+  /** Time limit of one attempt. Default 15000 with several addresses, none with one. */
+  timeoutMs?: number;
 }
 
 export interface PublishOptions {
@@ -31,11 +43,27 @@ export interface EventPage {
 export class ChaskiError extends Error {
   constructor(
     public readonly status: number,
-    public readonly body: string
+    public readonly body: string,
+    /** Address of the leader, if the member that refused the call named it. */
+    public readonly leader?: string
   ) {
     super(`HTTP ${status}: ${body}`);
     this.name = "ChaskiError";
   }
+}
+
+/** Answers after which the same publication can succeed, on this member or on another one. */
+const BUSY = [429, 502, 503, 504];
+
+function withoutSlash(url: string): string {
+  while (url.endsWith("/")) url = url.slice(0, -1);
+  return url;
+}
+
+/** Whether a failed `fetch` never reached the server. Browsers do not tell. */
+function neverSent(error: unknown): boolean {
+  const cause = (error as { cause?: { code?: string } } | undefined)?.cause;
+  return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"].includes(cause?.code ?? "");
 }
 
 /** A random UUID. `crypto.randomUUID` is missing in browsers on pages without HTTPS. */
@@ -54,17 +82,20 @@ export type PublishError = Error & {
 };
 
 export class ChaskiClient {
-  private readonly baseUrl: string;
+  private readonly addresses: string[];
+  private current = 0;
+  private readonly retryMs: number;
+  private readonly timeoutMs?: number;
   private readonly apiKey?: string;
   private readonly agentId: string;
   private readonly namespace: string;
 
   constructor(opts: ChaskiClientOptions = {}) {
-    let base = opts.baseUrl ?? "http://127.0.0.1:8080";
-    while (base.endsWith("/")) {
-      base = base.slice(0, -1);
-    }
-    this.baseUrl = base;
+    this.addresses = [opts.baseUrl ?? "http://127.0.0.1:8080"].flat().map(withoutSlash);
+    if (this.addresses.length === 0) throw new Error("at least one address is required");
+    const several = this.addresses.length > 1;
+    this.retryMs = opts.retryMs ?? (several ? 30_000 : 0);
+    this.timeoutMs = opts.timeoutMs ?? (several ? 15_000 : undefined);
     this.apiKey = opts.apiKey;
     this.agentId = opts.agentId ?? "";
     this.namespace = opts.namespace ?? "default";
@@ -78,9 +109,70 @@ export class ChaskiClient {
     return h;
   }
 
+  /** The member that the next call goes to. */
+  private get baseUrl(): string {
+    return this.addresses[this.current];
+  }
+
+  /**
+   * Leaves a member: goes to the leader if it is one of the addresses, else to the next one. Only
+   * listed addresses are used, because every call carries the API key.
+   */
+  private move(used: number, leader?: string): void {
+    const at = leader ? this.addresses.indexOf(withoutSlash(leader)) : -1;
+    if (at >= 0) {
+      this.current = at;
+    } else if (this.current === used) {
+      // Else a call at the same time has moved on already.
+      this.current = (used + 1) % this.addresses.length;
+    }
+  }
+
+  /** Sends a call. `repeatable` says that doing it twice changes nothing more. */
   private async request<T>(
     method: string,
     path: string,
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+    repeatable = method === "GET"
+  ): Promise<T> {
+    const deadline = Date.now() + this.retryMs;
+    let pause = 100;
+    for (let tries = 1; ; tries++) {
+      let again: boolean;
+      let failure: unknown;
+      const used = this.current;
+      try {
+        return await this.send<T>(method, this.addresses[used] + path, body, extraHeaders);
+      } catch (error) {
+        failure = error;
+        if (error instanceof ChaskiError) {
+          again = repeatable && BUSY.includes(error.status);
+          if (error.status === 429) {
+            tries = this.addresses.length; // Every member would pass it to this one.
+          } else if (BUSY.includes(error.status)) {
+            this.move(used, error.leader);
+          }
+        } else if (error instanceof SyntaxError) {
+          throw error;
+        } else {
+          again = repeatable || neverSent(error);
+          this.move(used);
+        }
+      }
+      let wait = 0;
+      if (tries % this.addresses.length === 0) {
+        wait = pause * (0.5 + Math.random() / 2);
+        pause = Math.min(pause * 2, 2000);
+      }
+      if (!again || Date.now() + wait >= deadline) throw failure;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+
+  private async send<T>(
+    method: string,
+    url: string,
     body?: unknown,
     extraHeaders?: Record<string, string>
   ): Promise<T> {
@@ -91,14 +183,15 @@ export class ChaskiClient {
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (extraHeaders) Object.assign(headers, extraHeaders);
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    const res = await fetch(url, {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: this.timeoutMs === undefined ? undefined : AbortSignal.timeout(this.timeoutMs),
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new ChaskiError(res.status, text);
+      throw new ChaskiError(res.status, text, res.headers.get("chaski-leader") ?? undefined);
     }
     return (text ? JSON.parse(text) : undefined) as T;
   }
@@ -129,17 +222,18 @@ export class ChaskiClient {
     const ns = encodeURIComponent(opts.namespace ?? this.namespace);
     const st = encodeURIComponent(stream);
     const id = opts.id || newId();
+    const event = {
+      id,
+      type: eventType,
+      source: opts.source ?? `agent://${this.agentId || "ts-sdk"}`,
+      partition_key: opts.partitionKey ?? "",
+      task_id: opts.taskId ?? "",
+      correlation_id: opts.correlationId ?? "",
+      causation_id: opts.causationId ?? "",
+      payload,
+    };
     try {
-      return await this.request("POST", `/v1/namespaces/${ns}/streams/${st}/events`, {
-        id,
-        type: eventType,
-        source: opts.source ?? `agent://${this.agentId || "ts-sdk"}`,
-        partition_key: opts.partitionKey ?? "",
-        task_id: opts.taskId ?? "",
-        correlation_id: opts.correlationId ?? "",
-        causation_id: opts.causationId ?? "",
-        payload,
-      });
+      return await this.request("POST", `/v1/namespaces/${ns}/streams/${st}/events`, event, undefined, true);
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { eventId: id });
     }
