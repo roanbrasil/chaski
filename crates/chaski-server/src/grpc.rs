@@ -321,6 +321,7 @@ impl BrokerService for GrpcBrokerService {
 
         tokio::spawn(async move {
             let mut forward_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut report_failures = false;
             while let Some(item) = inbound.next().await {
                 let Ok(ctrl) = item else { break };
                 match ctrl.control {
@@ -339,6 +340,7 @@ impl BrokerService for GrpcBrokerService {
                         if let Some(prev) = forward_task.take() {
                             prev.abort();
                         }
+                        report_failures = sub_req.report_failed_answers;
                         match broker.subscribe(sub_req_to_opts(sub_req)).await {
                             Ok(mut rx) => {
                                 let tx_clone = tx.clone();
@@ -374,14 +376,10 @@ impl BrokerService for GrpcBrokerService {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
-                        let _ = broker
-                            .ack_async(
-                                &ack.namespace,
-                                &ack.stream,
-                                &ack.consumer_group,
-                                &ack.delivery_id,
-                            )
-                            .await;
+                        let failure = ack_failure(&broker, ack).await;
+                        if let Some(failure) = failure.filter(|_| report_failures) {
+                            let _ = tx.send(Ok(failure)).await;
+                        }
                     }
                     Some(v1::client_control::Control::Nack(nack)) => {
                         if let Err(err) = check_consume(
@@ -395,16 +393,10 @@ impl BrokerService for GrpcBrokerService {
                             let _ = tx.send(Err(err)).await;
                             break;
                         }
-                        let _ = broker
-                            .nack(
-                                &nack.namespace,
-                                &nack.stream,
-                                &nack.consumer_group,
-                                &nack.delivery_id,
-                                &nack.reason,
-                                nack.retry_delay_ms,
-                            )
-                            .await;
+                        let failure = nack_failure(&broker, nack).await;
+                        if let Some(failure) = failure.filter(|_| report_failures) {
+                            let _ = tx.send(Ok(failure)).await;
+                        }
                     }
                     None => {}
                 }
@@ -732,6 +724,70 @@ impl AdminService for GrpcAdminService {
             .await
             .map_err(map_broker_err)?;
         Ok(Response::new(ResetCursorResponse { reset: true }))
+    }
+}
+
+/// Acknowledges a delivery. Returns what to tell the subscriber if that had no effect.
+async fn ack_failure(broker: &Broker, req: AckRequest) -> Option<Delivery> {
+    let failure = match broker
+        .ack_async(
+            &req.namespace,
+            &req.stream,
+            &req.consumer_group,
+            &req.delivery_id,
+        )
+        .await
+    {
+        Ok(true) => return None,
+        Ok(false) => BrokerError::DeliveryNotFound(req.delivery_id.clone()),
+        Err(error) => error,
+    };
+    Some(failed_answer(
+        req.namespace,
+        req.stream,
+        req.delivery_id,
+        failure,
+    ))
+}
+
+/// Refuses a delivery. Returns what to tell the subscriber if that had no effect.
+async fn nack_failure(broker: &Broker, req: NackRequest) -> Option<Delivery> {
+    let failure = broker
+        .nack(
+            &req.namespace,
+            &req.stream,
+            &req.consumer_group,
+            &req.delivery_id,
+            &req.reason,
+            req.retry_delay_ms,
+        )
+        .await
+        .err()?;
+    Some(failed_answer(
+        req.namespace,
+        req.stream,
+        req.delivery_id,
+        failure,
+    ))
+}
+
+/// Tells a subscriber that its answer to `delivery_id` had no effect.
+fn failed_answer(
+    namespace: String,
+    stream: String,
+    delivery_id: String,
+    failure: BrokerError,
+) -> Delivery {
+    let not_pending = matches!(failure, BrokerError::DeliveryNotFound(_));
+    Delivery {
+        delivery_id,
+        namespace,
+        stream,
+        failed_answer: Some(v1::FailedAnswer {
+            not_pending,
+            error: map_broker_err(failure).message().to_owned(),
+        }),
+        ..Delivery::default()
     }
 }
 

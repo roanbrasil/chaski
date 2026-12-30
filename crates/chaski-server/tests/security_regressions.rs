@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chaski_log::StreamConfig;
 use chaski_proto::v1::broker_service_client::BrokerServiceClient;
-use chaski_proto::v1::{AckRequest, ClientControl, SubscribeRequest, client_control};
+use chaski_proto::v1::{AckRequest, ClientControl, NackRequest, SubscribeRequest, client_control};
 use chaski_server::{RunningServer, ServerConfig, spawn_server};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -291,6 +291,80 @@ async fn a_revoked_key_cannot_keep_acknowledging_on_an_open_stream() {
         .expect("the server must answer the acknowledgement")
         .unwrap_err();
     assert_eq!(refusal.code(), tonic::Code::PermissionDenied);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_subscriber_that_asks_learns_that_its_answer_had_no_effect() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    let mut grpc = BrokerServiceClient::connect(format!("http://{}", node.running.grpc_addr))
+        .await
+        .unwrap();
+    let event = |id: &str| json!({ "id": id, "type": "t", "payload": {} });
+
+    for (stream, report) in [("asks", true), ("older-client", false)] {
+        node.stream("default", stream);
+        let path = format!("/v1/namespaces/default/streams/{stream}/events");
+        let (tx, rx) = mpsc::channel(8);
+        let send = async |control| {
+            let control = Some(control);
+            tx.send(ClientControl { control }).await.unwrap();
+        };
+        let ack = |delivery_id: &str| {
+            client_control::Control::Ack(AckRequest {
+                namespace: "default".into(),
+                stream: stream.into(),
+                consumer_group: "workers".into(),
+                delivery_id: delivery_id.into(),
+            })
+        };
+        let nack = client_control::Control::Nack(NackRequest {
+            namespace: "default".into(),
+            stream: stream.into(),
+            consumer_group: "workers".into(),
+            delivery_id: "unknown".into(),
+            ..Default::default()
+        });
+        send(client_control::Control::Subscribe(SubscribeRequest {
+            namespace: "default".into(),
+            stream: stream.into(),
+            consumer_group: "workers".into(),
+            report_failed_answers: report,
+            ..Default::default()
+        }))
+        .await;
+        let request = ReceiverStream::new(rx);
+        let mut deliveries = grpc.subscribe_bidi(request).await.unwrap().into_inner();
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(20), deliveries.message())
+                .await
+                .expect("nothing arrives")
+                .unwrap()
+                .unwrap()
+        };
+        let (status, _) = node.post(&path, None, event("first")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let first = next().await;
+        assert!(first.failed_answer.is_none());
+
+        // The second acknowledgement of a delivery comes too late, like one for an old attempt.
+        send(ack(&first.delivery_id)).await;
+        send(ack(&first.delivery_id)).await;
+        send(nack).await;
+        if report {
+            for id in [first.delivery_id.as_str(), "unknown"] {
+                let answer = next().await;
+                assert_eq!(answer.delivery_id, id);
+                assert!(answer.event.is_none());
+                assert!(answer.failed_answer.unwrap().not_pending);
+            }
+        }
+        // An older client gets only events.
+        node.post(&path, None, event("second")).await;
+        let second = next().await;
+        assert_eq!(second.event.unwrap().id, "second");
+    }
     node.stop().await;
 }
 

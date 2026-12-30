@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `CHASKI_MAX_EVENT_CHAIN` stops agents that answer each other's events without end. The broker counts the events that led to a new one from the stored event in `causation_id`, so an agent cannot reset the count. It is off by default. The MCP tool `chaski_publish` and `/v1/events/guarded-publish` now take a `causation_id`. See [limit chains of events](docs/guides/agentic-patterns.md#limit-chains-of-events) (#319).
+- A `SubscribeBidi` subscriber can set `report_failed_answers`. The broker then sends a `Delivery` with `failed_answer` for each acknowledgement that has no effect, for example because it came too late. Before, such an acknowledgement was ignored. Clients that do not set it get the same messages as before.
 - Snapshots of a quorum member: `POST /admin/v1/cluster/snapshot` writes one while the cluster runs, and `chaski cluster-snapshot verify` and `restore` check it and start members from it. A restored cluster keeps events, deduplication, consumer progress and the replicated control plane. **Data keys of personal fields are not in the package**, so fields encrypted before cannot be read on a cluster restored only from it. Members do not send snapshots to each other yet (#240). See [Cluster snapshots](docs/guides/cluster-snapshots.md).
 - For embedders: `ControlHandler`, `ApplyHook` and `RegistryStore` have an `export` method. Without an implementation, everything works as before except snapshots, which fail.
 

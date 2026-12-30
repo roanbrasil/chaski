@@ -339,6 +339,7 @@ impl ChaskiClient {
                 max_in_flight: 64,
                 visibility_timeout_ms: 0,
                 max_deliveries: 0,
+                report_failed_answers: false,
             })
             .await?;
         Ok(resp.into_inner())

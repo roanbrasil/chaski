@@ -307,7 +307,7 @@ Packages under `chaski.v1`:
   - `Publish(PublishRequest) -> PublishResponse`
   - `PublishStream(stream PublishRequest) -> stream PublishResponse` (bidirectional streaming)
   - `Subscribe(SubscribeRequest) -> stream Delivery`
-  - `SubscribeBidi(stream ClientControl) -> stream ServerDelivery` (bidirectional subscribe + ack/nack + flow-control credits)
+  - `SubscribeBidi(stream ClientControl) -> stream Delivery` (bidirectional subscribe + ack/nack)
   - `Ack(AckRequest) -> AckResponse` / `Nack(NackRequest) -> NackResponse`
   - `Request(RequestMessage) -> ResponseMessage` (request-reply)
   - `RequestStream(RequestMessage) -> stream ResponseMessage` (streaming replies)

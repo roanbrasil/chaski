@@ -1376,6 +1376,7 @@ impl Broker {
                         sequence: rec.sequence,
                         delivery_attempt: 1,
                         event: Some(env),
+                        failed_answer: None,
                     };
                     if tx.send(delivery).await.is_err() {
                         return;
@@ -1443,6 +1444,7 @@ impl Broker {
             sequence: lease.sequence,
             delivery_attempt: attempt,
             event: Some(event),
+            failed_answer: None,
         };
         if tx.send(delivery).await.is_err() {
             return false;
