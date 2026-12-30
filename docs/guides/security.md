@@ -10,7 +10,7 @@ A broker is **open** or **closed**, and the same rule covers HTTP, SSE, WebSocke
 |---|---|---|
 | How | No administrator token, enforcement off | `CHASKI_STREAM_ADMIN_TOKEN` or `_FILE` set, or enforcement turned on |
 | Network | Loopback only, unless `CHASKI_ALLOW_INSECURE_LISTEN=true` | Any address, behind a TLS proxy |
-| Requests without a credential | Accepted | `401`, except `/healthz`, `/readyz` and the console page |
+| Requests without a credential | Accepted | `401`, except `/healthz`, `/readyz`, `/writez` and the console page |
 | Routes without an explicit rule | Accepted | Global administrator only |
 
 With an administrator token, enforcement cannot be turned off while the broker runs. Without one, `POST /admin/v1/auth/enforce` needs a global administrator key, and the choice survives restarts. If you lose that key, restart with `CHASKI_STREAM_ADMIN_TOKEN` to get back in.

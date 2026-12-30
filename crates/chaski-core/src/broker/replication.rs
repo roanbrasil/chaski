@@ -331,6 +331,15 @@ impl Broker {
         self.raft().is_none_or(|node| node.is_serving())
     }
 
+    /// Whether a publication would succeed now: like [`Broker::accepts_writes`], and in a cluster
+    /// the leader also reaches a majority. The answer can take as long as one call to a peer.
+    pub async fn can_publish(&self) -> bool {
+        match self.raft() {
+            Some(node) => node.leads_majority().await,
+            None => true,
+        }
+    }
+
     /// Fails fast on a node that cannot accept writes.
     pub(super) fn require_leader(&self) -> BrokerResult<()> {
         match self.raft() {

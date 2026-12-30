@@ -1243,6 +1243,12 @@ async fn openapi_spec() -> Json<Value> {
         "summary": "Metadata storage readiness",
         "responses": {"200":{"description":"Available"}, "503":{"description":"Storage unavailable or probe timed out"}}
     }}));
+    paths.insert("/writez".into(), json!({"get": {
+        "tags": ["Observability & OTLP"],
+        "summary": "Whether this member accepts publications",
+        "description": "In a quorum cluster only the leader answers 200, and only while it reaches a majority.",
+        "responses": {"200":{"description":"Accepts publications"}, "503":{"description":"Follower, no majority, or storage unavailable"}}
+    }}));
     if let Some(route) = paths.get_mut("/v1/namespaces/{ns}/streams/{stream}/events") {
         describe_event_pages(&mut route["get"]);
         route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Retry with backoff and the same event ID."});

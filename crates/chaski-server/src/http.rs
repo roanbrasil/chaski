@@ -103,6 +103,7 @@ fn broker_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/writez", get(writez))
         .route(
             "/admin/v1/streams/{ns}/{name}/ack-receipt",
             get(ack_receipt),
@@ -141,7 +142,17 @@ fn broker_router(state: AppState) -> Router {
 }
 
 async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
-    if state.broker.storage_ready().await {
+    available(state.broker.storage_ready().await)
+}
+
+/// Whether this member takes publications now. In a cluster only the leader does, and only while
+/// it reaches a majority.
+async fn writez(State(state): State<AppState>) -> impl IntoResponse {
+    available(state.broker.can_publish().await && state.broker.storage_ready().await)
+}
+
+fn available(yes: bool) -> impl IntoResponse {
+    if yes {
         (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
     } else {
         (

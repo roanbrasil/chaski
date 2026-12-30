@@ -331,7 +331,7 @@ Packages under `chaski.v1`:
 | **AI Gateway** | `/ai/v1/chat/completions`, `/ai/v1/embeddings`, `/ai/v1/models` | **OpenAI-compatible** HTTP + SSE streaming |
 | **A2A Gateway** | `/.well-known/agent-card.json`, `/a2a/v1/...` | **A2A v1.0** (JSON-RPC 2.0, HTTP+JSON REST, SSE) |
 | **MCP Gateway** | `/mcp` | **MCP 2026-07-28** Stateless Streamable HTTP + `subscriptions/listen` |
-| **Observability** | `/metrics`, `/healthz`, `/readyz` | Prometheus exposition format + Kubernetes probes |
+| **Observability** | `/metrics`, `/healthz`, `/readyz`, `/writez` | Prometheus exposition format + Kubernetes probes |
 | **Embedded Web Console** | `/ui/*` (and `/` redirect) | React + TypeScript SPA embedded into `chaski-server` binary |
 
 ### 6.3 Embedded Web Console (`web/`)
