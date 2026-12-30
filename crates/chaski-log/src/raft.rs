@@ -31,7 +31,7 @@ use crate::types::{
 
 pub use capture::SnapshotReport;
 pub(crate) use capture::restore_journal;
-pub use node::RaftNode;
+pub use node::{Append, RaftNode};
 pub use types::{
     AppendEntriesRequest, AppendEntriesResponse, Applied, LeaderTerm, Proposal, RequestVoteRequest,
     RequestVoteResponse, TypeConfig,

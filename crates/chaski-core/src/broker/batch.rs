@@ -8,6 +8,7 @@ use chaski_log::{
 use chaski_proto::v1::CloudEventEnvelope;
 use futures::future::join_all;
 
+use super::replication::NewEvent;
 use super::{Broker, PublishOutcome, publish_slot, sha256_hex};
 use crate::envelope::{into_log_record, normalize_envelope, normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
@@ -20,7 +21,7 @@ pub struct BatchOutcome {
     /// Every event before the first one that failed.
     pub confirmed: Vec<PublishOutcome>,
     /// Why the next event failed. Later events are not reported. In a stream with several
-    /// partitions they may be stored, and publishing them again is safe.
+    /// partitions and in a cluster they may be stored, and publishing them again is safe.
     pub error: Option<BrokerError>,
 }
 
@@ -122,9 +123,8 @@ impl Broker {
                 namespace: id.namespace.clone(),
                 name: id.name.clone(),
             })?;
-        let special = self.raft().is_some()
-            || meta.fork.is_some()
-            || events.iter().any(|event| event.deliver_at_ns > now_ns());
+        let special =
+            meta.fork.is_some() || events.iter().any(|event| event.deliver_at_ns > now_ns());
         if special || events.len() < 2 {
             for event in events {
                 let admission = Arc::clone(&admission);
@@ -186,6 +186,9 @@ impl Broker {
     ) -> BrokerResult<()> {
         if ready.is_empty() {
             return Ok(());
+        }
+        if self.raft().is_some() {
+            return self.publish_replicated(meta, ready, confirmed).await;
         }
         let id = &target.id;
         self.ensure_receipts(id).await?;
@@ -290,6 +293,68 @@ impl Broker {
             confirmed.push(outcome);
         }
         Ok(())
+    }
+
+    /// Stores events with different IDs in a cluster. The rounds of consensus carry them together.
+    ///
+    /// No lock is held, as for a single event: the log decides which of two repetitions is first.
+    async fn publish_replicated(
+        &self,
+        meta: &StreamMetadata,
+        ready: Vec<Ready>,
+        confirmed: &mut Vec<PublishOutcome>,
+    ) -> BrokerResult<()> {
+        let id = meta.config.id();
+        let mut known = Vec::with_capacity(ready.len());
+        let mut new = Vec::new();
+        let mut conflict = None;
+        for item in ready {
+            let message_id = item.event.id.clone();
+            let receipt = match self.recent_receipt(&id, &message_id) {
+                Some(recent) => Some(recent),
+                None => self.find_receipt(meta, &message_id).await?,
+            };
+            let Some(receipt) = receipt else {
+                let partition =
+                    self.select_partition(&item.event.partition_key, meta.config.partitions);
+                known.push(None);
+                new.push(NewEvent {
+                    partition,
+                    message_id,
+                    payload_sha256: item.payload_sha256,
+                    record: into_log_record(item.event),
+                });
+                continue;
+            };
+            if !receipt.payload_sha256.is_empty() && receipt.payload_sha256 != item.payload_sha256 {
+                conflict = Some(BrokerError::IdempotencyConflict {
+                    message_id,
+                    expected_sha256: receipt.payload_sha256,
+                    actual_sha256: item.payload_sha256,
+                });
+                break;
+            }
+            known.push(Some(PublishOutcome {
+                message_id,
+                partition: receipt.partition,
+                sequence: receipt.sequence,
+                timestamp_ns: receipt.timestamp_ns,
+                deduplicated: true,
+            }));
+        }
+        let stored = if new.is_empty() {
+            Vec::new()
+        } else {
+            self.replicate_all(&id, meta, new).await?
+        };
+        let mut stored = stored.into_iter();
+        for outcome in known {
+            match outcome.map(Ok).or_else(|| stored.next()) {
+                Some(outcome) => confirmed.push(outcome?),
+                None => return Ok(()),
+            }
+        }
+        conflict.map_or(Ok(()), Err)
     }
 
     async fn store_part(
