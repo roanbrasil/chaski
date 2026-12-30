@@ -158,6 +158,57 @@ async fn consumer_group_ack_nack_and_dlq() {
 }
 
 #[tokio::test]
+async fn a_delayed_event_that_cannot_be_stored_does_not_hold_up_others() {
+    let dir = tempdir().unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    for name in ["broken", "fine"] {
+        broker
+            .create_stream(StreamConfig::new("default", name))
+            .unwrap();
+    }
+    let due = now_ns() + 5_000_000_000;
+    // More than one pass handles, all due before the event of the other stream.
+    for i in 0..130 {
+        let mut event = make_event(&format!("broken-{i}"), "", "x");
+        event.deliver_at_ns = due;
+        broker.publish("default", "broken", event).await.unwrap();
+    }
+    let mut event = make_event("fine", "", "x");
+    event.deliver_at_ns = now_ns().max(due) + 1_000_000;
+    broker.publish("default", "fine", event).await.unwrap();
+    broker.close(WAIT).await.unwrap();
+
+    // A file where the partition belongs makes every append to the stream fail.
+    let partition = dir.path().join("streams/default/broken/p0000");
+    let aside = dir.path().join("aside");
+    std::fs::rename(&partition, &aside).unwrap();
+    std::fs::write(&partition, "").unwrap();
+    let broker = Broker::open(dir.path()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+
+    let count = async |stream: &str| {
+        let events = broker.read_events("default", stream, 1, 500).await;
+        events.map_or(0, |events| events.len())
+    };
+    while count("fine").await == 0 {
+        assert!(std::time::Instant::now() < deadline, "the event waits");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(broker.failing_delayed_events() > 0);
+    assert_eq!(count("broken").await, 0);
+
+    // Once the cause is gone, each event arrives once.
+    std::fs::remove_file(&partition).unwrap();
+    std::fs::rename(&aside, &partition).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while broker.failing_delayed_events() > 0 || count("broken").await < 130 {
+        assert!(std::time::Instant::now() < deadline, "not tried again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(count("broken").await, 130);
+}
+
+#[tokio::test]
 async fn delayed_delivery_and_request_reply() {
     let dir = tempdir().unwrap();
     let broker = Broker::open(dir.path()).unwrap();

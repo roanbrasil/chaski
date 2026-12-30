@@ -140,6 +140,17 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
 
     let _ = writeln!(
         out,
+        "# HELP chaski_delayed_events_failing Due delayed events that could not be stored yet."
+    );
+    let _ = writeln!(out, "# TYPE chaski_delayed_events_failing gauge");
+    let _ = writeln!(
+        out,
+        "chaski_delayed_events_failing {}",
+        state.broker.failing_delayed_events()
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP chaski_stream_messages_total Messages stored per stream."
     );
     let _ = writeln!(out, "# TYPE chaski_stream_messages_total gauge");
