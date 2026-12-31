@@ -789,7 +789,8 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Read due schedules without removing them. Includes legacy keys.
+    /// Read up to `limit` due schedules, except those that `skip` names by key, without removing
+    /// them. Includes legacy keys.
     ///
     /// # Errors
     /// Returns storage or decoding errors.
@@ -797,12 +798,19 @@ impl MetaStore {
         &self,
         now_ns: i64,
         limit: usize,
+        skip: impl Fn(&str) -> bool,
     ) -> LogResult<Vec<(String, DelayedRecord)>> {
         let tx = self.db.begin_read().map_err(meta_error)?;
         let table = tx.open_table(DELAYED_TABLE).map_err(meta_error)?;
         let mut due = Vec::new();
-        for entry in table.iter().map_err(meta_error)?.take(limit) {
+        for entry in table.iter().map_err(meta_error)? {
             let (key, value) = entry.map_err(meta_error)?;
+            if skip(key.value()) {
+                continue;
+            }
+            if due.len() == limit {
+                break;
+            }
             let record: DelayedRecord = serde_json::from_str(value.value())?;
             if record.deliver_at_ns > now_ns {
                 break;

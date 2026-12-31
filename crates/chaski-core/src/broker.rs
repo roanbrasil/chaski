@@ -7,15 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use chaski_log::{
-    CompactionStats, DelayedRecord, EmbeddedLogStore, InFlightRecord, LogRecord, LogStore,
-    MetaStore, StoredRecord, StreamConfig, StreamId, StreamMetadata,
+    CompactionStats, DelayedRecord, EmbeddedLogStore, InFlightRecord, LogStore, MetaStore,
+    StoredRecord, StreamConfig, StreamId, StreamMetadata,
 };
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, mpsc};
-use tracing::{debug, warn};
+use tracing::warn;
 use twox_hash::XxHash3_64;
 use uuid::Uuid;
 
@@ -31,6 +30,7 @@ use crate::receipts::SETTLE_TICKS;
 mod batch;
 mod close;
 mod consumer;
+mod delayed;
 mod replication;
 pub use batch::BatchOutcome;
 pub use replication::ControlHandler;
@@ -173,6 +173,7 @@ pub struct Broker {
     delivery_locks: [tokio::sync::Mutex<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
+    pub(crate) delayed_failures: delayed::Failures,
     /// Receipts stored since the last durable commit.
     pub(crate) stored: AtomicUsize,
     notifiers: RwLock<HashMap<StreamId, broadcast::Sender<LiveEvent>>>,
@@ -375,6 +376,7 @@ impl Broker {
             delivery_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
+            delayed_failures: delayed::Failures::default(),
             stored: AtomicUsize::new(0),
             notifiers: RwLock::new(HashMap::new()),
             schema_validator: RwLock::new(None),
@@ -1160,59 +1162,6 @@ impl Broker {
         } else {
             Ok(self.log.append(id, partition, policy, records).await?)
         }
-    }
-
-    async fn promote_due_delayed(&self) -> BrokerResult<()> {
-        let due = self.meta.due_delayed(now_ns(), 128)?;
-        for (key, item) in due {
-            let id = StreamId::new(&item.namespace, &item.stream);
-            let _guard = self.lock_message(&id, &item.id).await?;
-            let Some(meta) = self.meta.get_stream(&id)? else {
-                self.meta.finish_delayed(&key)?;
-                continue;
-            };
-            let existing = self.meta.get_idempotency(&id, &item.id)?;
-            if existing.as_ref().is_some_and(|r| r.sequence != 0) {
-                self.meta.finish_delayed(&key)?;
-                continue;
-            }
-            let key_str = String::from_utf8_lossy(&item.key);
-            let partition = existing.map_or_else(
-                || self.select_partition(&key_str, meta.config.partitions),
-                |r| r.partition,
-            );
-            let payload_sha256 = sha256_hex(&item.payload);
-            let rec = LogRecord {
-                key: Bytes::from(item.key),
-                headers: Bytes::from(item.headers),
-                payload: Bytes::from(item.payload),
-                timestamp_ns: now_ns(),
-                ttl_ms: item.ttl_ms,
-                deliver_at_ns: 0,
-            };
-            let receipt = self
-                .log
-                .append(&id, partition, chaski_log::FsyncPolicy::Always, vec![rec])
-                .await?;
-            let settled = chaski_log::IdempotencyRecord {
-                partition,
-                sequence: receipt.first_sequence,
-                timestamp_ns: receipt.timestamp_ns,
-                payload_sha256,
-            };
-            self.commits
-                .publish_for(
-                    &id,
-                    &item.id,
-                    &settled,
-                    self.raft().is_none().then_some(meta.stream_id.as_str()),
-                )
-                .await?;
-            self.meta.finish_delayed(&key)?;
-            self.notify_stream(&id).await;
-            debug!(stream = %id, seq = receipt.first_sequence, "promoted delayed message");
-        }
-        Ok(())
     }
 
     fn select_partition(&self, partition_key: &str, partitions: u32) -> u32 {

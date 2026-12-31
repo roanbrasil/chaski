@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The console built into the server is up to date again. It was not rebuilt after the last changes to its source.
 - Windows created with the CLI, the SDKs or the console use the given `max_events`, `max_wait_ms` and `debounce_ms`. Before, the server ignored these names and used 10 events and 5 seconds. With `debounce_ms` a window ends after that much quiet time, at the latest after `max_wait_ms`.
+- A delayed event that cannot be stored no longer holds up the delayed events after it. The broker tries it again after 1 second, then with growing pauses of up to 1 minute, and logs each attempt. The metric `chaski_delayed_events_failing` counts such events.
 - A leader that lost contact with the majority of its quorum cluster answers a publication with `NoQuorum`. When the contact was lost for longer than the leader's lease, the publication waited until the contact was back.
 - An interruption while an object was stored (`POST /admin/v1/objects`) could leave a damaged object, and storing it again did not repair it. Objects are now synced to disk before the answer, and storing the content again replaces a damaged one.
 - ChaskiDB: after a crash, a search could use the previous vector of a node that was changed since the last checkpoint. Changed and deleted nodes are now compared at startup.
