@@ -39,6 +39,8 @@ pub(super) struct Peer {
     pub(super) vote_sent: Option<Instant>,
     /// Newest vote request that was answered or failed.
     pub(super) vote_settled: Option<Instant>,
+    /// Until when an unanswered request for a real vote counts. Not set for a pre-vote.
+    ballot_open: Option<Instant>,
     /// Payload bytes that one batch may carry, once a batch showed what the link can take.
     batch_bytes: Option<usize>,
 }
@@ -188,14 +190,34 @@ impl PeerClient {
         pre_vote: bool,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         let sent = Instant::now();
-        self.links.update(self.target, |p| p.vote_sent = Some(sent));
+        // The peer writes a vote to disk before it answers. A pre-vote for the next term would be
+        // answered along with it, and the core would drop the election that the vote decides.
+        // On a disk that stays slow, no election would ever end.
+        let deadline = sent + self.links.timing.rpc_timeout;
+        let mut waits = false;
+        self.links.update(self.target, |p| {
+            waits = pre_vote && p.ballot_open.is_some_and(|until| until > sent);
+            if !waits {
+                p.vote_sent = Some(sent);
+            }
+            if !pre_vote {
+                p.ballot_open = Some(deadline);
+            }
+        });
+        if waits {
+            return Err(unreachable("the peer has not answered the last vote request").into());
+        }
         let call = self
             .links
             .transport
             .request_vote(self.target, RequestVoteRequest { pre_vote, request });
         let reply = tokio::time::timeout(self.links.timing.rpc_timeout, call).await;
-        self.links
-            .update(self.target, |p| p.vote_settled = Some(sent));
+        self.links.update(self.target, |p| {
+            p.vote_settled = Some(sent);
+            if !pre_vote && p.ballot_open == Some(deadline) {
+                p.ballot_open = None;
+            }
+        });
         match reply {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(e)) => Err(unreachable(e).into()),
@@ -316,8 +338,10 @@ impl RaftNetworkV2<TypeConfig> for PeerClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::{AppendEntriesResponse, LogError, LogResult, RequestVoteResponse};
 
     #[test]
     fn a_batch_shrinks_after_a_timeout_and_grows_while_the_link_keeps_up() {
@@ -330,5 +354,64 @@ mod tests {
         // A small or a slow batch proves nothing about a larger one.
         assert_eq!(next_batch(1000, 4000, 100, fast, rpc), 1000);
         assert_eq!(next_batch(1000, 4000, 900, Some(rpc / 2), rpc), 1000);
+    }
+
+    /// Answers pre-votes at once. Real votes wait for a permit, like a peer with a slow disk.
+    #[derive(Debug)]
+    struct SlowVotes(tokio::sync::Semaphore);
+
+    #[async_trait::async_trait]
+    impl RaftTransport for SlowVotes {
+        async fn request_vote(
+            &self,
+            _: NodeId,
+            req: RequestVoteRequest,
+        ) -> LogResult<RequestVoteResponse> {
+            if !req.pre_vote {
+                self.0.acquire().await.unwrap().forget();
+            }
+            Ok(VoteResponse::new(req.request.vote, None, true))
+        }
+
+        async fn append_entries(
+            &self,
+            _: NodeId,
+            _: AppendEntriesRequest,
+        ) -> LogResult<AppendEntriesResponse> {
+            Err(LogError::Raft("not used".to_owned()))
+        }
+    }
+
+    /// The answer to a pre-vote would end the election that the open vote is about to decide.
+    #[tokio::test]
+    async fn no_pre_vote_overtakes_a_vote_that_is_still_open() {
+        let transport = Arc::new(SlowVotes(tokio::sync::Semaphore::new(0)));
+        let links = |rpc_timeout| {
+            let timing = RaftTiming {
+                rpc_timeout,
+                ..RaftTiming::default()
+            };
+            Arc::new(Links::new(Arc::clone(&transport) as _, timing, &[2, 3]))
+        };
+        let ask = |links: &Arc<Links>, target, term, pre_vote| {
+            let links = Arc::clone(links);
+            let request = RequestVoteRequest::new(term, 1, 0, 0).request;
+            async move { PeerClient { target, links }.ballot(request, pre_vote).await }
+        };
+
+        let patient = links(Duration::from_secs(120));
+        assert!(ask(&patient, 2, 1, true).await.is_ok());
+        let vote = tokio::spawn(ask(&patient, 2, 1, false));
+        tokio::task::yield_now().await;
+        assert!(ask(&patient, 2, 2, true).await.is_err());
+        assert!(ask(&patient, 3, 2, true).await.is_ok(), "peer 3 has none");
+        transport.0.add_permits(1);
+        assert!(vote.await.unwrap().is_ok());
+        assert!(ask(&patient, 2, 2, true).await.is_ok());
+
+        // A vote that is never answered stops nothing after its own time limit.
+        let hasty = links(Duration::from_millis(20));
+        assert!(ask(&hasty, 2, 1, false).await.is_err());
+        assert!(ask(&hasty, 2, 2, true).await.is_ok());
     }
 }
