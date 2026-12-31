@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use chaski_log::StreamConfig;
 use chaski_proto::v1::broker_service_client::BrokerServiceClient;
-use chaski_proto::v1::{AckRequest, ClientControl, SubscribeRequest, client_control};
+use chaski_proto::v1::{
+    AckRequest, ClientControl, CloudEventEnvelope, PublishRequest, SubscribeRequest, client_control,
+};
 use chaski_server::{RunningServer, ServerConfig, spawn_server};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -321,6 +323,74 @@ async fn an_agent_key_stays_inside_its_namespace_on_mcp() {
     let stored = |ns: &'static str| node.running.broker.read_events(ns, "orders", 1, 10);
     assert_eq!(stored("red").await.unwrap().len(), 1);
     assert_eq!(stored("blue").await.unwrap().len(), 0);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn one_agent_key_works_on_every_protocol_only_inside_its_namespace() {
+    let dir = tempdir().unwrap();
+    let node = Node::start(dir.path()).await;
+    node.stream("red", "orders");
+    node.stream("blue", "orders");
+    let admin = node.enforce().await;
+    let (red, _) = node.key(Some(&admin), "agent:red", "red", "agent").await;
+    let mut grpc = BrokerServiceClient::connect(format!("http://{}", node.running.grpc_addr))
+        .await
+        .unwrap();
+
+    for (namespace, allowed) in [("red", true), ("blue", false)] {
+        let events = format!("/v1/namespaces/{namespace}/streams/orders/events");
+        let event = json!({ "event_type": "order.created", "payload": { "via": "http" } });
+        let (status, body) = node.post(&events, Some(&red), event).await;
+        let expected = if allowed {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "HTTP in {namespace}: {body}");
+
+        let mut request = tonic::Request::new(PublishRequest {
+            namespace: namespace.into(),
+            stream: "orders".into(),
+            event: Some(CloudEventEnvelope {
+                event_type: "order.created".into(),
+                payload: br#"{"via":"grpc"}"#.to_vec().into(),
+                ..Default::default()
+            }),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {red}").parse().unwrap());
+        let refusal = grpc.publish(request).await.err().map(|e| e.code());
+        let expected = (!allowed).then_some(tonic::Code::PermissionDenied);
+        assert_eq!(refusal, expected, "gRPC in {namespace}");
+
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "chaski_publish",
+            "arguments": { "namespace": namespace, "stream": "orders",
+                           "event_type": "order.created", "payload": { "via": "mcp" } }
+        }});
+        let (_, body) = node.post("/mcp", Some(&red), call).await;
+        let done = body["error"].is_null() && body["result"]["isError"] != json!(true);
+        assert_eq!(done, allowed, "MCP in {namespace}: {body}");
+
+        let message = json!({ "namespace": namespace,
+            "message": { "role": "user", "parts": [{ "text": "hi" }] } });
+        let (status, body) = node.post("/a2a/v1/message:send", Some(&red), message).await;
+        let expected = if allowed {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(status, expected, "A2A in {namespace}: {body}");
+
+        let stored = node.running.broker.read_events(namespace, "orders", 1, 10);
+        assert_eq!(
+            stored.await.unwrap().len(),
+            if allowed { 3 } else { 0 },
+            "events stored in {namespace}"
+        );
+    }
     node.stop().await;
 }
 
