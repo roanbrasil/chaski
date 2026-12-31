@@ -817,7 +817,8 @@ impl RaftNode {
     ///
     /// On a leader it refuses while any member has not matched `upto`. A follower cannot know
     /// that, so the caller guarantees that no member will need these entries again: a node that
-    /// is behind the base cannot be caught up until snapshots can be transferred.
+    /// is behind the base cannot be caught up until snapshots can be transferred. The caller also
+    /// keeps `upto` at or below [`ApplyHook::applied_index`]: a restart replays the entries above.
     ///
     /// # Errors
     /// Needs a durable, healthy node; fails if a member still needs the entries or the write fails.

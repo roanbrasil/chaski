@@ -1084,3 +1084,117 @@ async fn assert_dead_lettered(broker: &std::sync::Arc<Broker>) {
     .await
     .unwrap();
 }
+
+/// Every message to a peer takes a while, as on a real network.
+#[derive(Debug)]
+struct DistantPeers(chaski_log::InMemoryNodeTransport);
+
+#[async_trait::async_trait]
+impl chaski_log::RaftTransport for DistantPeers {
+    async fn request_vote(
+        &self,
+        target: chaski_log::NodeId,
+        req: chaski_log::RequestVoteRequest,
+    ) -> chaski_log::LogResult<chaski_log::RequestVoteResponse> {
+        self.0.request_vote(target, req).await
+    }
+    async fn append_entries(
+        &self,
+        target: chaski_log::NodeId,
+        req: chaski_log::AppendEntriesRequest,
+    ) -> chaski_log::LogResult<chaski_log::AppendEntriesResponse> {
+        if !req.request.entries.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.0.append_entries(target, req).await
+    }
+}
+
+const EVENTS: u64 = 200;
+
+/// A cluster over a slow network whose first member leads and holds [`EVENTS`] events in `jobs`.
+async fn distant_cluster() -> TestCluster {
+    let cluster = quorum_cluster_with(|inner| std::sync::Arc::new(DistantPeers(inner))).await;
+    let (_, _, brokers, nodes) = &cluster;
+    let broker = &brokers[0];
+    assert!(nodes[0].start_election().await);
+    broker
+        .create_stream_replicated(StreamConfig::new("default", "jobs"))
+        .await
+        .unwrap();
+    for n in 0..EVENTS {
+        let event = make_event(&format!("e{n}"), "k", "x");
+        broker.publish("default", "jobs", event).await.unwrap();
+    }
+    cluster
+}
+
+#[tokio::test]
+async fn a_cluster_delivers_and_acknowledges_records_together() {
+    let (_root, _network, brokers, _nodes) = distant_cluster().await;
+    let broker = &brokers[0];
+    let mut rx = broker
+        .subscribe(SubscriptionOptions {
+            max_in_flight: 100,
+            ..group_options("g", "worker")
+        })
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let mut acks = tokio::task::JoinSet::new();
+    let mut last = std::collections::HashMap::new();
+    for _ in 0..EVENTS {
+        let d = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.delivery_attempt, 1);
+        let before = last.insert(d.partition, d.sequence).unwrap_or(0);
+        assert_eq!(d.sequence, before + 1);
+        let broker = broker.clone();
+        acks.spawn(async move {
+            broker
+                .ack_async("default", "jobs", "g", &d.delivery_id)
+                .await
+        });
+    }
+    while let Some(done) = acks.join_next().await {
+        assert!(done.unwrap().unwrap());
+    }
+    // One at a time takes three messages of 20 ms per record: at least 12 seconds.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(6), "took {took:?}");
+    let left = broker.list_group_in_flight("default", "jobs", "g").unwrap();
+    assert_eq!(left, vec![]);
+}
+
+#[tokio::test]
+async fn a_cluster_redelivers_the_records_of_a_lost_consumer_together() {
+    let (_root, _network, brokers, _nodes) = distant_cluster().await;
+    let broker = &brokers[0];
+    let options = |consumer: &str, visibility_timeout_ms| SubscriptionOptions {
+        max_in_flight: 200,
+        visibility_timeout_ms,
+        ..group_options("g", consumer)
+    };
+    let mut lost = broker.subscribe(options("lost", 3_000)).await.unwrap();
+    for _ in 0..EVENTS {
+        let next = tokio::time::timeout(Duration::from_secs(10), lost.recv()).await;
+        next.unwrap().unwrap();
+    }
+    drop(lost);
+
+    let mut rx = broker.subscribe(options("next", 60_000)).await.unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let mut first = None;
+    while seen.len() < 200 {
+        let next = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        let d = next.unwrap().unwrap();
+        first.get_or_insert_with(std::time::Instant::now);
+        assert!(d.delivery_attempt >= 2);
+        assert!(seen.insert((d.partition, d.sequence)));
+    }
+    // One at a time takes two messages of 20 ms per record: at least 8 seconds.
+    let took = first.unwrap().elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+}

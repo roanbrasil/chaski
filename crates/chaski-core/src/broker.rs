@@ -12,6 +12,7 @@ use chaski_log::{
     StoredRecord, StreamConfig, StreamId, StreamMetadata,
 };
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
+use futures::future::join_all;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedMutexGuard, RwLock, broadcast, mpsc};
 use tracing::warn;
@@ -170,8 +171,9 @@ pub struct Broker {
     /// Set once receipts and log agree again after a restart.
     pub(crate) receipts_checked:
         tokio::sync::OnceCell<HashMap<StreamId, tokio::sync::OnceCell<()>>>,
-    // Keep a handoff, its ACK/NACK and expiration ordered on this leader.
-    delivery_locks: [tokio::sync::Mutex<()>; 128],
+    // Keep handoffs, NACKs and expiration ordered on this leader. ACKs share the lock: they only
+    // have to wait for a handoff that is still being replicated.
+    delivery_locks: [RwLock<()>; 128],
     members: RwLock<HashMap<(StreamId, String), Vec<Uuid>>>,
     rr_counter: AtomicU64,
     pub(crate) delayed_failures: delayed::Failures,
@@ -198,6 +200,9 @@ pub(crate) fn publish_slot(id: &str) -> usize {
     let [low, high, ..] = XxHash3_64::oneshot(id.as_bytes()).to_le_bytes();
     usize::from(u16::from_le_bytes([low, high])) % PUBLISH_LOCKS
 }
+
+/// Records that one step of a cluster delivery covers at most.
+const MAX_HANDOFF: usize = 64;
 
 fn delivery_slot(id: &str) -> usize {
     usize::from(XxHash3_64::oneshot(id.as_bytes()).to_le_bytes()[0]) % 128
@@ -312,6 +317,8 @@ impl Broker {
         let dir = root.join(crate::cluster_snapshot::QUORUM_DIR);
         let store = Arc::new(EmbeddedLogStore::open(&dir)?);
         let broker = Self::open_backend(&dir, false, None, Some(Arc::clone(&store)))?;
+        // The journal replays what is above the applied marker, which goes into the same store.
+        broker.meta.journal_groups();
         for (prefix, handler) in handlers {
             broker.register_control_handler(&prefix, handler)?;
         }
@@ -375,7 +382,7 @@ impl Broker {
             meta,
             publish_locks: (0..PUBLISH_LOCKS).map(|_| Arc::default()).collect(),
             receipts_checked: tokio::sync::OnceCell::new(),
-            delivery_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            delivery_locks: std::array::from_fn(|_| RwLock::new(())),
             members: RwLock::default(),
             rr_counter: AtomicU64::new(0),
             delayed_failures: delayed::Failures::default(),
@@ -1401,11 +1408,15 @@ impl Broker {
         &self,
         id: &StreamId,
         group: &str,
-    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    ) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        Some(self.delivery_lock(id, group)?.write().await)
+    }
+
+    /// The lock of a group's deliveries, in cluster mode.
+    fn delivery_lock(&self, id: &StreamId, group: &str) -> Option<&RwLock<()>> {
         self.raft()?;
         // Groups of the same name on other streams have nothing to wait for.
-        let slot = delivery_slot(&format!("{id}\0{group}"));
-        Some(self.delivery_locks[slot].lock().await)
+        Some(&self.delivery_locks[delivery_slot(&format!("{id}\0{group}"))])
     }
 
     // A zero deadline reserves a cursor position and records the number of
@@ -1419,45 +1430,113 @@ impl Broker {
         }
     }
 
+    /// Sends reserved records to the consumer in order, then replicates their deadlines together.
     async fn handoff(
         &self,
         id: &StreamId,
         group: &str,
-        lease: &InFlightRecord,
+        reserved: Vec<(InFlightRecord, CloudEventEnvelope)>,
         visibility: i64,
         tx: &mpsc::Sender<Delivery>,
-        event: CloudEventEnvelope,
     ) -> bool {
         if self.require_leader().is_err() {
             return false;
         }
-        let attempt = if lease.visible_at_ns == 0 {
-            lease.attempt.saturating_add(1)
+        let mut open = true;
+        let mut sent = Vec::new();
+        for (lease, event) in reserved {
+            let attempt = if lease.visible_at_ns == 0 {
+                lease.attempt.saturating_add(1)
+            } else {
+                lease.attempt
+            };
+            let delivery = Delivery {
+                delivery_id: lease.delivery_id.clone(),
+                namespace: id.namespace.clone(),
+                stream: id.name.clone(),
+                partition: lease.partition,
+                sequence: lease.sequence,
+                delivery_attempt: attempt,
+                event: Some(event),
+                failed_answer: None,
+            };
+            if tx.send(delivery).await.is_err() {
+                open = false;
+                break;
+            }
+            if lease.visible_at_ns == 0 {
+                // The channel accepted the record. Replicate the same absolute
+                // deadline on every member, preserving the ID the client will ACK.
+                let mut active = lease.clone();
+                active.attempt = attempt;
+                active.visible_at_ns = now_ns().saturating_add(visibility);
+                sent.push((lease, active));
+            }
+        }
+        let renewed = join_all(
+            sent.iter()
+                .map(|(lease, active)| self.group_renew(id, group, lease, active)),
+        )
+        .await;
+        open && renewed.iter().all(|r| matches!(r, Ok(true)))
+    }
+
+    /// How many records one step of a delivery covers when `room` fit into the channel.
+    ///
+    /// In a cluster each step waits for a majority, so they take it together. The commit queue
+    /// batches the other mode.
+    fn step(&self, room: usize) -> usize {
+        if self.raft().is_some() {
+            room.clamp(1, MAX_HANDOFF)
         } else {
-            lease.attempt
-        };
-        let delivery = Delivery {
-            delivery_id: lease.delivery_id.clone(),
-            namespace: id.namespace.clone(),
-            stream: id.name.clone(),
-            partition: lease.partition,
-            sequence: lease.sequence,
-            delivery_attempt: attempt,
-            event: Some(event),
-            failed_answer: None,
-        };
-        if tx.send(delivery).await.is_err() {
-            return false;
+            1
         }
-        if lease.visible_at_ns == 0 {
-            // The channel accepted the record. Replicate the same absolute
-            // deadline on every member, preserving the ID the client will ACK.
-            let mut active = lease.clone();
-            active.attempt = attempt;
-            active.visible_at_ns = now_ns().saturating_add(visibility);
-            return matches!(self.group_renew(id, group, lease, &active).await, Ok(true));
+    }
+
+    /// Takes over expired deliveries and sends them again. The flag tells whether any was sent;
+    /// `None` ends the subscription.
+    async fn redeliver(
+        &self,
+        id: &StreamId,
+        group: &str,
+        opts: &SubscriptionOptions,
+        due: Vec<(InFlightRecord, CloudEventEnvelope)>,
+        visibility: i64,
+        tx: &mpsc::Sender<Delivery>,
+    ) -> Option<bool> {
+        let mut any = false;
+        let mut due = due.into_iter().peekable();
+        while due.peek().is_some() {
+            // Do not hold a group lock while waiting for channel capacity.
+            // This subscription is the sole sender.
+            if tx.capacity() == 0 && tx.reserve().await.is_err() {
+                return None;
+            }
+            let batch: Vec<_> = due.by_ref().take(self.step(tx.capacity())).collect();
+            let _guard = self.delivery_guard(id, group).await;
+            let taken = join_all(batch.into_iter().map(|(old, event)| async move {
+                let mut lease = old.clone();
+                lease.delivery_id = Uuid::now_v7().to_string();
+                if self.raft().is_none() {
+                    lease.attempt = lease.attempt.saturating_add(1);
+                }
+                lease.consumer_id.clone_from(&opts.consumer_id);
+                lease.visible_at_ns = self.initial_deadline(visibility);
+                // It fails for a record that was acknowledged meanwhile.
+                matches!(self.group_renew(id, group, &old, &lease).await, Ok(true))
+                    .then_some((lease, event))
+            }))
+            .await;
+            let taken: Vec<_> = taken.into_iter().flatten().collect();
+            if taken.is_empty() {
+                continue;
+            }
+            if !self.handoff(id, group, taken, visibility, tx).await {
+                return None;
+            }
+            any = true;
         }
-        true
+        Some(any)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1506,7 +1585,8 @@ impl Broker {
 
             // 1. Check expired in-flight deliveries for redelivery or DLQ.
             if let Ok(in_flight) = self.meta.list_in_flight(&id, &group) {
-                for mut item in in_flight {
+                let mut due = Vec::new();
+                for item in in_flight {
                     if !owns(item.partition) || item.visible_at_ns > current_ns {
                         continue;
                     }
@@ -1545,29 +1625,20 @@ impl Broker {
                         }
                         continue;
                     }
-                    // Do not hold a group lock while waiting for channel capacity.
-                    // This subscription is the sole sender.
-                    if tx.capacity() == 0 && tx.reserve().await.is_err() {
-                        return;
-                    }
-                    let _guard = self.delivery_guard(&id, &group).await;
                     if let Ok(env) = stored_record_to_envelope(rec) {
-                        let old = item.clone();
-                        item.delivery_id = Uuid::now_v7().to_string();
-                        if self.raft().is_none() {
-                            item.attempt = item.attempt.saturating_add(1);
-                        }
-                        item.consumer_id.clone_from(&opts.consumer_id);
-                        item.visible_at_ns = self.initial_deadline(vis_ns);
-                        if !matches!(self.group_renew(&id, &group, &old, &item).await, Ok(true)) {
-                            continue;
-                        }
-
-                        if !self.handoff(&id, &group, &item, vis_ns, &tx, env).await {
-                            return;
-                        }
-                        delivered_any = true;
+                        due.push((item, env));
                     }
+                    if due.len() == self.step(MAX_HANDOFF) {
+                        let due = std::mem::take(&mut due);
+                        match self.redeliver(&id, &group, &opts, due, vis_ns, &tx).await {
+                            Some(any) => delivered_any |= any,
+                            None => return,
+                        }
+                    }
+                }
+                match self.redeliver(&id, &group, &opts, due, vis_ns, &tx).await {
+                    Some(any) => delivered_any |= any,
+                    None => return,
                 }
             }
 
@@ -1633,7 +1704,8 @@ impl Broker {
                             )
                             .await;
                     }
-                    for rec in records {
+                    let mut records = records.into_iter().peekable();
+                    while let Some(rec) = records.peek() {
                         if rec.is_expired(current_ns) {
                             if !matches!(
                                 self.group_advance(&id, &group, p, Some(cursor), rec.sequence)
@@ -1644,36 +1716,63 @@ impl Broker {
                             }
                             cursor = rec.sequence;
                             delivered_any = true;
+                            records.next();
                             continue;
                         }
-                        let Ok(env) = stored_record_to_envelope(&rec) else {
-                            return;
-                        };
                         if tx.capacity() == 0 && tx.reserve().await.is_err() {
                             return;
                         }
+                        let room = self.step(tx.capacity());
+                        let mut batch = Vec::new();
+                        while batch.len() < room
+                            && let Some(rec) = records.peek()
+                            && !rec.is_expired(current_ns)
+                        {
+                            let Ok(env) = stored_record_to_envelope(rec) else {
+                                if batch.is_empty() {
+                                    return;
+                                }
+                                // The records before this one are still delivered.
+                                break;
+                            };
+                            let lease = InFlightRecord {
+                                delivery_id: Uuid::now_v7().to_string(),
+                                partition: p,
+                                sequence: rec.sequence,
+                                consumer_id: opts.consumer_id.clone(),
+                                attempt: u32::from(self.raft().is_none()),
+                                visible_at_ns: self.initial_deadline(vis_ns),
+                            };
+                            batch.push((lease, env));
+                            records.next();
+                        }
                         let _guard = self.delivery_guard(&id, &group).await;
-                        let lease = InFlightRecord {
-                            delivery_id: Uuid::now_v7().to_string(),
-                            partition: p,
-                            sequence: rec.sequence,
-                            consumer_id: opts.consumer_id.clone(),
-                            attempt: u32::from(self.raft().is_none()),
-                            visible_at_ns: self.initial_deadline(vis_ns),
-                        };
-                        if !matches!(
-                            self.group_dispatch(&id, &group, cursor, &lease).await,
-                            Ok(true)
-                        ) {
+                        // Each reservation names the cursor that the one before it leaves, so
+                        // after one that fails none takes effect.
+                        let before = std::iter::once(cursor)
+                            .chain(batch.iter().map(|(lease, _)| lease.sequence));
+                        let reserved =
+                            join_all(batch.iter().zip(before).map(|((lease, _), cursor)| {
+                                self.group_dispatch(&id, &group, cursor, lease)
+                            }))
+                            .await;
+                        let kept = reserved
+                            .iter()
+                            .take_while(|r| matches!(r, Ok(true)))
+                            .count();
+                        let complete = kept == batch.len();
+                        batch.truncate(kept);
+                        if let Some((last, _)) = batch.last() {
+                            cursor = last.sequence;
+                            if !self.handoff(&id, &group, batch, vis_ns, &tx).await {
+                                return;
+                            }
+                            dispatched += kept;
+                            delivered_any = true;
+                        }
+                        if !complete {
                             break;
                         }
-                        cursor = rec.sequence;
-
-                        if !self.handoff(&id, &group, &lease, vis_ns, &tx, env).await {
-                            return;
-                        }
-                        dispatched += 1;
-                        delivered_any = true;
                     }
                 }
             }
@@ -1705,7 +1804,11 @@ impl Broker {
     ) -> BrokerResult<bool> {
         let _ack = chaski_log::timing::ACK.start();
         let id = StreamId::new(normalize_namespace(namespace), stream);
-        let _guard = self.delivery_guard(&id, group).await;
+        // Shared, so that acknowledgements that arrive together are replicated together.
+        let _guard = match self.delivery_lock(&id, group) {
+            Some(lock) => Some(lock.read().await),
+            None => None,
+        };
         self.ready_leader().await?;
         let receipt_at_ns = self.audit_acks.load(Ordering::Acquire).then(now_ns);
         let removed = self
