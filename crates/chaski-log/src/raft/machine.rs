@@ -26,6 +26,8 @@ pub(super) struct Progress {
     pub(super) term: AtomicU64,
     /// Applying failed, or the node is being dropped. Nothing is applied from then on.
     pub(super) stopped: AtomicBool,
+    /// Leaderships that the node has seen since it started.
+    pub(super) leaders: AtomicU64,
 }
 
 impl Progress {
