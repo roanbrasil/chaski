@@ -3,22 +3,22 @@
 //! Stores immutable prompt versions, supports instant alias promotion/rollback
 //! (e.g. `production`, `canary`, `staging`), resolves prompts by version number,
 //! alias, `latest`, or `sha256:<hex>` digest, renders `{{var}}` templates, and
-//! emits audit events to `_sys.prompts`.
+//! emits audit events to `_sys.prompts`. A version or alias is saved before it is acknowledged.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_core::{Broker, BrokerResult, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
+use crate::saved;
 
 /// System stream recording prompt version publications and alias promotions.
 pub const PROMPTS_STREAM: &str = "_sys.prompts";
@@ -99,18 +99,36 @@ pub struct RenderedPrompt {
     pub rendered: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PromptEntry {
+    namespace: String,
+    name: String,
     versions: Vec<PromptVersion>,
     aliases: HashMap<String, u32>,
 }
 
-/// Thread-safe, event-sourced Versioned Agent Prompt Registry.
+impl PromptEntry {
+    fn summary(&self) -> PromptSummary {
+        PromptSummary {
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            latest_version: self.versions.last().map_or(0, |v| v.version),
+            versions_count: self.versions.len(),
+            aliases: self.aliases.clone(),
+        }
+    }
+}
+
+/// Where a prompt is saved. No two pairs of names share a key.
+fn key(namespace: &str, name: &str) -> String {
+    json!([namespace, name]).to_string()
+}
+
+/// Thread-safe Versioned Agent Prompt Registry.
 #[derive(Debug)]
 pub struct PromptRegistry {
     broker: Arc<Broker>,
-    /// Keyed by `(namespace, name)`.
-    prompts: RwLock<HashMap<(String, String), PromptEntry>>,
+    prompts: Registry<PromptEntry>,
 }
 
 impl PromptRegistry {
@@ -119,15 +137,25 @@ impl PromptRegistry {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            prompts: RwLock::new(HashMap::new()),
+            prompts: Registry::default(),
         }
+    }
+
+    /// Restores the prompts saved in `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved prompts cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.prompts = Registry::open(durable)?;
+        Ok(self)
     }
 
     /// Publishes a new immutable prompt version, computing its SHA-256 digest and
     /// extracting `{{variable}}` placeholders.
     ///
     /// # Errors
-    /// Returns [`AgentError::InvalidArgument`] if `name` or `template` is empty.
+    /// Returns [`AgentError::InvalidArgument`] if `name` or `template` is empty, and
+    /// [`AgentError::Broker`] if the version cannot be saved.
     pub async fn register(&self, req: RegisterPromptRequest) -> AgentResult<PromptVersion> {
         let name = req.name.trim().to_owned();
         if name.is_empty() {
@@ -146,11 +174,18 @@ impl PromptRegistry {
         let sha256 = sha256_hex(req.template.as_bytes());
         let now = now_ns();
 
-        let record = {
-            let mut guard = self.prompts.write().await;
-            let entry = guard.entry((ns.clone(), name.clone())).or_default();
-            let next_version =
-                u32::try_from(entry.versions.len().saturating_add(1)).unwrap_or(u32::MAX);
+        let record = saved::change(&self.prompts, |prompts| {
+            let entry = prompts
+                .entry(key(&ns, &name))
+                .or_insert_with(|| PromptEntry {
+                    namespace: ns.clone(),
+                    name: name.clone(),
+                    ..PromptEntry::default()
+                });
+            let next_version = entry
+                .versions
+                .last()
+                .map_or(1, |v| v.version.saturating_add(1));
             let record = PromptVersion {
                 namespace: ns.clone(),
                 name: name.clone(),
@@ -171,8 +206,9 @@ impl PromptRegistry {
             {
                 entry.aliases.insert(alias.to_owned(), next_version);
             }
-            record
-        };
+            Ok(record)
+        })
+        .await?;
 
         self.emit_event(
             &ns,
@@ -190,25 +226,13 @@ impl PromptRegistry {
     }
 
     /// Lists all prompts in `namespace`, sorted by name.
-    pub async fn list(&self, namespace: &str) -> Vec<PromptSummary> {
+    #[must_use]
+    pub fn list(&self, namespace: &str) -> Vec<PromptSummary> {
         let ns = normalize_namespace(namespace);
-        let mut out: Vec<PromptSummary> = self
-            .prompts
-            .read()
-            .await
-            .iter()
-            .filter(|((entry_ns, _), _)| entry_ns == &ns)
-            .filter_map(|((_, name), entry)| {
-                let latest = entry.versions.last()?;
-                Some(PromptSummary {
-                    namespace: ns.clone(),
-                    name: name.clone(),
-                    latest_version: latest.version,
-                    versions_count: entry.versions.len(),
-                    aliases: entry.aliases.clone(),
-                })
-            })
-            .collect();
+        let mut out: Vec<PromptSummary> = self.prompts.read(|prompts| {
+            let here = prompts.values().filter(|entry| entry.namespace == ns);
+            here.map(PromptEntry::summary).collect()
+        });
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
@@ -221,16 +245,16 @@ impl PromptRegistry {
     ///
     /// # Errors
     /// Returns [`AgentError::NotFound`] if the prompt, version, alias, or digest is not found.
-    pub async fn resolve(
+    pub fn resolve(
         &self,
         namespace: &str,
         name: &str,
         reference: &str,
     ) -> AgentResult<PromptVersion> {
         let ns = normalize_namespace(namespace);
-        let guard = self.prompts.read().await;
-        let entry = guard
-            .get(&(ns, name.to_owned()))
+        let entry = self
+            .prompts
+            .get(&key(&ns, name))
             .ok_or_else(|| AgentError::NotFound(format!("prompt '{name}'")))?;
 
         let r = reference.trim();
@@ -285,7 +309,8 @@ impl PromptRegistry {
     /// Points `alias` (e.g. `"production"`) to an existing immutable `version` number.
     ///
     /// # Errors
-    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] if invalid.
+    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] if invalid, and
+    /// [`AgentError::Broker`] if the alias cannot be saved.
     pub async fn set_alias(
         &self,
         namespace: &str,
@@ -301,10 +326,9 @@ impl PromptRegistry {
         }
 
         let ns = normalize_namespace(namespace);
-        let summary = {
-            let mut guard = self.prompts.write().await;
-            let entry = guard
-                .get_mut(&(ns.clone(), name.to_owned()))
+        let summary = saved::change(&self.prompts, |prompts| {
+            let entry = prompts
+                .get_mut(&key(&ns, name))
                 .ok_or_else(|| AgentError::NotFound(format!("prompt '{name}'")))?;
 
             if !entry.versions.iter().any(|v| v.version == version) {
@@ -314,15 +338,9 @@ impl PromptRegistry {
             }
 
             entry.aliases.insert(alias.to_owned(), version);
-            let latest_version = entry.versions.last().map_or(version, |v| v.version);
-            PromptSummary {
-                namespace: ns.clone(),
-                name: name.to_owned(),
-                latest_version,
-                versions_count: entry.versions.len(),
-                aliases: entry.aliases.clone(),
-            }
-        };
+            Ok(entry.summary())
+        })
+        .await?;
 
         self.emit_event(
             &ns,
@@ -343,7 +361,7 @@ impl PromptRegistry {
     /// # Errors
     /// Returns [`AgentError::NotFound`] if the prompt/reference does not exist, or
     /// [`AgentError::InvalidArgument`] if `strict` mode detects missing variables.
-    pub async fn render(
+    pub fn render(
         &self,
         namespace: &str,
         name: &str,
@@ -351,7 +369,7 @@ impl PromptRegistry {
         variables: &HashMap<String, String>,
         strict: bool,
     ) -> AgentResult<RenderedPrompt> {
-        let prompt = self.resolve(namespace, name, reference).await?;
+        let prompt = self.resolve(namespace, name, reference)?;
         let rendered = render_template(&prompt.template, &prompt.variables, variables, strict)?;
         Ok(RenderedPrompt {
             namespace: prompt.namespace,
@@ -526,7 +544,6 @@ mod tests {
         // Resolve by alias, version, latest, and sha256 prefix
         let prod = reg
             .resolve("default", "support.triage", "production")
-            .await
             .unwrap_or_else(|e| panic!("resolve prod: {e}"));
         assert_eq!(prod.version, 1);
 
@@ -536,7 +553,6 @@ mod tests {
                 "support.triage",
                 &format!("sha256:{}", &v2.sha256[..12]),
             )
-            .await
             .unwrap_or_else(|e| panic!("resolve sha256: {e}"));
         assert_eq!(pinned.version, 2);
 
@@ -552,13 +568,11 @@ mod tests {
         vars.insert("ticket_id".to_owned(), "T-42".to_owned());
         assert!(
             reg.render("default", "support.triage", "production", &vars, true)
-                .await
                 .is_err()
         );
         vars.insert("customer".to_owned(), "Acme".to_owned());
         let rendered = reg
             .render("default", "support.triage", "production", &vars, true)
-            .await
             .unwrap_or_else(|e| panic!("render: {e}"));
         assert_eq!(rendered.rendered, "Strictly triage T-42 for Acme.");
         assert_eq!(rendered.version, 2);

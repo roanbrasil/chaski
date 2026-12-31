@@ -393,6 +393,22 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         );
     }
 
+    // A prompt with two versions, and a policy for rejected events.
+    let prompts = "/admin/v1/prompts";
+    let policies = "/admin/v1/reflection/policies";
+    let policy = json!({ "source_stream": "answers", "repair_stream": "repairs" });
+    for (path, body) in [
+        (
+            prompts,
+            json!({ "name": "triage", "template": "one", "alias": "production" }),
+        ),
+        (prompts, json!({ "name": "triage", "template": "two" })),
+        (policies, policy),
+    ] {
+        let done = change(&http, &servers, None, Method::POST, path, &body).await;
+        assert_eq!(done.0, 201, "{path}: {}", done.1);
+    }
+
     // A workflow and a barrier are halfway.
     let dag = json!({ "id": "report", "name": "report", "nodes": [
         { "id": "read", "action": "read" },
@@ -478,6 +494,20 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         body["spent_tokens"] == 50 && body["reserved_tokens"] == 30
     })
     .await;
+    agree(
+        &http,
+        &servers,
+        "/admin/v1/prompts/triage?ref=production",
+        |body| body["template"] == "one",
+    )
+    .await;
+    agree(&http, &servers, policies, |body| {
+        body["policies"][0]["source_stream"] == "answers"
+    })
+    .await;
+    let third = json!({ "name": "triage", "template": "three" });
+    let third = change(&http, &servers, None, Method::POST, prompts, &third).await;
+    assert_eq!(third.1["version"], 3, "{}", third.1);
     let last = json!({ "output": 2 });
     let done = change(&http, &servers, None, Method::POST, write, &last).await;
     assert_eq!(done.1["dag"]["status"], "completed", "{}", done.1);

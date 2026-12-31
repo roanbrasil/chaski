@@ -43,7 +43,7 @@ async fn list_prompts(
     State(state): State<PromptsState>,
     Query(query): Query<NamespaceQuery>,
 ) -> Json<Value> {
-    let prompts = state.registry.list(&query.namespace).await;
+    let prompts = state.registry.list(&query.namespace);
     Json(json!({ "prompts": prompts }))
 }
 
@@ -61,7 +61,7 @@ async fn register_prompt(
                 Json(serde_json::to_value(ver).unwrap_or_default()),
             )
         })
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 async fn resolve_prompt(
@@ -72,9 +72,8 @@ async fn resolve_prompt(
     state
         .registry
         .resolve(&query.namespace, &name, &query.reference)
-        .await
         .map(|ver| Json(serde_json::to_value(ver).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,7 +93,7 @@ async fn set_prompt_alias(
         .set_alias(&body.namespace, &name, &alias, body.version)
         .await
         .map(|summary| Json(serde_json::to_value(summary).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -127,13 +126,13 @@ async fn render_prompt(
             &body.variables,
             body.strict,
         )
-        .await
         .map(|rendered| Json(serde_json::to_value(rendered).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
-fn agent_err_response(err: &AgentError) -> Response {
+fn agent_err_response(err: AgentError) -> Response {
     let status = match err {
+        AgentError::Broker(err) => return crate::http::HttpError(err).into_response(),
         AgentError::NotFound(_) => StatusCode::NOT_FOUND,
         AgentError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

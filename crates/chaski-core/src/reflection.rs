@@ -19,9 +19,9 @@ use bytes::Bytes;
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
 use crate::broker::Broker;
+use crate::durable::{Durable, Registry};
 use crate::envelope::{normalize_namespace, now_ns};
 use crate::error::{BrokerError, BrokerResult};
 
@@ -77,7 +77,12 @@ pub struct ReflectionOutcome {
 #[derive(Debug)]
 pub struct ReflectionGuard {
     broker: Arc<Broker>,
-    policies: RwLock<HashMap<(String, String), ReflectionPolicy>>,
+    policies: Registry<ReflectionPolicy>,
+}
+
+/// Where a policy is saved. No two pairs of names share a key.
+fn key(namespace: &str, source_stream: &str) -> String {
+    serde_json::json!([namespace, source_stream]).to_string()
 }
 
 impl ReflectionGuard {
@@ -86,14 +91,24 @@ impl ReflectionGuard {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            policies: RwLock::new(HashMap::new()),
+            policies: Registry::default(),
         }
+    }
+
+    /// Restores the policies saved in `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if saved policies cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.policies = Registry::open(durable)?;
+        Ok(self)
     }
 
     /// Registers or replaces a [`ReflectionPolicy`] for `(namespace, source_stream)`.
     ///
     /// # Errors
     /// Returns [`BrokerError::InvalidArgument`] if `source_stream` or `repair_stream` is empty.
+    /// Also fails if the policy cannot be saved.
     pub async fn register_policy(
         &self,
         mut policy: ReflectionPolicy,
@@ -112,15 +127,23 @@ impl ReflectionGuard {
         if policy.dlq_stream.trim().is_empty() {
             policy.dlq_stream = format!("{}.dlq", policy.source_stream);
         }
-        let key = (policy.namespace.clone(), policy.source_stream.clone());
-        self.policies.write().await.insert(key, policy.clone());
+        self.policies
+            .change(|all| {
+                all.insert(
+                    key(&policy.namespace, &policy.source_stream),
+                    policy.clone(),
+                );
+                Ok(())
+            })
+            .await?;
         Ok(policy)
     }
 
     /// Lists all registered reflection policies, sorted by `(namespace, source_stream)`.
-    pub async fn list_policies(&self) -> Vec<ReflectionPolicy> {
+    #[must_use]
+    pub fn list_policies(&self) -> Vec<ReflectionPolicy> {
         let mut list: Vec<ReflectionPolicy> =
-            self.policies.read().await.values().cloned().collect();
+            self.policies.read(|all| all.values().cloned().collect());
         list.sort_by(|a, b| {
             a.namespace
                 .cmp(&b.namespace)
@@ -129,28 +152,22 @@ impl ReflectionGuard {
         list
     }
 
-    /// Removes a reflection policy for `(namespace, source_stream)`.
-    pub async fn delete_policy(&self, namespace: &str, source_stream: &str) -> bool {
-        let ns = normalize_namespace(namespace);
+    /// Removes a reflection policy for `(namespace, source_stream)`. Returns whether it existed.
+    ///
+    /// # Errors
+    /// Fails if the change cannot be saved.
+    pub async fn delete_policy(&self, namespace: &str, source_stream: &str) -> BrokerResult<bool> {
+        let key = key(&normalize_namespace(namespace), source_stream);
         self.policies
-            .write()
+            .change(|all| Ok(all.remove(&key).is_some()))
             .await
-            .remove(&(ns, source_stream.to_owned()))
-            .is_some()
     }
 
     /// Returns the registered policy for `(namespace, source_stream)`, if any.
-    pub async fn get_policy(
-        &self,
-        namespace: &str,
-        source_stream: &str,
-    ) -> Option<ReflectionPolicy> {
-        let ns = normalize_namespace(namespace);
+    #[must_use]
+    pub fn get_policy(&self, namespace: &str, source_stream: &str) -> Option<ReflectionPolicy> {
         self.policies
-            .read()
-            .await
-            .get(&(ns, source_stream.to_owned()))
-            .cloned()
+            .get(&key(&normalize_namespace(namespace), source_stream))
     }
 
     /// Handles a schema validation failure for a publish to `(namespace, source_stream)`.
@@ -167,7 +184,7 @@ impl ReflectionGuard {
         validation_error: &str,
         expected_schema: Option<serde_json::Value>,
     ) -> BrokerResult<Option<ReflectionOutcome>> {
-        let Some(policy) = self.get_policy(namespace, source_stream).await else {
+        let Some(policy) = self.get_policy(namespace, source_stream) else {
             return Ok(None);
         };
 

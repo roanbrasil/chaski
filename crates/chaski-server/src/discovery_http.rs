@@ -465,7 +465,7 @@ async fn get_llmapi_spec(
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
     let subjects = state.schemas.list_subjects(false).unwrap_or_default();
     let agents = state.agents.list(&ns).await;
-    let prompts = state.prompts.list(&ns).await;
+    let prompts = state.prompts.list(&ns);
     let canaries = state.agents.list_canary_policies().await;
     let tools = fetch_mcp_tools(&state.mcp).await;
     let egress = state.security.egress_policy().await;
@@ -720,7 +720,7 @@ async fn get_fleet_agbom(
 ) -> Json<Value> {
     let ns = normalize_namespace(&query.namespace);
     let agents = state.agents.list(&ns).await;
-    let prompts = state.prompts.list(&ns).await;
+    let prompts = state.prompts.list(&ns);
     let tools = fetch_mcp_tools(&state.mcp).await;
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
     let db_stats = state.chaskidb.stats().await;
@@ -781,7 +781,7 @@ async fn get_agent_agbom(
             .into_response());
     };
 
-    let prompts = state.prompts.list(&ns).await;
+    let prompts = state.prompts.list(&ns);
     let tools = fetch_mcp_tools(&state.mcp).await;
     let tool_names: Vec<String> = tools
         .iter()
