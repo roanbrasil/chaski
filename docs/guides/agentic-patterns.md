@@ -86,7 +86,7 @@ chaski webhook create orders https://example.com/hook --secret s3cr3t
 - **Event-Sourced Sagas** (`/admin/v1/sagas`, `_sys.sagas`): compensating transactions across multi-agent steps.
 - **Versioned Prompt Registry** (`/admin/v1/prompts`, `_sys.prompts`): immutable prompt versions with SHA-256 pinning, mutable aliases (`prod`, `canary`), and strict `{{variable}}` rendering.
 - **Reflection Guard** (`/admin/v1/reflection/policies`): schema-guided self-correction loop that routes malformed agent outputs to a repair stream with bounded attempts before DLQ.
-- **Two-Phase Budget Guard** (`/admin/v1/budgets`): `reserve -> settle / release` returning `402 Payment Required` when USD or token budgets overflow.
+- **Two-Phase Budget Guard** (`/admin/v1/budgets`): `reserve -> settle / release` returning `402 Payment Required` when USD or token budgets overflow. Limits, spend and reservations are saved. A reservation frees its budget after `ttl_ms`, but can still be settled for a day.
 - **Eval Drift Gate** (`/admin/v1/evals/compare`): compares candidate agent streams against golden baselines to catch regressions automatically.
 
 ---

@@ -1660,7 +1660,7 @@ impl McpGateway {
     }
 
     async fn authorize_budget(&self, ctx: &RequestContext, budget_id: &str) -> McpResult<()> {
-        match self.budgets.get_budget(budget_id).await {
+        match self.budgets.get_budget(budget_id) {
             Some(budget) => self.authorize_agents(ctx, &budget.namespace).await,
             None => Ok(()),
         }

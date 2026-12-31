@@ -8,22 +8,29 @@
 //! 2. **Settle**: replaces the reservation with `actual_usd` and `actual_tokens`, returning
 //!    any unused headroom to the pool and emitting `chaski.budget.settled`.
 //! 3. **Release** (or automatic TTL expiry): frees a reservation when a call fails or times out.
+//!
+//! Limits, spend and reservations are saved before a request is answered, so they survive a
+//! restart. A call that took longer than its reservation can still be settled for a day.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_core::{
+    Broker, BrokerError, BrokerResult, Durable, Registry, normalize_namespace, now_ns,
+};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
 
 /// System audit stream for budget reservation, settlement, release, and exceedance events.
 pub const BUDGETS_AUDIT_STREAM: &str = "_sys.budgets";
+
+/// How long an expired reservation can still be settled. It no longer holds any budget.
+const KEEP_EXPIRED_NS: i64 = 24 * 60 * 60 * 1_000_000_000;
 
 /// Request to create or update a budget account.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +126,7 @@ pub struct BudgetSnapshot {
     pub active_reservations: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct BudgetAccount {
     budget_id: String,
     namespace: String,
@@ -131,23 +138,37 @@ struct BudgetAccount {
 }
 
 impl BudgetAccount {
-    fn expire_stale(&mut self, now: i64) {
-        self.reservations.retain(|_, r| r.expires_at_ns > now);
+    /// Forgets reservations that expired long ago.
+    fn forget_expired(&mut self, now: i64) {
+        self.reservations
+            .retain(|_, r| r.expires_at_ns.saturating_add(KEEP_EXPIRED_NS) > now);
     }
 
-    fn reserved_usd(&self) -> f64 {
-        self.reservations.values().map(|r| r.estimated_usd).sum()
-    }
-
-    fn reserved_tokens(&self) -> u64 {
+    fn active(&self, now: i64) -> impl Iterator<Item = &BudgetReservation> {
         self.reservations
             .values()
+            .filter(move |r| r.expires_at_ns > now)
+    }
+
+    fn reserved_usd(&self, now: i64) -> f64 {
+        self.active(now).map(|r| r.estimated_usd).sum()
+    }
+
+    fn reserved_tokens(&self, now: i64) -> u64 {
+        self.active(now)
             .fold(0u64, |acc, r| acc.saturating_add(r.estimated_tokens))
     }
 
+    fn take(&mut self, reservation_id: &str) -> AgentResult<BudgetReservation> {
+        self.reservations
+            .remove(reservation_id)
+            .ok_or_else(|| AgentError::ReservationNotFound(reservation_id.to_owned()))
+    }
+
     fn snapshot(&self) -> BudgetSnapshot {
-        let reserved_usd = self.reserved_usd();
-        let reserved_tokens = self.reserved_tokens();
+        let now = now_ns();
+        let reserved_usd = self.reserved_usd(now);
+        let reserved_tokens = self.reserved_tokens(now);
         let available_usd = if self.max_usd > 0.0 {
             (self.max_usd - self.spent_usd - reserved_usd).max(0.0)
         } else {
@@ -171,7 +192,7 @@ impl BudgetAccount {
             reserved_tokens,
             available_usd,
             available_tokens,
-            active_reservations: self.reservations.len(),
+            active_reservations: self.active(now).count(),
         }
     }
 }
@@ -180,7 +201,7 @@ impl BudgetAccount {
 #[derive(Debug)]
 pub struct BudgetGuard {
     broker: Arc<Broker>,
-    accounts: RwLock<HashMap<String, BudgetAccount>>,
+    accounts: Registry<BudgetAccount>,
 }
 
 impl BudgetGuard {
@@ -189,61 +210,100 @@ impl BudgetGuard {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            accounts: RwLock::new(HashMap::new()),
+            accounts: Registry::default(),
         }
     }
 
-    /// Creates a new budget account or updates limits on an existing one.
-    pub async fn upsert_budget(&self, req: CreateBudgetRequest) -> BudgetSnapshot {
-        let ns = normalize_namespace(&req.namespace);
-        let mut guard = self.accounts.write().await;
-        let entry = guard
-            .entry(req.budget_id.clone())
-            .and_modify(|acct| {
-                acct.max_usd = req.max_usd.max(0.0);
-                acct.max_tokens = req.max_tokens;
-            })
-            .or_insert_with(|| BudgetAccount {
-                budget_id: req.budget_id,
-                namespace: ns,
-                max_usd: req.max_usd.max(0.0),
-                max_tokens: req.max_tokens,
-                spent_usd: 0.0,
-                spent_tokens: 0,
-                reservations: HashMap::new(),
-            });
-        entry.expire_stale(now_ns());
-        entry.snapshot()
+    /// Restores the budgets saved in `durable` and keeps it up to date.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::ControlPlane`] if saved budgets cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.accounts = Registry::open(durable)?;
+        Ok(self)
     }
 
-    /// Returns a snapshot of `budget_id`, expiring stale reservations first.
-    pub async fn get_budget(&self, budget_id: &str) -> Option<BudgetSnapshot> {
-        let mut guard = self.accounts.write().await;
-        let acct = guard.get_mut(budget_id)?;
-        acct.expire_stale(now_ns());
-        Some(acct.snapshot())
+    /// Creates a new budget account or updates limits on an existing one.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::Broker`] if the budget cannot be saved.
+    pub async fn upsert_budget(&self, req: CreateBudgetRequest) -> AgentResult<BudgetSnapshot> {
+        let snapshot = self
+            .accounts
+            .change(|accounts| {
+                let account =
+                    accounts
+                        .entry(req.budget_id.clone())
+                        .or_insert_with(|| BudgetAccount {
+                            budget_id: req.budget_id,
+                            namespace: normalize_namespace(&req.namespace),
+                            max_usd: 0.0,
+                            max_tokens: 0,
+                            spent_usd: 0.0,
+                            spent_tokens: 0,
+                            reservations: HashMap::new(),
+                        });
+                account.max_usd = req.max_usd.max(0.0);
+                account.max_tokens = req.max_tokens;
+                Ok(account.snapshot())
+            })
+            .await?;
+        Ok(snapshot)
+    }
+
+    /// Returns a snapshot of `budget_id`.
+    #[must_use]
+    pub fn get_budget(&self, budget_id: &str) -> Option<BudgetSnapshot> {
+        self.accounts
+            .read(|accounts| accounts.get(budget_id).map(BudgetAccount::snapshot))
     }
 
     /// Lists all configured budget accounts sorted by `budget_id`.
-    pub async fn list_budgets(&self) -> Vec<BudgetSnapshot> {
-        let now = now_ns();
-        let mut guard = self.accounts.write().await;
-        let mut list: Vec<BudgetSnapshot> = guard
-            .values_mut()
-            .map(|acct| {
-                acct.expire_stale(now);
-                acct.snapshot()
-            })
-            .collect();
+    #[must_use]
+    pub fn list_budgets(&self) -> Vec<BudgetSnapshot> {
+        let mut list: Vec<BudgetSnapshot> = self
+            .accounts
+            .read(|accounts| accounts.values().map(BudgetAccount::snapshot).collect());
         list.sort_by(|a, b| a.budget_id.cmp(&b.budget_id));
         list
+    }
+
+    /// Applies `change` to an account and saves it. Nothing changes if `change` or saving fails.
+    async fn change<R: Send>(
+        &self,
+        budget_id: &str,
+        change: impl FnOnce(&mut BudgetAccount) -> AgentResult<R> + Send,
+    ) -> AgentResult<R> {
+        let mut refused = None;
+        let saved = self
+            .accounts
+            .change(|accounts| {
+                let result = match accounts.get_mut(budget_id) {
+                    None => Err(AgentError::BudgetNotFound(budget_id.to_owned())),
+                    Some(account) => {
+                        account.forget_expired(now_ns());
+                        change(account)
+                    }
+                };
+                result.map_err(|err| {
+                    let why = BrokerError::InvalidArgument(err.to_string());
+                    refused = Some(err);
+                    why
+                })
+            })
+            .await;
+        match refused {
+            Some(err) => Err(err),
+            None => Ok(saved?),
+        }
     }
 
     /// Atomically reserves estimated USD and tokens against `budget_id`.
     ///
     /// # Errors
     /// Returns [`AgentError::BudgetNotFound`] if the account does not exist or
-    /// [`AgentError::BudgetExceeded`] if the reservation would exceed configured caps.
+    /// [`AgentError::BudgetExceeded`] if the reservation would exceed configured caps. Returns
+    /// [`AgentError::Broker`] if the reservation cannot be saved.
     pub async fn reserve(
         &self,
         budget_id: &str,
@@ -260,35 +320,25 @@ impl BudgetGuard {
             .saturating_mul(1_000_000);
         let est_usd = req.estimated_usd.max(0.0);
 
-        let (ns, result) = {
-            let mut guard = self.accounts.write().await;
-            let acct = guard
-                .get_mut(budget_id)
-                .ok_or_else(|| AgentError::BudgetNotFound(budget_id.to_owned()))?;
-            acct.expire_stale(now);
-
-            // Idempotent return if reservation already active.
-            if let Some(existing) = acct.reservations.get(&res_id) {
-                return Ok(existing.clone());
-            }
-
-            let ns = acct.namespace.clone();
-            let projected_usd = acct.spent_usd + acct.reserved_usd() + est_usd;
-            let projected_tokens = acct
-                .spent_tokens
-                .saturating_add(acct.reserved_tokens())
-                .saturating_add(req.estimated_tokens);
-
-            let usd_breach = acct.max_usd > 0.0 && projected_usd > acct.max_usd + 1e-9;
-            let tok_breach = acct.max_tokens > 0 && projected_tokens > acct.max_tokens;
-
-            if usd_breach || tok_breach {
-                let reason = format!(
-                    "budget '{budget_id}' exceeded (projected_usd={projected_usd:.4}/{:.4}, projected_tokens={projected_tokens}/{})",
-                    acct.max_usd, acct.max_tokens
-                );
-                (ns, Err(AgentError::BudgetExceeded(reason)))
-            } else {
+        let reserved = self
+            .change(budget_id, |acct| {
+                // Idempotent return if reservation already active.
+                if let Some(existing) = acct.active(now).find(|r| r.reservation_id == res_id) {
+                    return Ok((existing.clone(), None));
+                }
+                let projected_usd = acct.spent_usd + acct.reserved_usd(now) + est_usd;
+                let projected_tokens = acct
+                    .spent_tokens
+                    .saturating_add(acct.reserved_tokens(now))
+                    .saturating_add(req.estimated_tokens);
+                let usd_breach = acct.max_usd > 0.0 && projected_usd > acct.max_usd + 1e-9;
+                let tok_breach = acct.max_tokens > 0 && projected_tokens > acct.max_tokens;
+                if usd_breach || tok_breach {
+                    return Err(AgentError::BudgetExceeded(format!(
+                        "budget '{budget_id}' exceeded (projected_usd={projected_usd:.4}/{:.4}, projected_tokens={projected_tokens}/{})",
+                        acct.max_usd, acct.max_tokens
+                    )));
+                }
                 let reservation = BudgetReservation {
                     reservation_id: res_id.clone(),
                     budget_id: budget_id.to_owned(),
@@ -298,59 +348,63 @@ impl BudgetGuard {
                     expires_at_ns: now.saturating_add(ttl_ns),
                 };
                 acct.reservations.insert(res_id, reservation.clone());
-                (ns, Ok(reservation))
-            }
-        };
+                Ok((reservation, Some(acct.namespace.clone())))
+            })
+            .await;
 
-        match result {
-            Ok(reservation) => {
-                self.emit_audit(
-                    &ns,
-                    "chaski.budget.reserved",
-                    serde_json::to_value(&reservation).unwrap_or_default(),
-                )
-                .await;
+        match reserved {
+            Ok((reservation, new)) => {
+                if let Some(ns) = new {
+                    self.emit_audit(
+                        &ns,
+                        "chaski.budget.reserved",
+                        serde_json::to_value(&reservation).unwrap_or_default(),
+                    )
+                    .await;
+                }
                 Ok(reservation)
             }
             Err(err) => {
-                self.emit_audit(
-                    &ns,
-                    "chaski.budget.exceeded",
-                    serde_json::json!({
-                        "budget_id": budget_id,
-                        "estimated_usd": est_usd,
-                        "estimated_tokens": req.estimated_tokens,
-                        "reason": err.to_string(),
-                    }),
-                )
-                .await;
+                if matches!(err, AgentError::BudgetExceeded(_))
+                    && let Some(account) = self.accounts.get(budget_id)
+                {
+                    self.emit_audit(
+                        &account.namespace,
+                        "chaski.budget.exceeded",
+                        serde_json::json!({
+                            "budget_id": budget_id,
+                            "estimated_usd": est_usd,
+                            "estimated_tokens": req.estimated_tokens,
+                            "reason": err.to_string(),
+                        }),
+                    )
+                    .await;
+                }
                 Err(err)
             }
         }
     }
 
-    /// Settles an active reservation with actual observed USD & token usage.
+    /// Settles a reservation with actual observed USD & token usage. A reservation that expired
+    /// less than a day ago is settled too: the money was spent.
     ///
     /// # Errors
-    /// Returns [`AgentError::BudgetNotFound`] or [`AgentError::ReservationNotFound`].
+    /// Returns [`AgentError::BudgetNotFound`] or [`AgentError::ReservationNotFound`], or
+    /// [`AgentError::Broker`] if the change cannot be saved.
     pub async fn settle(
         &self,
         budget_id: &str,
         req: SettleBudgetRequest,
     ) -> AgentResult<BudgetSnapshot> {
         let actual_usd = req.actual_usd.max(0.0);
-        let (ns, snap) = {
-            let mut guard = self.accounts.write().await;
-            let acct = guard
-                .get_mut(budget_id)
-                .ok_or_else(|| AgentError::BudgetNotFound(budget_id.to_owned()))?;
-            if acct.reservations.remove(&req.reservation_id).is_none() {
-                return Err(AgentError::ReservationNotFound(req.reservation_id));
-            }
-            acct.spent_usd += actual_usd;
-            acct.spent_tokens = acct.spent_tokens.saturating_add(req.actual_tokens);
-            (acct.namespace.clone(), acct.snapshot())
-        };
+        let (ns, snap) = self
+            .change(budget_id, |acct| {
+                acct.take(&req.reservation_id)?;
+                acct.spent_usd += actual_usd;
+                acct.spent_tokens = acct.spent_tokens.saturating_add(req.actual_tokens);
+                Ok((acct.namespace.clone(), acct.snapshot()))
+            })
+            .await?;
 
         self.emit_audit(
             &ns,
@@ -370,22 +424,19 @@ impl BudgetGuard {
     /// Releases an unused reservation back to the available budget pool.
     ///
     /// # Errors
-    /// Returns [`AgentError::BudgetNotFound`] or [`AgentError::ReservationNotFound`].
+    /// Returns [`AgentError::BudgetNotFound`] or [`AgentError::ReservationNotFound`], or
+    /// [`AgentError::Broker`] if the change cannot be saved.
     pub async fn release(
         &self,
         budget_id: &str,
         reservation_id: &str,
     ) -> AgentResult<BudgetSnapshot> {
-        let (ns, snap) = {
-            let mut guard = self.accounts.write().await;
-            let acct = guard
-                .get_mut(budget_id)
-                .ok_or_else(|| AgentError::BudgetNotFound(budget_id.to_owned()))?;
-            if acct.reservations.remove(reservation_id).is_none() {
-                return Err(AgentError::ReservationNotFound(reservation_id.to_owned()));
-            }
-            (acct.namespace.clone(), acct.snapshot())
-        };
+        let (ns, snap) = self
+            .change(budget_id, |acct| {
+                acct.take(reservation_id)?;
+                Ok((acct.namespace.clone(), acct.snapshot()))
+            })
+            .await?;
 
         self.emit_audit(
             &ns,
