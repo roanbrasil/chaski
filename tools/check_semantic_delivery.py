@@ -156,12 +156,12 @@ def check(client, journal):
             "POST",
             preview,
             candidate,
-            {"Chaski-Matcher": f"external-cosine-v1:example/geo:{revision}:2"},
+            {"Chaski-Matcher": f"external-cosine-v2:example/geo:{revision}:2"},
         )
         assert match["candidates"] == ["geo", "map"] and not match["cache_hit"]
         assert client._request("POST", preview, candidate)["cache_hit"]
     for candidate, headers, expected in [
-        (old, {"Chaski-Matcher": "external-cosine-v1:example/geo:r2:2"}, 409),
+        (old, {"Chaski-Matcher": "external-cosine-v2:example/geo:r2:2"}, 409),
         (dict(request, embeddings=dict(vectors, query=[1, 0, 0])), {}, 400),
         (dict(request, embeddings=dict(vectors, query=[0, 0])), {}, 400),
     ]:

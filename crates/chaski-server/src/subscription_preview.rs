@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use tokio::sync::Mutex;
 
 // Bump for tokenizer, normalization, scoring or threshold semantics changes.
-pub(crate) const MATCHER: &str = "hash-cosine-256-v1";
+pub(crate) const MATCHER: &str = "hash-cosine-256-v2";
 const _: () = assert!(DEFAULT_VECTOR_DIM == 256);
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -69,7 +69,7 @@ impl Preview {
             return Err(StatusCode::BAD_REQUEST);
         }
         Ok(format!(
-            "external-cosine-v1:{}:{}:{dim}",
+            "external-cosine-v2:{}:{}:{dim}",
             v.model, v.revision
         ))
     }
@@ -147,6 +147,7 @@ impl PreviewCache {
                         .iter()
                         .all(|(k, v)| req.attributes.get(k) == Some(v))
                 })
+                .filter(|(_, s)| chaski_core::wording::may_be_about(&req.intent, &s.interest))
                 .filter(|(_, s)| {
                     req.embeddings.as_ref().map_or_else(
                         || cosine_similarity(&query, &hash_embed(&s.interest, DEFAULT_VECTOR_DIM)),

@@ -216,7 +216,7 @@ async fn check_matcher(
         .unwrap();
     assert_eq!(mismatch.status(), 409);
     let matcher = mismatch.headers()["chaski-matcher"].clone();
-    assert_eq!(matcher, "hash-cosine-256-v1");
+    assert_eq!(matcher, "hash-cosine-256-v2");
     assert_eq!(
         preview()
             .header("chaski-matcher", matcher.clone())
@@ -255,6 +255,59 @@ async fn a_described_query_is_evaluated_over_http() {
             .unwrap();
         assert_eq!(answer["reason"], expected);
         assert_eq!(answer["invalidate"], stars == 4);
+    }
+    tx.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn subscriptions_follow_registrations_and_the_meaning_of_negations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, tx) = start(&dir).await;
+    let agents = format!("http://{}/admin/v1/agents", server.http_addr);
+    let http = reqwest::Client::new();
+    let register = |id: &'static str| {
+        http.post(&agents)
+            .json(&json!({"agent_id":id,"namespace":"blue"}))
+            .send()
+    };
+    let candidates = async |intent: &str, vectors: bool| {
+        let mut body = json!({
+            "namespace":"blue","stream_id":"payments","contract_version":"1",
+            "intent":intent,"attributes":{},
+            "subscriptions":[
+                {"agent_id":"approved","interest":"payment was approved for order","min_similarity":0.8},
+                {"agent_id":"refused","interest":"payment was never approved for order","min_similarity":0.8},
+                {"agent_id":"one","interest":"payment was approved for order 1001","min_similarity":0.8}
+            ]
+        });
+        if vectors {
+            // A model that sees no difference between the texts.
+            let same = json!([1.0, 0.0]);
+            body["embeddings"] = json!({"model":"m","revision":"1","query":same,
+                "interests":{"approved":same,"refused":same,"one":same}});
+        }
+        let answer = http
+            .post(format!("{agents}/subscriptions/preview"))
+            .json(&body);
+        let answer = answer.send().await.unwrap().error_for_status().unwrap();
+        answer.json::<Value>().await.unwrap()["candidates"].clone()
+    };
+    for id in ["approved", "refused"] {
+        register(id).await.unwrap().error_for_status().unwrap();
+    }
+    for vectors in [false, true] {
+        let first = candidates("payment was approved for order 1001", vectors).await;
+        assert_eq!(first, json!(["approved"]));
+        let negated = candidates("payment was never approved for order", vectors).await;
+        assert_eq!(negated, json!(["refused"]));
+    }
+    // The cached decision does not hide an agent that registers later.
+    register("one").await.unwrap().error_for_status().unwrap();
+    for vectors in [false, true] {
+        let named = candidates("payment was approved for order 1001", vectors).await;
+        assert_eq!(named, json!(["approved", "one"]));
+        let other = candidates("payment was approved for order 1002", vectors).await;
+        assert_eq!(other, json!(["approved"]));
     }
     tx.send(()).unwrap();
 }

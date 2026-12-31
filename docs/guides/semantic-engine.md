@@ -107,6 +107,17 @@ A primeira resposta inclui `dry_run=true`, `cache_hit=false` e `candidates=["geo
 
 O hash considera o corpo completo desserializado, inclusive contrato, stream, namespace e assinaturas. A cada consulta o registro verifica disponibilidade, capacidade e circuito. Os identificadores de stream e contrato são dados de simulação. A prévia não consulta permissões de consumo, não cria inscrições persistentes e não entrega payloads. Não envie segredos nem eventos cifrados para classificação. Para entrega real continuam valendo as [autorizações do stream](stream-access.md).
 
+A similaridade ignora palavras que invertem o sentido: "pagamento aprovado" e "pagamento nunca aprovado" recebem quase a mesma nota. Por isso duas regras descartam candidatos antes da nota, também com embeddings próprios:
+
+- **Negação:** o evento e o interesse precisam ambos ter uma negação explícita, ou nenhum dos dois. As listas cobrem português, inglês, francês e espanhol. Em português, "no" também é preposição e conta como negação. Prefira "em" no texto do interesse e do evento.
+- **Números:** o evento precisa conter todos os números do interesse. Um interesse sem números aceita qualquer evento.
+
+As regras só descartam. Antônimos sem negação, como "aberto" e "fechado", dependem da nota. Para condições obrigatórias, use `requires`. Compare limiares com os seus próprios exemplos rotulados:
+
+```bash
+CHASKI_BIN=target/release/chaski-server PYTHONPATH=sdks/python python3 tools/check_subscription_matching.py
+```
+
 ## Testes e medição
 
 ```bash
@@ -217,7 +228,7 @@ Use ordinary delivery for those cases. See the executable restart example in
 ## Pinning the preview matcher
 
 Clients of `POST /admin/v1/agents/subscriptions/preview` can send
-`Chaski-Matcher: hash-cosine-256-v1`. A mismatch returns 409 before cache lookup.
+`Chaski-Matcher: hash-cosine-256-v2`. A mismatch returns 409 before cache lookup.
 Duplicate headers received as separate values return 400. Unpinned requests
 use the running matcher. Both successful and incompatible responses report
 the current matcher in that header. Require the exact expected response header

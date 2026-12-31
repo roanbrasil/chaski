@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 
 from .client import ChaskiClient
 
-MATCHER = "hash-cosine-256-v1"
+MATCHER = "hash-cosine-256-v2"
 
 
 def _encode(value):
