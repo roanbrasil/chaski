@@ -11,6 +11,7 @@ mod streams;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 
@@ -54,9 +55,29 @@ pub struct MetaStore {
     db: Database,
     held: held::Receipts,
     streams: streams::Streams,
+    journaled: AtomicBool,
 }
 
 impl MetaStore {
+    /// Leaves the durability of consumer-group changes to a journal that replays them.
+    ///
+    /// Cursors, leases and acknowledgements then reach the disk with the next durable commit of
+    /// this store. After a crash the caller applies again every change above a position that it
+    /// commits durably here, after those changes.
+    pub fn journal_groups(&self) {
+        self.journaled.store(true, Ordering::Release);
+    }
+
+    /// Begins a change of a consumer group's state.
+    fn begin_group(&self) -> LogResult<redb::WriteTransaction> {
+        let mut tx = self.db.begin_write().map_err(meta_error)?;
+        if self.journaled.load(Ordering::Acquire) {
+            tx.set_durability(redb::Durability::None)
+                .map_err(meta_error)?;
+        }
+        Ok(tx)
+    }
+
     /// Opens or creates `meta.redb` at `path`.
     ///
     /// # Errors
@@ -184,6 +205,7 @@ impl MetaStore {
             db,
             held: held::Receipts::default(),
             streams: streams::Streams::default(),
+            journaled: AtomicBool::new(false),
         })
     }
 
@@ -590,10 +612,7 @@ impl MetaStore {
         sequence: u64,
     ) -> LogResult<()> {
         let key = cursor_key(stream, group, partition);
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
+        let write_txn = self.begin_group()?;
         {
             let mut table = write_txn
                 .open_table(CURSORS_TABLE)
@@ -687,10 +706,7 @@ impl MetaStore {
         delivery_id: &str,
     ) -> LogResult<Option<InFlightRecord>> {
         let key = in_flight_key(stream, group, delivery_id);
-        let write_txn = self
-            .db
-            .begin_write()
-            .map_err(|e| LogError::Meta(e.to_string()))?;
+        let write_txn = self.begin_group()?;
         let removed = {
             let mut table = write_txn
                 .open_table(IN_FLIGHT_TABLE)
@@ -846,7 +862,7 @@ impl MetaStore {
         next: u64,
         lease: Option<&InFlightRecord>,
     ) -> LogResult<bool> {
-        let tx = self.db.begin_write().map_err(meta_error)?;
+        let tx = self.begin_group()?;
         {
             let mut cursors = tx.open_table(CURSORS_TABLE).map_err(meta_error)?;
             let key = cursor_key(stream, group, partition);
@@ -884,7 +900,7 @@ impl MetaStore {
         old: &InFlightRecord,
         new: &InFlightRecord,
     ) -> LogResult<bool> {
-        let tx = self.db.begin_write().map_err(meta_error)?;
+        let tx = self.begin_group()?;
         {
             let mut table = tx.open_table(IN_FLIGHT_TABLE).map_err(meta_error)?;
             let key = in_flight_key(stream, group, &old.delivery_id);

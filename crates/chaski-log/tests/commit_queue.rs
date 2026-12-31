@@ -1,6 +1,8 @@
 //! Concurrent dispatch must produce one lease and one successful ACK.
 #![allow(clippy::unwrap_used)]
-use chaski_log::{InFlightRecord, MetaStore, StreamId, meta::batch::CommitQueue};
+use chaski_log::{
+    IdempotencyRecord, InFlightRecord, MetaStore, StreamId, meta::batch::CommitQueue,
+};
 use std::sync::Arc;
 
 #[tokio::test]
@@ -258,4 +260,51 @@ async fn held_receipts_are_visible_until_stored_and_end_with_their_stream() {
         assert!(get(id).is_none(), "{id}");
     }
     assert_eq!(db.settled(&key).unwrap(), Some(0));
+}
+
+/// What a crash at this moment would leave of the store.
+fn after_a_crash(path: &std::path::Path) -> MetaStore {
+    let copy = path.with_extension("crashed");
+    std::fs::copy(path, &copy).unwrap();
+    MetaStore::open(&copy).unwrap()
+}
+
+#[test]
+fn journaled_group_changes_reach_the_disk_with_the_next_durable_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("meta.redb");
+    let db = MetaStore::open(&path).unwrap();
+    let stream = StreamId::new("default", "orders");
+    db.set_cursor(&stream, "g", 0, 1).unwrap();
+    db.journal_groups();
+    let lease = InFlightRecord {
+        delivery_id: "a".into(),
+        partition: 0,
+        sequence: 2,
+        consumer_id: "reader".into(),
+        attempt: 1,
+        visible_at_ns: 1000,
+    };
+    assert!(
+        db.dispatch(&stream, "g", 0, Some(1), 2, Some(&lease))
+            .unwrap()
+    );
+    assert_eq!(db.get_cursor(&stream, "g", 0).unwrap(), Some(2));
+
+    // The journal replays this one: the marker behind it is not on the disk either.
+    let crashed = after_a_crash(&path);
+    assert_eq!(crashed.get_cursor(&stream, "g", 0).unwrap(), Some(1));
+    assert_eq!(crashed.list_in_flight(&stream, "g").unwrap(), vec![]);
+    drop(crashed);
+
+    let marker = IdempotencyRecord {
+        partition: 0,
+        sequence: 7,
+        timestamp_ns: 0,
+        payload_sha256: String::new(),
+    };
+    db.put_idempotency(&stream, "marker", &marker).unwrap();
+    let crashed = after_a_crash(&path);
+    assert_eq!(crashed.get_cursor(&stream, "g", 0).unwrap(), Some(2));
+    assert_eq!(crashed.list_in_flight(&stream, "g").unwrap(), vec![lease]);
 }

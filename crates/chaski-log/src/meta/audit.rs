@@ -78,7 +78,7 @@ impl MetaStore {
         id: &str,
         timestamp: i64,
     ) -> LogResult<bool> {
-        let tx = self.db.begin_write().map_err(meta_error)?;
+        let tx = self.begin_group()?;
         {
             let mut leases = tx.open_table(IN_FLIGHT_TABLE).map_err(meta_error)?;
             let Some(raw) = leases

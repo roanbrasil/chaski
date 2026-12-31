@@ -6,7 +6,8 @@
 //! so a node that takes over as leader already holds the data, the stream and the
 //! idempotency state of every acknowledged publication.
 //!
-//! Consumer cursors, leases and delayed messages stay local to each node.
+//! Consumer progress travels as control entries of its own, see [`super::consumer`]. Delayed
+//! messages are not replicated: a cluster refuses them.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
