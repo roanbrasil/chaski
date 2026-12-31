@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /writez` answers 200 only on a member that accepts publications. A load balancer can use it to send them to the leader of a quorum cluster. `/readyz` works as before.
 - A member of a quorum cluster can name the leader to a client that it refuses: `chaski-leader` in the headers of an HTTP 503 and in the metadata of a gRPC `UNAVAILABLE`. Set `CHASKI_CLUSTER_CLIENT_HTTP` and `CHASKI_CLUSTER_CLIENT_GRPC` ([guide](docs/guides/enterprise-readiness.md#find-the-leader)).
 - The Python and TypeScript SDKs take the addresses of all members of a cluster. They go to another member when one fails and to the leader when it is named (`chaski-leader`), and publish again with the same event ID for up to 30 seconds. With one address they work as before.
+- `/metrics` shows the consensus of a quorum cluster: leader, term, log positions, the lag of each peer and changes of leader. See [the metrics and example alerts](docs/guides/enterprise-readiness.md#watch-a-cluster).
 - For embedders: `ControlHandler`, `ApplyHook` and `RegistryStore` have an `export` method. Without an implementation, everything works as before except snapshots, which fail.
 
 ### Changed

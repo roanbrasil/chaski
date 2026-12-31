@@ -152,3 +152,40 @@ CHASKI_CLUSTER_CLIENT_GRPC=1=https://chaski-1.example.com:9443,2=https://chaski-
 An HTTP answer with status 503 then has the header `chaski-leader: https://chaski-2.example.com`. A gRPC call that fails with `UNAVAILABLE` has the same key in its metadata. Send the call again to that address, with the same event ID.
 
 The field is missing without these settings, during an election, and when the leader itself refuses. It names the last leader that this member knows, which may have failed since. A client without a credential on a closed broker gets 401 and no address.
+
+### Watch a cluster
+
+Each member of a quorum cluster exports its view of the consensus at `/metrics`. Scrape all members.
+
+| Metric | Meaning |
+|---|---|
+| `chaski_raft_is_leader`, `chaski_raft_has_leader` | 1 on the leader; 1 while the member knows a leader |
+| `chaski_raft_term`, `chaski_raft_leaders_seen_total` | Current term; how often a member began to lead since this one started |
+| `chaski_raft_last_index`, `chaski_raft_commit_index`, `chaski_raft_applied_index` | Positions in the log of this member: last, committed, applied |
+| `chaski_raft_healthy` | 0 once the member cannot take part any more, such as after a disk error. Restart it after you removed the cause |
+| `chaski_raft_majority_age_seconds` | Only on the leader: time since a majority last answered |
+| `chaski_raft_peer_lag_entries{peer}` | Only on the leader: log entries that a peer does not hold yet |
+
+Example alerts for Prometheus. Adjust the limits to your load:
+
+```yaml
+groups:
+  - name: chaski-cluster
+    rules:
+      - alert: ChaskiNoLeader
+        expr: max(chaski_raft_is_leader) == 0
+        for: 30s
+      - alert: ChaskiNoMajority
+        expr: max(chaski_raft_majority_age_seconds) > 10
+        for: 30s
+      - alert: ChaskiMemberStopped
+        expr: chaski_raft_healthy == 0 or up{job="chaski"} == 0
+        for: 1m
+      - alert: ChaskiMemberBehind
+        expr: max by (peer) (chaski_raft_peer_lag_entries) > 10000
+        for: 5m
+      - alert: ChaskiLeaderChangesOften
+        expr: max(increase(chaski_raft_leaders_seen_total[15m])) > 3
+```
+
+A leader that lost its majority keeps `chaski_raft_is_leader` at 1 until it sees a newer term, so watch the age as well.

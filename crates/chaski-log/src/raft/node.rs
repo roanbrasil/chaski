@@ -17,7 +17,7 @@ use tokio::sync::OnceCell;
 
 use super::journal::{CACHE_BYTES, Journal, LogStorage, err};
 use super::machine::{Machine, Progress};
-use super::network::{Links, Network, Peer, matched};
+use super::network::{Links, MetricsReceiver, Network, Peer, matched};
 use super::types::{Applied, Membership, Proposal, RESERVED, TypeConfig, Vote};
 use super::{
     AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
@@ -73,6 +73,24 @@ struct CoreHandle(Core);
 impl std::fmt::Debug for CoreHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Core")
+    }
+}
+
+/// Ends with the core, which holds the sender.
+async fn count_leaders(mut metrics: MetricsReceiver, progress: Arc<Progress>) {
+    let mut last = None;
+    loop {
+        let seen = {
+            let m = metrics.borrow_watched();
+            m.current_leader.map(|leader| (m.current_term, leader))
+        };
+        if seen.is_some() && seen != last {
+            last = seen;
+            progress.leaders.fetch_add(1, Ordering::Relaxed);
+        }
+        if metrics.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -277,6 +295,7 @@ impl RaftNode {
                     .await
                     .map_err(err)?;
                 links.watch(core.metrics());
+                tokio::spawn(count_leaders(core.metrics(), Arc::clone(&self.progress)));
                 Ok::<_, LogError>(CoreHandle(core))
             })
             .await?;
@@ -311,7 +330,8 @@ impl RaftNode {
     }
 
     /// Whether this node cannot take part any more: storage failed or it is shutting down.
-    fn is_faulted(&self) -> bool {
+    #[must_use]
+    pub fn is_faulted(&self) -> bool {
         self.progress.stopped.load(Ordering::Acquire)
             || self.metrics(|m| m.running_state.is_err()) == Some(true)
     }
@@ -384,6 +404,26 @@ impl RaftNode {
         self.metrics(|m| m.current_leader)
             .flatten()
             .filter(|leader| *leader != self.node_id || self.is_leader())
+    }
+
+    /// How many times this node saw a member begin to lead since it started. A member that leads
+    /// again in a later term counts again.
+    #[must_use]
+    pub fn leaders_seen(&self) -> u64 {
+        self.progress.leaders.load(Ordering::Relaxed)
+    }
+
+    /// Time since a majority last answered this node. `None` unless it leads and has peers.
+    #[must_use]
+    pub fn majority_age(&self) -> Option<Duration> {
+        if self.peers.is_empty() || !self.is_leader() {
+            return None;
+        }
+        self.metrics(|m| {
+            m.last_quorum_acked
+                .map(|at| openraft::Instant::elapsed(&*at))
+        })
+        .flatten()
     }
 
     const fn quorum_size(&self) -> usize {

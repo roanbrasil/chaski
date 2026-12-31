@@ -83,7 +83,7 @@ fn next_batch(
     }
 }
 
-type MetricsReceiver = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
+pub(super) type MetricsReceiver = WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>;
 
 /// Highest index each of `peers` is known to hold durably. Only a leader knows any.
 pub(super) fn matched(

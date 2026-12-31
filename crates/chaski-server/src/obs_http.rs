@@ -21,6 +21,7 @@ use chaski_db::ChaskiDb;
 use chaski_gateway_a2a::A2aGateway;
 use chaski_gateway_ai::AiGateway;
 use chaski_gateway_mcp::McpGateway;
+use chaski_log::{RaftNode, RaftRole};
 use chaski_schema::SchemaRegistry;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -124,6 +125,9 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
              # TYPE chaski_event_chain_limit gauge\n\
              chaski_event_chain_limit {limit}"
         );
+    }
+    if let Some(node) = state.broker.raft() {
+        render_cluster(&mut out, node).await;
     }
     let uptime = state.started_at.elapsed().as_secs();
     let _ = writeln!(
@@ -254,6 +258,86 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
         out,
     )
         .into_response()
+}
+
+/// Consensus as this member sees it. A standalone broker has none of these.
+async fn render_cluster(out: &mut String, node: &RaftNode) {
+    let status = node.status().await;
+    let last = status.log_base + status.log_len as u64;
+    let mut metric = |kind, name, help, value: &dyn std::fmt::Display| {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}"
+        );
+    };
+    for (name, help, value) in [
+        (
+            "chaski_raft_term",
+            "Current term of the consensus.",
+            status.current_term,
+        ),
+        (
+            "chaski_raft_is_leader",
+            "1 on the member that leads.",
+            u64::from(status.role == RaftRole::Leader),
+        ),
+        (
+            "chaski_raft_has_leader",
+            "1 while this member knows a leader.",
+            u64::from(status.leader_id.is_some()),
+        ),
+        (
+            "chaski_raft_healthy",
+            "0 once this member cannot take part any more. Look at its log.",
+            u64::from(!node.is_faulted()),
+        ),
+        (
+            "chaski_raft_last_index",
+            "Last position in the log of this member.",
+            last,
+        ),
+        (
+            "chaski_raft_commit_index",
+            "Last committed position that this member knows.",
+            status.commit_index,
+        ),
+        (
+            "chaski_raft_applied_index",
+            "Last position that this member has applied.",
+            status.last_applied,
+        ),
+    ] {
+        metric("gauge", name, help, &value);
+    }
+    metric(
+        "counter",
+        "chaski_raft_leaders_seen_total",
+        "Times a member began to lead, since this one started.",
+        &node.leaders_seen(),
+    );
+    if let Some(age) = node.majority_age() {
+        metric(
+            "gauge",
+            "chaski_raft_majority_age_seconds",
+            "On the leader: time since a majority last answered.",
+            &age.as_secs_f64(),
+        );
+    }
+    if status.role == RaftRole::Leader {
+        let name = "chaski_raft_peer_lag_entries";
+        let _ = writeln!(
+            out,
+            "# HELP {name} On the leader: log entries that a peer does not hold yet.\n# TYPE {name} gauge"
+        );
+        for peer in &status.peers {
+            let held = status.match_index.get(peer).copied().unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "{name}{{peer=\"{peer}\"}} {}",
+                last.saturating_sub(held)
+            );
+        }
+    }
 }
 
 fn escape_label(s: &str) -> String {
