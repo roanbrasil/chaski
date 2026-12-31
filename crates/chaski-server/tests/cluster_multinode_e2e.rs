@@ -28,6 +28,23 @@ fn make_record(key: &'static [u8], payload: &'static [u8], ts: i64) -> LogRecord
     }
 }
 
+/// Asks a node to lead, and again while it answers `elected: false`. A vote is written to disk
+/// before it counts, so one round can fail while the disk is slow.
+async fn elect(client: &reqwest::Client, url: &str, token: Option<&str>) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let mut request = client.post(format!("{url}/admin/v1/cluster/elect"));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let answer: Value = request.send().await.unwrap().json().await.unwrap();
+        if answer["elected"] != false || std::time::Instant::now() >= deadline {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     let d1 = tempdir().unwrap();
@@ -121,14 +138,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     let stream = StreamId::new("default", "replicated.orders");
 
     // 1. Trigger leader election on Node 1 over real HTTP -> wins majority (3/3 votes)
-    let elect1: Value = client
-        .post(format!("{url1}/admin/v1/cluster/elect"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let elect1: Value = elect(&client, &url1, None).await;
     assert_eq!(elect1["elected"], true);
     assert_eq!(elect1["status"]["role"], "leader");
     assert_eq!(elect1["status"]["node_id"], 1);
@@ -193,14 +203,7 @@ async fn live_three_node_http_raft_election_replication_and_failover_e2e() {
     assert_eq!(st3["last_applied"], 3);
 
     // 3. Live failover: Node 2 runs election over HTTP -> becomes leader in higher term & replicates record #3
-    let elect2: Value = client
-        .post(format!("{url2}/admin/v1/cluster/elect"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let elect2: Value = elect(&client, &url2, None).await;
     assert_eq!(elect2["elected"], true);
     assert_eq!(elect2["status"]["role"], "leader");
     assert!(
@@ -524,8 +527,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
 
     // Elect node 1 while the cluster is open. Its administrator key and enforcement then reach
     // every member.
-    let first = http.post(format!("{url1}/admin/v1/cluster/elect")).send();
-    let first: Value = first.await.unwrap().json().await.unwrap();
+    let first = elect(&http, &url1, None).await;
     assert_eq!(first["elected"], true, "{first}");
     let ak: Value = http
         .post(format!("{url1}/admin/v1/auth/keys"))
@@ -619,15 +621,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     );
 
     // 3. Admin-authenticated election succeeds over authenticated HTTP Raft
-    let elect1: Value = http
-        .post(format!("{url1}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {admin_token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let elect1: Value = elect(&http, &url1, Some(&admin_token)).await;
     assert_eq!(elect1["elected"], true, "elect1: {elect1}");
 
     // 4. Follower Node 2 forwards authenticated publish to Leader Node 1 (with auth header preserved!)
@@ -651,15 +645,7 @@ async fn live_three_node_authenticated_raft_cluster_and_failover_e2e() {
     let _ = tx1.send(());
     let _ = s1.handle.await;
 
-    let elect2: Value = http
-        .post(format!("{url2}/admin/v1/cluster/elect"))
-        .header("Authorization", format!("Bearer {admin_token}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let elect2: Value = elect(&http, &url2, Some(&admin_token)).await;
     assert_eq!(elect2["elected"], true, "failover elect2: {elect2}");
     assert_eq!(elect2["status"]["leader_id"], 2);
 

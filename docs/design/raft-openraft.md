@@ -29,6 +29,9 @@ entry that opened its term, so it has applied everything that earlier leaders ac
   /admin/v1/cluster/elect` therefore does not depose a leader that sends heartbeats. It returns
   `elected: false` after a wait. On the node that already leads, it returns `elected: true` and keeps
   the term.
+- Members write their vote to disk before they answer, within the one second of a peer call. While
+  disk syncs take most of that time, elections can fail and the cluster can stay without a leader. It
+  elects one once the disk is faster. Confirmed events stay.
 - A member that was cut off asks before it raises the term, so it does not disturb a working leader
   when it comes back.
 - A leader that has not heard from a majority within the election timeout refuses writes before it
