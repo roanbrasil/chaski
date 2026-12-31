@@ -28,14 +28,22 @@ def port():
         return s.getsockname()[1]
 
 
+def broker_ports():
+    # Hold the HTTP reservation while selecting the gRPC port.
+    with socket.socket() as http:
+        http.bind(("127.0.0.1", 0))
+        return http.getsockname()[1], port()
+
+
 class Broker:
     def __init__(self, root, **settings):
-        self.http = port()
+        self.http, grpc = broker_ports()
+        self.auto_ports = not {"CHASKI_HTTP_ADDR", "CHASKI_GRPC_ADDR"}.intersection(settings)
         self.root = root
         self.env = {
             "CHASKI_DATA_DIR": str(root / "data"),
             "CHASKI_HTTP_ADDR": f"127.0.0.1:{self.http}",
-            "CHASKI_GRPC_ADDR": f"127.0.0.1:{port()}",
+            "CHASKI_GRPC_ADDR": f"127.0.0.1:{grpc}",
             **settings,
         }
 
@@ -53,27 +61,37 @@ class Broker:
 
     @contextmanager
     def running(self, **settings):
-        env = {k: v for k, v in {**self.env, **settings}.items() if v is not None}
-        log = open(self.root / "log", "ab")
-        process = subprocess.Popen([BIN], cwd=self.root, env=env, stdout=log, stderr=log)
-        self.process = process
-        try:
-            for _ in range(150):
-                if process.poll() is not None:
-                    raise AssertionError((self.root / "log").read_text()[-1500:])
+        auto = self.auto_ports and not {"CHASKI_HTTP_ADDR", "CHASKI_GRPC_ADDR"}.intersection(settings)
+        for attempt in range(3):
+            env = {k: v for k, v in {**self.env, **settings}.items() if v is not None}
+            with (self.root / "log").open("a+b") as log:
+                offset = log.tell()
+                process = subprocess.Popen([BIN], cwd=self.root, env=env, stdout=log, stderr=log)
+                self.process = process
                 try:
-                    if self.call("GET", "/readyz")[0] == 200:
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.1)
-            else:
-                raise AssertionError("readiness timeout")
-            yield self
-        finally:
-            process.terminate()
-            process.wait(timeout=20)
-            log.close()
+                    for _ in range(150):
+                        if process.poll() is not None:
+                            log.seek(offset)
+                            output = log.read().decode(errors="replace")
+                            if auto and attempt < 2 and "Address already in use" in output:
+                                self.http, grpc = broker_ports()
+                                self.env["CHASKI_HTTP_ADDR"] = f"127.0.0.1:{self.http}"
+                                self.env["CHASKI_GRPC_ADDR"] = f"127.0.0.1:{grpc}"
+                                break
+                            raise AssertionError(output[-1500:])
+                        try:
+                            ready = self.call("GET", "/readyz")[0] == 200
+                        except OSError:
+                            ready = False
+                        if ready:
+                            yield self
+                            return
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError("readiness timeout")
+                finally:
+                    process.terminate()
+                    process.wait(timeout=20)
 
     def call(self, method, path, body=None, token=None, **headers):
         headers = {k.replace("_", "-"): v for k, v in headers.items()}
