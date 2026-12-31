@@ -108,6 +108,12 @@ impl Broker {
     ) -> BrokerResult<()> {
         self.ready_leader().await?;
         let id = StreamId::new(normalize_namespace(namespace), stream);
+        if self.awaits_reply(&id) {
+            for event in events {
+                confirmed.push(self.reply(&id, event).await?);
+            }
+            return Ok(());
+        }
         let epoch = self.meta.stream_epoch();
         let meta = self
             .meta
