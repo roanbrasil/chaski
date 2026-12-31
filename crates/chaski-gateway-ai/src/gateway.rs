@@ -32,6 +32,17 @@ use crate::types::{
 /// Return a non-reused knowledge version, or None while validity is unknown.
 pub type RevisionSource = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// What a cache knows about a request.
+#[derive(Debug, Clone)]
+pub enum CacheLookup {
+    /// An answer that is valid for the requested version.
+    Hit(ChatCompletionResponse),
+    /// The only matching answers were made for another version. They must not be used.
+    Stale,
+    /// No matching answer.
+    Miss,
+}
+
 /// Optional semantic cache plugin trait.
 #[async_trait]
 pub trait SemanticCache: Send + Sync {
@@ -55,6 +66,41 @@ pub trait SemanticCache: Send + Sync {
         _resp: &ChatCompletionResponse,
     ) {
     }
+    /// Looks up an answer for one version of the knowledge and policy behind it. The gateway calls
+    /// this method. Override it to tell outdated answers from missing ones.
+    async fn lookup_versioned(
+        &self,
+        scope: &str,
+        version: &str,
+        req: &ChatCompletionRequest,
+    ) -> CacheLookup {
+        self.lookup_scoped(&versioned(scope, version), req)
+            .await
+            .map_or(CacheLookup::Miss, CacheLookup::Hit)
+    }
+    /// Stores an answer for one version. Override it together with [`Self::lookup_versioned`].
+    async fn store_versioned(
+        &self,
+        scope: &str,
+        version: &str,
+        req: &ChatCompletionRequest,
+        resp: &ChatCompletionResponse,
+    ) {
+        self.store_scoped(&versioned(scope, version), req, resp)
+            .await;
+    }
+}
+
+fn versioned(scope: &str, version: &str) -> String {
+    sha256_hex(format!("{scope}\n{version}").as_bytes())
+}
+
+/// An answer in the exact cache, with the version it was made for.
+#[derive(Debug, Clone)]
+struct ExactEntry {
+    created: Instant,
+    version: String,
+    response: ChatCompletionResponse,
 }
 
 /// Completion tokens assumed for the reservation when a request sets no `max_tokens`.
@@ -98,6 +144,13 @@ pub struct GatewayStats {
     pub total_calls: u64,
     /// Total exact/semantic cache hits.
     pub cache_hits: u64,
+    /// Calls that found no matching answer in the caches.
+    pub cache_misses: u64,
+    /// Calls that found a matching answer, but only from before a change of knowledge or policy.
+    /// It was not used.
+    pub cache_stale: u64,
+    /// Answers that were not stored because knowledge or policy changed during the call.
+    pub cache_fills_refused: u64,
     /// Total prompt + completion tokens.
     pub total_tokens: u64,
     /// Total settled USD spend in microdollars.
@@ -133,7 +186,10 @@ pub struct AiGateway {
     /// Serializes saved spend, so no charge is counted twice.
     settling: tokio::sync::Mutex<()>,
     rate_windows: RwLock<HashMap<String, (Instant, u32)>>,
-    exact_cache: RwLock<HashMap<String, (Instant, ChatCompletionResponse)>>,
+    exact_cache: RwLock<HashMap<String, ExactEntry>>,
+    cache_misses: AtomicU64,
+    cache_stale: AtomicU64,
+    cache_fills_refused: AtomicU64,
     cache_generation: AtomicU64,
     revision_source: RwLock<Option<RevisionSource>>,
     semantic_cache: RwLock<Option<Arc<dyn SemanticCache>>>,
@@ -213,6 +269,9 @@ impl AiGateway {
             settling: tokio::sync::Mutex::default(),
             rate_windows: RwLock::new(HashMap::new()),
             exact_cache: RwLock::new(HashMap::new()),
+            cache_misses: AtomicU64::new(0),
+            cache_stale: AtomicU64::new(0),
+            cache_fills_refused: AtomicU64::new(0),
             cache_generation: AtomicU64::new(0),
             revision_source: RwLock::new(None),
             semantic_cache: RwLock::new(None),
@@ -479,6 +538,9 @@ impl AiGateway {
         GatewayStats {
             total_calls: *self.stats_calls.read().await,
             cache_hits: *self.stats_cache_hits.read().await,
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            cache_stale: self.cache_stale.load(Ordering::Relaxed),
+            cache_fills_refused: self.cache_fills_refused.load(Ordering::Relaxed),
             total_tokens: *self.stats_tokens.read().await,
             total_cost_usd_micros: *self.stats_cost_micros.read().await,
             providers,
@@ -580,14 +642,14 @@ impl AiGateway {
             }
             _ => (req.messages.as_slice(), None),
         };
-        let scope = initial.as_ref().and_then(|version| {
+        // The version stays out of the scope, so an outdated answer is recognized as one.
+        let version = format!("{generation}:{}", initial.as_deref().unwrap_or_default());
+        let scope = initial.as_ref().and_then(|_| {
             let raw = serde_json::to_vec(&(
                 &namespace,
                 &ctx.agent_id,
                 &ctx.task_id,
                 &reserved_key_hash,
-                generation,
-                version,
                 &req.model,
                 (history, literal),
                 req.temperature.map(f32::to_bits),
@@ -608,35 +670,49 @@ impl AiGateway {
         } else {
             None
         };
-        if let Some(ck) = &cache_key
-            && let Some((created, cached)) = self.exact_cache.read().await.get(ck).cloned()
-            && created.elapsed() < Duration::from_secs(300)
-            && current()
+        let mut stale = false;
+        let exact = match &cache_key {
+            Some(ck) => self.exact_cache.read().await.get(ck).cloned(),
+            None => None,
+        };
+        if let Some(entry) = exact
+            && entry.created.elapsed() < Duration::from_secs(300)
         {
-            self.settle_reservation(
-                reserved_key_hash.as_deref(),
-                estimated_reservation_micros,
-                0,
-            )
-            .await;
-            self.record_audit(
-                &ctx,
-                &req,
-                &cached,
-                "cache:exact",
-                started.elapsed(),
-                0,
-                true,
-                guardrail_notes,
-            )
-            .await;
-            return Ok(cached);
+            if entry.version != version || !current() {
+                stale = true;
+            } else {
+                let cached = entry.response;
+                self.settle_reservation(
+                    reserved_key_hash.as_deref(),
+                    estimated_reservation_micros,
+                    0,
+                )
+                .await;
+                self.record_audit(
+                    &ctx,
+                    &req,
+                    &cached,
+                    "cache:exact",
+                    started.elapsed(),
+                    0,
+                    true,
+                    guardrail_notes,
+                )
+                .await;
+                return Ok(cached);
+            }
         }
 
-        if let (Some(sc), Some(partition)) = (&plugin, &scope)
-            && let Some(cached) = sc.lookup_scoped(partition, &req).await
-            && current()
-        {
+        let similar = match (&plugin, &scope) {
+            (Some(sc), Some(partition)) => sc.lookup_versioned(partition, &version, &req).await,
+            _ => CacheLookup::Miss,
+        };
+        let similar = match similar {
+            CacheLookup::Hit(_) if !current() => CacheLookup::Stale,
+            other => other,
+        };
+        stale |= matches!(similar, CacheLookup::Stale);
+        if let CacheLookup::Hit(cached) = similar {
             self.settle_reservation(
                 reserved_key_hash.as_deref(),
                 estimated_reservation_micros,
@@ -655,6 +731,12 @@ impl AiGateway {
             )
             .await;
             return Ok(cached);
+        }
+        let consulted = cache_key.is_some() || (plugin.is_some() && scope.is_some());
+        if stale {
+            self.cache_stale.fetch_add(1, Ordering::Relaxed);
+        } else if consulted {
+            self.cache_misses.fetch_add(1, Ordering::Relaxed);
         }
 
         // 4. Resolve provider fallback chain & execute with circuit breakers
@@ -745,18 +827,28 @@ impl AiGateway {
             if let Some(ck) = cache_key {
                 let mut exact = self.exact_cache.write().await;
                 if exact.len() >= 512
+                    && !exact.contains_key(&ck)
                     && let Some(oldest) = exact
                         .iter()
-                        .min_by_key(|(_, (at, _))| *at)
+                        .min_by_key(|(_, entry)| entry.created)
                         .map(|(k, _)| k.clone())
                 {
                     exact.remove(&oldest);
                 }
-                exact.insert(ck, (Instant::now(), resp.clone()));
+                exact.insert(
+                    ck,
+                    ExactEntry {
+                        created: Instant::now(),
+                        version: version.clone(),
+                        response: resp.clone(),
+                    },
+                );
             }
             if let (Some(sc), Some(partition)) = (&plugin, &scope) {
-                sc.store_scoped(partition, &req, &resp).await;
+                sc.store_versioned(partition, &version, &req, &resp).await;
             }
+        } else if consulted {
+            self.cache_fills_refused.fetch_add(1, Ordering::Relaxed);
         }
 
         // 8. Emit audit event to `_sys.audit.llm`
