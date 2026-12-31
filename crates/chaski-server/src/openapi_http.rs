@@ -1258,7 +1258,7 @@ async fn openapi_spec() -> Json<Value> {
     }}));
     if let Some(route) = paths.get_mut("/v1/namespaces/{ns}/streams/{stream}/events") {
         describe_event_pages(&mut route["get"]);
-        route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Retry with backoff and the same event ID."});
+        route["post"]["responses"]["429"] = json!({"description": "Publish capacity reached before append. Wait for retry_after_ms, then retry with backoff and the same event ID."});
     }
     if let Some(route) = paths.get_mut("/admin/v1/agents/subscriptions/deliver") {
         let op = &mut route["post"];

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -576,9 +576,16 @@ async fn publish_event(
     let result = {
         let _broker = crate::publish_timing::BROKER.start();
         let slot = state.broker.admit_publish().await.map_err(|_| {
+            let wait = u64::try_from(state.broker.retry_after().as_millis()).unwrap_or(u64::MAX);
             (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({"error":"publish capacity reached"})),
+                // The header has whole seconds only.
+                [(header::RETRY_AFTER, wait.div_ceil(1000).to_string())],
+                Json(serde_json::json!({
+                    "code": "PUBLISH_CAPACITY_REACHED",
+                    "error": "publish capacity reached",
+                    "retry_after_ms": wait,
+                })),
             )
                 .into_response()
         })?;

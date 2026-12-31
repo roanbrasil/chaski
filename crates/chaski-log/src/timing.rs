@@ -16,7 +16,9 @@ pub struct Histogram {
 }
 
 impl Histogram {
-    const fn new() -> Self {
+    /// An empty histogram.
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             bins: [const { AtomicU64::new(0) }; LIMITS.len() + 1],
             total: AtomicU64::new(0),
@@ -29,9 +31,30 @@ impl Histogram {
         Timer(self, Instant::now())
     }
 
-    pub(crate) fn observe(&self, micros: u64) {
+    /// Add one measurement in microseconds.
+    pub fn observe(&self, micros: u64) {
         self.bins[LIMITS.partition_point(|limit| *limit < micros)].fetch_add(1, Relaxed);
         self.total.fetch_add(micros, Relaxed);
+    }
+
+    /// Append the samples of the metric `name` with one label, such as `stage="fsync"`.
+    pub fn render(&self, name: &str, label: &str, out: &mut String) {
+        let mut count = 0;
+        for (index, bin) in self.bins.iter().enumerate() {
+            count += bin.load(Relaxed);
+            let le = LIMITS
+                .get(index)
+                .map_or_else(|| "+Inf".to_owned(), u64::to_string);
+            let _ = writeln!(out, "{name}_bucket{{{label},le=\"{le}\"}} {count}");
+        }
+        let _ = writeln!(out, "{name}_count{{{label}}} {count}");
+        let _ = writeln!(out, "{name}_sum{{{label}}} {}", self.total.load(Relaxed));
+    }
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -71,23 +94,7 @@ pub fn render(out: &mut String) {
         ("writer", &WRITER),
         ("queue", &QUEUE),
     ] {
-        let mut count = 0;
-        for (index, bin) in metric.bins.iter().enumerate() {
-            count += bin.load(Relaxed);
-            let le = LIMITS
-                .get(index)
-                .map_or_else(|| "+Inf".to_owned(), u64::to_string);
-            let _ = writeln!(
-                out,
-                "{name}_bucket{{stage=\"{stage}\",le=\"{le}\"}} {count}"
-            );
-        }
-        let _ = writeln!(out, "{name}_count{{stage=\"{stage}\"}} {count}");
-        let _ = writeln!(
-            out,
-            "{name}_sum{{stage=\"{stage}\"}} {}",
-            metric.total.load(Relaxed)
-        );
+        metric.render(name, &format!("stage=\"{stage}\""), out);
     }
     let _ = writeln!(
         out,

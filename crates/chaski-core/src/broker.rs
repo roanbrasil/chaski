@@ -1147,7 +1147,11 @@ impl Broker {
             ));
         }
         self.writers
-            .set(crate::append_queue::Writers::start(&self.log, count)?)
+            .set(crate::append_queue::Writers::start(
+                &self.log,
+                count,
+                &self.commits.feedback(),
+            )?)
             .map_err(|_| BrokerError::InvalidArgument("segment lanes already configured".into()))
     }
 
@@ -2201,6 +2205,24 @@ impl Broker {
             writers.set_linger_us(linger_us);
         }
         Ok(())
+    }
+
+    /// When a refused publication should be tried again: the wait for a segment lane at this
+    /// moment, within 50 ms and 5 s. Callers should add jitter, and wait longer each time.
+    #[must_use]
+    pub fn retry_after(&self) -> Duration {
+        let delay = self
+            .writers
+            .get()
+            .map_or(Duration::ZERO, crate::append_queue::Writers::delay);
+        delay.clamp(Duration::from_millis(50), Duration::from_secs(5))
+    }
+
+    /// Append Prometheus samples of the segment lanes, if there are any.
+    pub fn render_writer_lanes(&self, out: &mut String) {
+        if let Some(writers) = self.writers.get() {
+            writers.render(out);
+        }
     }
 
     /// Current adaptive concurrency and total refusals.

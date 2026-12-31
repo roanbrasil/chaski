@@ -8,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Per-writer count of metadata publications over the queue-delay budget.
+/// Publications that waited longer for a writer than the queue-delay budget.
 #[derive(Default, Debug)]
 pub struct Feedback {
     target_us: AtomicU64,
     misses: AtomicU64,
+    lane_misses: AtomicU64,
     linger_us: AtomicU64,
 }
 impl Feedback {
@@ -25,9 +26,20 @@ impl Feedback {
         self.linger_us.store(us.min(1000), Relaxed);
     }
     /// Return and clear the current window.
+    ///
+    /// A publication can wait for a segment lane and then for the metadata writer. The larger
+    /// count is returned, so one slow publication is not taken for two.
     #[must_use]
     pub fn take_misses(&self) -> u64 {
-        self.misses.swap(0, Relaxed)
+        let lanes = self.lane_misses.swap(0, Relaxed);
+        self.misses.swap(0, Relaxed).max(lanes)
+    }
+    /// Report how long a publication waited for a segment lane.
+    pub fn waited_for_lane(&self, us: u64) {
+        let target = self.target_us.load(Relaxed);
+        if target > 0 && us > target {
+            self.lane_misses.fetch_add(1, Relaxed);
+        }
     }
     fn observe(&self, delay: Duration, publish: bool) {
         let us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX);
@@ -488,6 +500,11 @@ mod tests {
         stats.set_target(50);
         stats.observe(us(51), false);
         stats.observe(us(50), true);
+        stats.observe(us(51), true);
+        for us in [50, 51, 52] {
+            stats.waited_for_lane(us);
+        }
+        assert_eq!(stats.take_misses(), 2);
         stats.observe(us(51), true);
         assert_eq!(stats.take_misses(), 1);
         assert_eq!(stats.take_misses(), 0);
