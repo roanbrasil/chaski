@@ -139,6 +139,8 @@ class Disk:
             return bytes(data)
 
     def flush(self):
+        if self.image.closed:
+            raise OSError("the power is already cut")
         self.flushes += 1
         if not self.lies:
             for offset, data in self.pending:
