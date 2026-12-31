@@ -456,7 +456,7 @@ fn is_stream_route(path: &str) -> bool {
 pub(crate) fn is_public(path: &str) -> bool {
     matches!(
         path,
-        "/healthz" | "/readyz" | "/" | "/ui" | "/ui/" | "/ui/logo.jpg"
+        "/healthz" | "/readyz" | "/writez" | "/" | "/ui" | "/ui/" | "/ui/logo.jpg"
     )
 }
 

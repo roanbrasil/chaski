@@ -344,6 +344,40 @@ impl RaftNode {
             .is_some_and(|term| self.progress.term.load(Ordering::Acquire) == term)
     }
 
+    /// Whether this node serves and heard from a majority within its lease.
+    ///
+    /// Without such a sign it asks the peers, and waits for their answers at most one
+    /// [`RaftTiming::rpc_timeout`].
+    pub async fn leads_majority(&self) -> bool {
+        let deadline = Instant::now() + self.timing.rpc_timeout;
+        let mut asked = false;
+        while self.is_serving() {
+            let heard = self.peers.is_empty()
+                || self
+                    .metrics(|m| {
+                        m.last_quorum_acked
+                            .map(|at| openraft::Instant::elapsed(&*at))
+                    })
+                    .flatten()
+                    .is_some_and(|ago| ago < self.lease());
+            if heard {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if !asked {
+                asked = true;
+                let Ok(core) = self.core().await else {
+                    return false;
+                };
+                let _ = core.trigger().heartbeat().await;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        false
+    }
+
     /// Returns the last known leader, if any.
     #[must_use]
     pub fn leader_hint(&self) -> Option<NodeId> {

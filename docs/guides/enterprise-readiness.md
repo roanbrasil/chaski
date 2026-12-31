@@ -131,7 +131,7 @@ Use a private maintainer channel for security reports. If GitHub private vulnera
 
 **Cluster.** Still experimental. Peers need CHASKI_RAFT_SHARED_SECRET, with at least 32 characters and different from the administrator token. Peer traffic is plain HTTP unless the peer URLs use HTTPS, so keep it on a private network.
 
-These survive the loss of a node: events, schemas, API keys, rules and policies, stream grants, the action ledger, schedules, pipes, outbound webhooks, webhook sources, MCP triggers, AI gateway keys with their spend, the AI price catalog, and KV entries. Only the leader changes them. Other members answer 503, and the client retries on the leader.
+These survive the loss of a node: events, schemas, API keys, rules and policies, stream grants, the action ledger, schedules, pipes, outbound webhooks, webhook sources, MCP triggers, AI gateway keys with their spend, the AI price catalog, and KV entries. Only the leader changes them. Other members answer 503, and the client retries on the leader. A load balancer finds it with [`GET /writez`](runtime.md#send-publications-to-the-leader).
 
 These stay on the node that stored them: PII data keys, objects, the knowledge graph, the durable inbox and registered MCP servers. Quorum streams cannot be forked.
 

@@ -1162,10 +1162,14 @@ async fn a_leader_cut_off_for_longer_than_its_lease_refuses_a_publication() {
         leader.propose_append(stream.clone(), 0, FsyncPolicy::Always, vec![record(id)])
     };
     publish("before").await.unwrap();
+    // Nothing sends heartbeats in this test: it asks the peers itself.
+    tokio::time::sleep(timing.election_min * 3).await;
+    assert!(leader.leads_majority().await);
+    assert!(!c.nodes[1].leads_majority().await);
 
     c.network.isolate(1).await;
     tokio::time::sleep(timing.election_min * 3).await;
-    assert!(leader.is_leader());
+    assert!(leader.is_leader() && !leader.leads_majority().await);
     let answer = tokio::time::timeout(timing.commit_timeout * 2, publish("alone")).await;
     let refused = answer.expect("the publication waits for ever");
     assert!(
@@ -1176,4 +1180,5 @@ async fn a_leader_cut_off_for_longer_than_its_lease_refuses_a_publication() {
     // Nothing was stored, and the leader goes on once it is back.
     c.network.heal(1).await;
     assert_eq!(publish("after").await.unwrap().first_sequence, 2);
+    assert!(leader.leads_majority().await);
 }

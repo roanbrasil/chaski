@@ -114,6 +114,31 @@ Confirm the original volume, readiness and a publish/consume/ACK canary before
 resuming. This read-only check cannot establish free space, successful fsync,
 replication quorum or end-to-end delivery. Monitor those independently.
 
+### Send publications to the leader
+
+`/readyz` answers 200 on every healthy member of a quorum cluster, so a follower is
+not restarted for being a follower. `GET /writez` answers 200 only on a member that
+accepts publications: the leader, while it reaches a majority and its storage is
+available. A standalone broker answers it like `/readyz`. Neither route needs a
+credential.
+
+Give publications their own pool in the load balancer, and leave reads on `/readyz`.
+For HAProxy:
+
+```
+backend chaski_write
+    option httpchk GET /writez
+    http-check expect status 200
+    default-server check inter 1s fall 1 rise 1 on-marked-down shutdown-sessions
+    server m1 10.0.0.1:8080
+    server m2 10.0.0.2:8080
+    server m3 10.0.0.3:8080
+```
+
+After a change of leader, publications can still reach the old one until the next
+check. They get 503: publish again with the same event ID. The check does not see
+quotas or free space, which are different for each stream.
+
 ### Verify a candidate image before rollout
 
 With Docker and Python 3 installed, pull the candidate for the host architecture
