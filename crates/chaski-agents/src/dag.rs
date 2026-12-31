@@ -2,20 +2,23 @@
 //!
 //! Coordinates multi-agent directed acyclic graphs with parallel fan-out,
 //! automatic fan-in synchronization, deterministic Kahn topological sorting,
-//! cycle detection, and event-sourced audit logging to `_sys.dags`.
+//! cycle detection, and audit logging to `_sys.dags`.
+//!
+//! Every transition is saved before it is acknowledged, so a workflow continues after a restart.
+//! A repeated start of a DAG, completion or failure returns the state without a second effect.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use chaski_core::{Broker, normalize_namespace, now_ns};
+use chaski_core::{Broker, BrokerResult, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
+use crate::saved::{self, forget_finished};
 
 /// System stream recording every DAG lifecycle transition.
 pub const DAGS_STREAM: &str = "_sys.dags";
@@ -129,6 +132,38 @@ pub struct DagRecord {
     pub updated_at_ns: i64,
 }
 
+impl DagRecord {
+    fn node(&self, node_id: &str) -> AgentResult<&DagNodeState> {
+        self.nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))
+    }
+
+    fn require_running(&self) -> AgentResult<()> {
+        if self.status == DagStatus::Running {
+            return Ok(());
+        }
+        Err(AgentError::InvalidArgument(format!(
+            "DAG '{}' is not running (status={:?})",
+            self.id, self.status
+        )))
+    }
+
+    fn same_definition(&self, other: &Self) -> bool {
+        self.namespace == other.namespace
+            && self.name == other.name
+            && self.correlation_id == other.correlation_id
+            && self.nodes.len() == other.nodes.len()
+            && self.nodes.iter().zip(&other.nodes).all(|(a, b)| {
+                a.id == b.id
+                    && a.action == b.action
+                    && a.depends_on == b.depends_on
+                    && a.payload == b.payload
+            })
+    }
+}
+
 /// Result returned when completing a DAG node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DagTransitionResult {
@@ -240,7 +275,7 @@ pub fn validate_and_toposort(nodes: &[DagNodeSpec]) -> AgentResult<Vec<String>> 
 #[derive(Debug)]
 pub struct DagOrchestrator {
     broker: Arc<Broker>,
-    dags: RwLock<HashMap<String, DagRecord>>,
+    dags: Registry<DagRecord>,
 }
 
 impl DagOrchestrator {
@@ -249,14 +284,25 @@ impl DagOrchestrator {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            dags: RwLock::new(HashMap::new()),
+            dags: Registry::default(),
         }
     }
 
-    /// Validates, creates, and starts a new DAG workflow.
+    /// Restores the DAGs saved in `durable` and keeps them up to date.
     ///
     /// # Errors
-    /// Returns [`AgentError::InvalidArgument`] if validation or cycle detection fails.
+    /// Returns [`chaski_core::BrokerError::ControlPlane`] if saved DAGs cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.dags = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    /// Validates, creates, and starts a new DAG workflow. An `id` that exists with the same
+    /// definition returns the existing run.
+    ///
+    /// # Errors
+    /// Returns [`AgentError::InvalidArgument`] if validation or cycle detection fails, or if `id`
+    /// belongs to another DAG, and [`AgentError::Broker`] if the run cannot be saved.
     pub async fn start_dag(&self, req: StartDagRequest) -> AgentResult<DagRecord> {
         if req.name.trim().is_empty() {
             return Err(AgentError::InvalidArgument(
@@ -311,7 +357,23 @@ impl DagOrchestrator {
             updated_at_ns: now,
         };
 
-        self.dags.write().await.insert(id, record.clone());
+        let existing = saved::change(&self.dags, |dags| {
+            if let Some(existing) = dags.get(&id) {
+                return if existing.same_definition(&record) {
+                    Ok(Some(existing.clone()))
+                } else {
+                    Err(AgentError::InvalidArgument(format!(
+                        "DAG '{id}' already exists with another definition"
+                    )))
+                };
+            }
+            dags.insert(id, record.clone());
+            Ok(None)
+        })
+        .await?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
         self.emit_event(
             &record,
             "dag.started",
@@ -322,51 +384,68 @@ impl DagOrchestrator {
     }
 
     /// Lists all DAG workflows sorted by `created_at_ns` descending.
-    pub async fn list_dags(&self) -> Vec<DagRecord> {
-        let mut items: Vec<DagRecord> = self.dags.read().await.values().cloned().collect();
+    #[must_use]
+    pub fn list_dags(&self) -> Vec<DagRecord> {
+        let mut items: Vec<DagRecord> = self.dags.read(|dags| dags.values().cloned().collect());
         items.sort_by_key(|a| std::cmp::Reverse(a.created_at_ns));
         items
     }
 
     /// Retrieves a DAG workflow by ID.
-    pub async fn get_dag(&self, dag_id: &str) -> Option<DagRecord> {
-        self.dags.read().await.get(dag_id).cloned()
+    #[must_use]
+    pub fn get_dag(&self, dag_id: &str) -> Option<DagRecord> {
+        self.dags.get(dag_id)
+    }
+
+    /// Applies `change` to a DAG and saves it.
+    async fn change<R: Send>(
+        &self,
+        dag_id: &str,
+        change: impl FnOnce(&mut DagRecord) -> AgentResult<R> + Send,
+    ) -> AgentResult<R> {
+        saved::change(&self.dags, |dags| {
+            let dag = dags
+                .get_mut(dag_id)
+                .ok_or_else(|| AgentError::NotFound(format!("DAG '{dag_id}'")))?;
+            let out = change(dag)?;
+            if dag.status != DagStatus::Running {
+                forget_finished(dags, |dag| {
+                    (dag.status != DagStatus::Running).then_some(dag.updated_at_ns)
+                });
+            }
+            Ok(out)
+        })
+        .await
     }
 
     /// Marks a `Ready` node as `Running`.
     ///
     /// # Errors
-    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions.
+    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions,
+    /// and [`AgentError::Broker`] if the change cannot be saved.
     pub async fn start_node(&self, dag_id: &str, node_id: &str) -> AgentResult<DagRecord> {
-        let updated = {
-            let mut guard = self.dags.write().await;
-            let dag = guard
-                .get_mut(dag_id)
-                .ok_or_else(|| AgentError::NotFound(format!("DAG '{dag_id}'")))?;
-            if dag.status != DagStatus::Running {
-                return Err(AgentError::InvalidArgument(format!(
-                    "DAG '{dag_id}' is not running (status={:?})",
-                    dag.status
-                )));
-            }
-            let now = now_ns();
-            let node = dag
-                .nodes
-                .iter_mut()
-                .find(|n| n.id == node_id)
-                .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
-            if node.status != DagNodeStatus::Ready {
-                return Err(AgentError::InvalidArgument(format!(
-                    "node '{node_id}' is {:?}, expected Ready",
-                    node.status
-                )));
-            }
-            node.status = DagNodeStatus::Running;
-            node.updated_at_ns = now;
-            dag.updated_at_ns = now;
-            refresh_ready_nodes(dag);
-            dag.clone()
-        };
+        let updated = self
+            .change(dag_id, |dag| {
+                dag.require_running()?;
+                let now = now_ns();
+                let node = dag
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.id == node_id)
+                    .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
+                if node.status != DagNodeStatus::Ready {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "node '{node_id}' is {:?}, expected Ready",
+                        node.status
+                    )));
+                }
+                node.status = DagNodeStatus::Running;
+                node.updated_at_ns = now;
+                dag.updated_at_ns = now;
+                refresh_ready_nodes(dag);
+                Ok(dag.clone())
+            })
+            .await?;
 
         self.emit_event(&updated, "dag.node.started", json!({ "node_id": node_id }))
             .await;
@@ -377,84 +456,91 @@ impl DagOrchestrator {
     /// whose dependencies are now all satisfied.
     ///
     /// # Errors
-    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions.
+    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions,
+    /// and [`AgentError::Broker`] if the change cannot be saved.
     pub async fn complete_node(
         &self,
         dag_id: &str,
         node_id: &str,
         output: Value,
     ) -> AgentResult<DagTransitionResult> {
-        let (updated, newly_ready, finished) = {
-            let mut guard = self.dags.write().await;
-            let dag = guard
-                .get_mut(dag_id)
-                .ok_or_else(|| AgentError::NotFound(format!("DAG '{dag_id}'")))?;
-            if dag.status != DagStatus::Running {
-                return Err(AgentError::InvalidArgument(format!(
-                    "DAG '{dag_id}' is not running (status={:?})",
-                    dag.status
-                )));
-            }
-
-            let now = now_ns();
-            {
-                let node = dag
-                    .nodes
-                    .iter_mut()
-                    .find(|n| n.id == node_id)
-                    .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
-                if !matches!(node.status, DagNodeStatus::Ready | DagNodeStatus::Running) {
-                    return Err(AgentError::InvalidArgument(format!(
-                        "node '{node_id}' is {:?}, expected Ready or Running",
-                        node.status
-                    )));
-                }
-                node.status = DagNodeStatus::Completed;
-                node.output = Some(output);
-                node.updated_at_ns = now;
-            }
-
-            let completed_ids: HashSet<String> = dag
-                .nodes
-                .iter()
-                .filter(|n| n.status == DagNodeStatus::Completed)
-                .map(|n| n.id.clone())
-                .collect();
-
-            let mut newly_ready = Vec::new();
-            for node in &mut dag.nodes {
-                if node.status == DagNodeStatus::Pending
-                    && node
-                        .depends_on
-                        .iter()
-                        .all(|dep| completed_ids.contains(dep))
+        let (updated, newly_ready, changed) = self
+            .change(dag_id, |dag| {
+                // The caller may not have received the first answer.
+                if dag.node(node_id)?.status == DagNodeStatus::Completed
+                    && dag.node(node_id)?.output.as_ref() == Some(&output)
                 {
-                    node.status = DagNodeStatus::Ready;
-                    node.updated_at_ns = now;
-                    newly_ready.push(node.id.clone());
+                    let unlocked = dag.nodes.iter().filter(|n| {
+                        n.status == DagNodeStatus::Ready
+                            && n.depends_on.iter().any(|d| d == node_id)
+                    });
+                    let unlocked = unlocked.map(|n| n.id.clone()).collect();
+                    return Ok((dag.clone(), unlocked, false));
                 }
-            }
+                dag.require_running()?;
 
-            refresh_ready_nodes(dag);
-            let all_done = dag
-                .nodes
-                .iter()
-                .all(|n| n.status == DagNodeStatus::Completed);
-            if all_done {
-                dag.status = DagStatus::Completed;
-            }
-            dag.updated_at_ns = now;
-            (dag.clone(), newly_ready, all_done)
-        };
+                let now = now_ns();
+                {
+                    let node = dag
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == node_id)
+                        .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
+                    if !matches!(node.status, DagNodeStatus::Ready | DagNodeStatus::Running) {
+                        return Err(AgentError::InvalidArgument(format!(
+                            "node '{node_id}' is {:?}, expected Ready or Running",
+                            node.status
+                        )));
+                    }
+                    node.status = DagNodeStatus::Completed;
+                    node.output = Some(output);
+                    node.updated_at_ns = now;
+                }
 
-        self.emit_event(
-            &updated,
-            "dag.node.completed",
-            json!({ "node_id": node_id, "newly_ready": newly_ready }),
-        )
-        .await;
-        if finished {
-            self.emit_event(&updated, "dag.completed", json!({})).await;
+                let completed_ids: HashSet<String> = dag
+                    .nodes
+                    .iter()
+                    .filter(|n| n.status == DagNodeStatus::Completed)
+                    .map(|n| n.id.clone())
+                    .collect();
+
+                let mut newly_ready = Vec::new();
+                for node in &mut dag.nodes {
+                    if node.status == DagNodeStatus::Pending
+                        && node
+                            .depends_on
+                            .iter()
+                            .all(|dep| completed_ids.contains(dep))
+                    {
+                        node.status = DagNodeStatus::Ready;
+                        node.updated_at_ns = now;
+                        newly_ready.push(node.id.clone());
+                    }
+                }
+
+                refresh_ready_nodes(dag);
+                let all_done = dag
+                    .nodes
+                    .iter()
+                    .all(|n| n.status == DagNodeStatus::Completed);
+                if all_done {
+                    dag.status = DagStatus::Completed;
+                }
+                dag.updated_at_ns = now;
+                Ok((dag.clone(), newly_ready, true))
+            })
+            .await?;
+
+        if changed {
+            self.emit_event(
+                &updated,
+                "dag.node.completed",
+                json!({ "node_id": node_id, "newly_ready": newly_ready }),
+            )
+            .await;
+            if updated.status == DagStatus::Completed {
+                self.emit_event(&updated, "dag.completed", json!({})).await;
+            }
         }
 
         Ok(DagTransitionResult {
@@ -466,49 +552,59 @@ impl DagOrchestrator {
     /// Marks a node as `Failed`, skips all pending downstream nodes, and fails the DAG.
     ///
     /// # Errors
-    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions.
+    /// Returns [`AgentError::NotFound`] or [`AgentError::InvalidArgument`] on invalid transitions,
+    /// and [`AgentError::Broker`] if the change cannot be saved.
     pub async fn fail_node(
         &self,
         dag_id: &str,
         node_id: &str,
         reason: &str,
     ) -> AgentResult<DagRecord> {
-        let updated = {
-            let mut guard = self.dags.write().await;
-            let dag = guard
-                .get_mut(dag_id)
-                .ok_or_else(|| AgentError::NotFound(format!("DAG '{dag_id}'")))?;
+        let (updated, changed) = self
+            .change(dag_id, |dag| {
+                if dag.node(node_id)?.status == DagNodeStatus::Failed {
+                    return Ok((dag.clone(), false));
+                }
+                dag.require_running()?;
+                if dag.node(node_id)?.status == DagNodeStatus::Completed {
+                    return Err(AgentError::InvalidArgument(format!(
+                        "node '{node_id}' is already completed"
+                    )));
+                }
 
-            let now = now_ns();
-            {
-                let node = dag
-                    .nodes
-                    .iter_mut()
-                    .find(|n| n.id == node_id)
-                    .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
-                node.status = DagNodeStatus::Failed;
-                node.error = Some(reason.to_owned());
-                node.updated_at_ns = now;
-            }
-
-            for node in &mut dag.nodes {
-                if matches!(node.status, DagNodeStatus::Pending | DagNodeStatus::Ready) {
-                    node.status = DagNodeStatus::Skipped;
+                let now = now_ns();
+                {
+                    let node = dag
+                        .nodes
+                        .iter_mut()
+                        .find(|n| n.id == node_id)
+                        .ok_or_else(|| AgentError::NotFound(format!("DAG node '{node_id}'")))?;
+                    node.status = DagNodeStatus::Failed;
+                    node.error = Some(reason.to_owned());
                     node.updated_at_ns = now;
                 }
-            }
-            dag.status = DagStatus::Failed;
-            dag.updated_at_ns = now;
-            refresh_ready_nodes(dag);
-            dag.clone()
-        };
 
-        self.emit_event(
-            &updated,
-            "dag.failed",
-            json!({ "node_id": node_id, "reason": reason }),
-        )
-        .await;
+                for node in &mut dag.nodes {
+                    if matches!(node.status, DagNodeStatus::Pending | DagNodeStatus::Ready) {
+                        node.status = DagNodeStatus::Skipped;
+                        node.updated_at_ns = now;
+                    }
+                }
+                dag.status = DagStatus::Failed;
+                dag.updated_at_ns = now;
+                refresh_ready_nodes(dag);
+                Ok((dag.clone(), true))
+            })
+            .await?;
+
+        if changed {
+            self.emit_event(
+                &updated,
+                "dag.failed",
+                json!({ "node_id": node_id, "reason": reason }),
+            )
+            .await;
+        }
         Ok(updated)
     }
 

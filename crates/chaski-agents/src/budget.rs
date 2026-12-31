@@ -16,15 +16,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use chaski_core::{
-    Broker, BrokerError, BrokerResult, Durable, Registry, normalize_namespace, now_ns,
-};
+use chaski_core::{Broker, BrokerResult, Durable, Registry, normalize_namespace, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{AgentError, AgentResult};
+use crate::saved;
 
 /// System audit stream for budget reservation, settlement, release, and exceedance events.
 pub const BUDGETS_AUDIT_STREAM: &str = "_sys.budgets";
@@ -274,28 +273,14 @@ impl BudgetGuard {
         budget_id: &str,
         change: impl FnOnce(&mut BudgetAccount) -> AgentResult<R> + Send,
     ) -> AgentResult<R> {
-        let mut refused = None;
-        let saved = self
-            .accounts
-            .change(|accounts| {
-                let result = match accounts.get_mut(budget_id) {
-                    None => Err(AgentError::BudgetNotFound(budget_id.to_owned())),
-                    Some(account) => {
-                        account.forget_expired(now_ns());
-                        change(account)
-                    }
-                };
-                result.map_err(|err| {
-                    let why = BrokerError::InvalidArgument(err.to_string());
-                    refused = Some(err);
-                    why
-                })
-            })
-            .await;
-        match refused {
-            Some(err) => Err(err),
-            None => Ok(saved?),
-        }
+        saved::change(&self.accounts, |accounts| {
+            let account = accounts
+                .get_mut(budget_id)
+                .ok_or_else(|| AgentError::BudgetNotFound(budget_id.to_owned()))?;
+            account.forget_expired(now_ns());
+            change(account)
+        })
+        .await
     }
 
     /// Atomically reserves estimated USD and tokens against `budget_id`.

@@ -4,18 +4,30 @@
 //! contributions until all `expected_sources` (or `expected_count`) arrive—or a deadline
 //! expires—and automatically emits a single consolidated `gather.completed` (or
 //! `gather.partial_timeout`) `CloudEvent` into `target_stream`.
+//!
+//! Contributions are saved before they are acknowledged. A result that could not be stored, or a
+//! deadline that passed while the broker was stopped, is handled by the next sweep. The ID of the
+//! result is fixed, so it is stored once.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use chaski_core::{Broker, BrokerError, BrokerResult, normalize_namespace, now_ns};
+use chaski_core::{
+    Broker, BrokerError, BrokerResult, Durable, Registry, normalize_namespace, now_ns,
+};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tracing::warn;
 use uuid::Uuid;
+
+use crate::saved::forget_finished;
+
+/// Wait before a result that could not be stored is tried again.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// Request to register a Scatter-Gather / Fan-In barrier.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,10 +105,45 @@ pub struct GatherBarrier {
     pub emitted_sequence: Option<u64>,
 }
 
+impl GatherBarrier {
+    /// The event that this barrier still has to store.
+    fn owed(&self) -> Option<&'static str> {
+        match self.status {
+            _ if self.emitted_sequence.is_some() => None,
+            GatherStatus::Completed => Some("gather.completed"),
+            GatherStatus::TimedOutPartial => Some("gather.partial_timeout"),
+            GatherStatus::Waiting | GatherStatus::TimedOutFailed => None,
+        }
+    }
+
+    fn overdue(&self, now: i64) -> bool {
+        self.status == GatherStatus::Waiting && self.deadline_ns.is_some_and(|at| at <= now)
+    }
+
+    /// When a barrier with nothing left to do was created.
+    fn finished(&self) -> Option<i64> {
+        (self.status != GatherStatus::Waiting && self.owed().is_none())
+            .then_some(self.created_at_ns)
+    }
+
+    fn same_definition(&self, other: &Self) -> bool {
+        let timeout = |b: &Self| b.deadline_ns.map(|at| at.saturating_sub(b.created_at_ns));
+        self.namespace == other.namespace
+            && self.correlation_id == other.correlation_id
+            && self.target_stream == other.target_stream
+            && self.expected_sources == other.expected_sources
+            && self.expected_count == other.expected_count
+            && self.emit_partial_on_timeout == other.emit_partial_on_timeout
+            && timeout(self) == timeout(other)
+    }
+}
+
 /// Thread-safe Scatter-Gather / Fan-In Barrier Coordinator.
 pub struct GatherCoordinator {
     broker: Arc<Broker>,
-    barriers: RwLock<HashMap<String, GatherBarrier>>,
+    barriers: Registry<GatherBarrier>,
+    /// When to try the results that could not be stored again.
+    retries: Mutex<HashMap<String, Instant>>,
 }
 
 impl std::fmt::Debug for GatherCoordinator {
@@ -111,14 +158,26 @@ impl GatherCoordinator {
     pub fn new(broker: Arc<Broker>) -> Self {
         Self {
             broker,
-            barriers: RwLock::new(HashMap::new()),
+            barriers: Registry::default(),
+            retries: Mutex::default(),
         }
     }
 
-    /// Registers a new Scatter-Gather barrier.
+    /// Restores the barriers saved in `durable` and keeps them up to date.
     ///
     /// # Errors
-    /// Returns [`BrokerError::InvalidArgument`] if `correlation_id`, `target_stream`, or quorum is invalid.
+    /// Returns [`BrokerError::ControlPlane`] if saved barriers cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> BrokerResult<Self> {
+        self.barriers = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    /// Registers a new Scatter-Gather barrier. An `id` that exists with the same definition
+    /// returns the existing barrier.
+    ///
+    /// # Errors
+    /// Returns [`BrokerError::InvalidArgument`] if `correlation_id`, `target_stream`, or quorum is
+    /// invalid, or if `id` belongs to another barrier. Also fails if it cannot be saved.
     pub async fn create(&self, req: CreateGatherRequest) -> BrokerResult<GatherBarrier> {
         if req.correlation_id.trim().is_empty() || req.target_stream.trim().is_empty() {
             return Err(BrokerError::InvalidArgument(
@@ -160,32 +219,51 @@ impl GatherCoordinator {
             deadline_ns,
             emitted_sequence: None,
         };
-        self.barriers.write().await.insert(id, barrier.clone());
-        Ok(barrier)
+        self.barriers
+            .change(|all| {
+                if let Some(existing) = all.get(&id) {
+                    return if existing.same_definition(&barrier) {
+                        Ok(existing.clone())
+                    } else {
+                        Err(BrokerError::InvalidArgument(format!(
+                            "gather '{id}' already exists with another definition"
+                        )))
+                    };
+                }
+                forget_finished(all, GatherBarrier::finished);
+                all.insert(id, barrier.clone());
+                Ok(barrier)
+            })
+            .await
     }
 
     /// Lists all gather barriers, optionally filtered by `namespace`.
-    pub async fn list(&self, namespace: Option<&str>) -> Vec<GatherBarrier> {
-        let map = self.barriers.read().await;
-        let mut out: Vec<GatherBarrier> = map
-            .values()
-            .filter(|b| namespace.is_none_or(|ns| b.namespace == ns))
-            .cloned()
-            .collect();
+    #[must_use]
+    pub fn list(&self, namespace: Option<&str>) -> Vec<GatherBarrier> {
+        let mut out = self.select(|b| namespace.is_none_or(|ns| b.namespace == ns));
         out.sort_by_key(|b| b.created_at_ns);
         out
     }
 
     /// Retrieves a gather barrier by ID.
-    pub async fn get(&self, id: &str) -> Option<GatherBarrier> {
-        self.barriers.read().await.get(id).cloned()
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<GatherBarrier> {
+        self.barriers.get(id)
+    }
+
+    fn select(&self, wanted: impl Fn(&GatherBarrier) -> bool) -> Vec<GatherBarrier> {
+        self.barriers
+            .read(|all| all.values().filter(|b| wanted(b)).cloned().collect())
     }
 
     /// Records a worker contribution from `source`. When the barrier reaches quorum,
-    /// transitions to `Completed` and emits `gather.completed` into `target_stream`.
+    /// transitions to `Completed` and emits `gather.completed` into `target_stream`. If the event
+    /// cannot be stored now, `emitted_sequence` stays empty and it is tried again later. A barrier
+    /// that is no longer waiting is returned unchanged.
     ///
     /// # Errors
-    /// Returns [`BrokerError::InvalidArgument`] if the barrier is missing or already terminal.
+    /// Returns [`BrokerError::InvalidArgument`] if the barrier is missing. Also fails if the
+    /// contribution cannot be saved.
     pub async fn contribute(
         &self,
         gather_id: &str,
@@ -199,49 +277,54 @@ impl GatherCoordinator {
             ));
         }
 
-        let (should_emit, mut snapshot) = {
-            let mut map = self.barriers.write().await;
-            let b = map.get_mut(gather_id).ok_or_else(|| {
-                BrokerError::InvalidArgument(format!("gather '{gather_id}' not found"))
-            })?;
-            if b.status != GatherStatus::Waiting {
-                return Ok(b.clone());
-            }
-            b.contributions.insert(source, payload);
-            let done = if b.expected_sources.is_empty() {
-                b.contributions.len() >= b.expected_count
-            } else {
-                b.expected_sources
-                    .iter()
-                    .all(|s| b.contributions.contains_key(s))
-            };
-            if done {
-                b.status = GatherStatus::Completed;
-            }
-            (done, b.clone())
-        };
-
-        if should_emit {
-            let seq = self
-                .emit_consolidated(&snapshot, "gather.completed")
-                .await?;
-            snapshot.emitted_sequence = Some(seq);
-            if let Some(b) = self.barriers.write().await.get_mut(gather_id) {
-                b.emitted_sequence = Some(seq);
-            }
-        }
-        Ok(snapshot)
+        let barrier = self
+            .barriers
+            .change(|all| {
+                let b = all.get_mut(gather_id).ok_or_else(|| {
+                    BrokerError::InvalidArgument(format!("gather '{gather_id}' not found"))
+                })?;
+                if b.status != GatherStatus::Waiting {
+                    return Ok(b.clone());
+                }
+                b.contributions.insert(source, payload);
+                let done = if b.expected_sources.is_empty() {
+                    b.contributions.len() >= b.expected_count
+                } else {
+                    b.expected_sources
+                        .iter()
+                        .all(|s| b.contributions.contains_key(s))
+                };
+                if done {
+                    b.status = GatherStatus::Completed;
+                }
+                Ok(b.clone())
+            })
+            .await?;
+        Ok(self.settle(barrier).await)
     }
 
-    /// Evaluates deadlines at `current_ns`, resolving expired `Waiting` barriers.
+    /// Resolves the `Waiting` barriers whose deadline passed before `current_ns`, and stores the
+    /// results that are still missing. Returns the barriers that this call resolved. Does nothing
+    /// on a member that is not the leader.
     pub async fn sweep_timeouts(&self, current_ns: i64) -> Vec<GatherBarrier> {
-        let expired: Vec<GatherBarrier> = {
-            let mut map = self.barriers.write().await;
-            let mut out = Vec::new();
-            for b in map.values_mut() {
-                if b.status == GatherStatus::Waiting
-                    && b.deadline_ns.is_some_and(|dl| dl <= current_ns)
-                {
+        if !self.broker.accepts_writes() {
+            return Vec::new();
+        }
+        let owed = self.select(|b| b.owed().is_some());
+        for barrier in owed {
+            if self.may_try(&barrier.id) {
+                self.settle(barrier).await;
+            }
+        }
+
+        if self.select(|b| b.overdue(current_ns)).is_empty() {
+            return Vec::new();
+        }
+        let expired = self
+            .barriers
+            .change(|all| {
+                let mut out = Vec::new();
+                for b in all.values_mut().filter(|b| b.overdue(current_ns)) {
                     b.status = if b.emit_partial_on_timeout {
                         GatherStatus::TimedOutPartial
                     } else {
@@ -249,23 +332,56 @@ impl GatherCoordinator {
                     };
                     out.push(b.clone());
                 }
+                Ok(out)
+            })
+            .await;
+        let expired = match expired {
+            Ok(expired) => expired,
+            Err(err) => {
+                warn!(error = %err, "could not save the timeouts of gather barriers");
+                return Vec::new();
             }
-            out
         };
-
         let mut resolved = Vec::with_capacity(expired.len());
-        for mut b in expired {
-            if b.status == GatherStatus::TimedOutPartial
-                && let Ok(seq) = self.emit_consolidated(&b, "gather.partial_timeout").await
-            {
-                b.emitted_sequence = Some(seq);
-                if let Some(stored) = self.barriers.write().await.get_mut(&b.id) {
-                    stored.emitted_sequence = Some(seq);
-                }
-            }
-            resolved.push(b);
+        for barrier in expired {
+            resolved.push(self.settle(barrier).await);
         }
         resolved
+    }
+
+    fn may_try(&self, id: &str) -> bool {
+        let retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        retries.get(id).is_none_or(|at| *at <= Instant::now())
+    }
+
+    /// Stores the event that `barrier` owes, if any, and notes its sequence.
+    async fn settle(&self, mut barrier: GatherBarrier) -> GatherBarrier {
+        let Some(event_type) = barrier.owed() else {
+            return barrier;
+        };
+        let stored = match self.emit_consolidated(&barrier, event_type).await {
+            Ok(sequence) => {
+                barrier.emitted_sequence = Some(sequence);
+                self.barriers
+                    .change(|all| {
+                        if let Some(b) = all.get_mut(&barrier.id) {
+                            b.emitted_sequence = Some(sequence);
+                        }
+                        Ok(())
+                    })
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(err) = stored {
+            warn!(gather = %barrier.id, error = %err, "could not store the result of a gather barrier");
+            retries.insert(barrier.id.clone(), Instant::now() + RETRY);
+        } else {
+            retries.remove(&barrier.id);
+        }
+        drop(retries);
+        barrier
     }
 
     async fn emit_consolidated(
@@ -300,7 +416,8 @@ impl GatherCoordinator {
         let payload =
             serde_json::to_vec(&body).map_err(|e| BrokerError::InvalidArgument(e.to_string()))?;
         let env = CloudEventEnvelope {
-            id: format!("gather-out-{}", barrier.id),
+            // A barrier ID can be used again after the finished barrier was forgotten.
+            id: format!("gather-out-{}-{}", barrier.id, barrier.created_at_ns),
             source: "chaski://gather-coordinator".to_owned(),
             event_type: event_type.to_owned(),
             datacontenttype: "application/json".to_owned(),

@@ -500,8 +500,9 @@ where
     };
 
     let windows = Arc::new(CoalescingWindowEngine::new(Arc::clone(&broker)));
-    let gathers = Arc::new(GatherCoordinator::new(Arc::clone(&broker)));
-    let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)));
+    let gathers =
+        Arc::new(GatherCoordinator::new(Arc::clone(&broker)).with_durable(durable("gathers"))?);
+    let dags = Arc::new(DagOrchestrator::new(Arc::clone(&broker)).with_durable(durable("dags"))?);
     let prompts = Arc::new(PromptRegistry::new(Arc::clone(&broker)));
     let chaskidb = Arc::new(ChaskiDb::open(
         &config.data_dir.join("chaskidb.redb"),

@@ -35,7 +35,7 @@ pub fn build_dag_router(orchestrator: Arc<DagOrchestrator>) -> Router {
 }
 
 async fn list_dags(State(state): State<DagState>) -> Json<Value> {
-    let dags = state.orchestrator.list_dags().await;
+    let dags = state.orchestrator.list_dags();
     Json(json!({ "dags": dags }))
 }
 
@@ -53,7 +53,7 @@ async fn start_dag(
                 Json(serde_json::to_value(dag).unwrap_or_default()),
             )
         })
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 async fn get_dag(
@@ -63,7 +63,6 @@ async fn get_dag(
     state
         .orchestrator
         .get_dag(&id)
-        .await
         .map(|dag| Json(serde_json::to_value(dag).unwrap_or_default()))
         .ok_or_else(|| {
             (
@@ -83,7 +82,7 @@ async fn start_node(
         .start_node(&id, &node_id)
         .await
         .map(|dag| Json(serde_json::to_value(dag).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -102,7 +101,7 @@ async fn complete_node(
         .complete_node(&id, &node_id, body.output)
         .await
         .map(|res| Json(serde_json::to_value(res).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,11 +125,12 @@ async fn fail_node(
         .fail_node(&id, &node_id, reason)
         .await
         .map(|dag| Json(serde_json::to_value(dag).unwrap_or_default()))
-        .map_err(|e| agent_err_response(&e))
+        .map_err(agent_err_response)
 }
 
-fn agent_err_response(err: &AgentError) -> Response {
+fn agent_err_response(err: AgentError) -> Response {
     let status = match err {
+        AgentError::Broker(err) => return crate::http::HttpError(err).into_response(),
         AgentError::NotFound(_) => StatusCode::NOT_FOUND,
         AgentError::InvalidArgument(_) | AgentError::InvalidTransition { .. } => {
             StatusCode::BAD_REQUEST

@@ -11,6 +11,8 @@ use chaski_agents::{CreateGatherRequest, GatherCoordinator};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::http::HttpError;
+
 #[derive(Clone)]
 struct GatherState {
     gathers: Arc<GatherCoordinator>,
@@ -40,7 +42,7 @@ async fn list_gathers(
     Query(q): Query<ListQuery>,
 ) -> impl IntoResponse {
     let ns = q.namespace.as_deref().filter(|s| !s.is_empty());
-    let gathers = state.gathers.list(ns).await;
+    let gathers = state.gathers.list(ns);
     (StatusCode::OK, Json(json!({ "gathers": gathers })))
 }
 
@@ -49,16 +51,13 @@ async fn create_gather(
     Json(req): Json<CreateGatherRequest>,
 ) -> impl IntoResponse {
     match state.gathers.create(req).await {
-        Ok(b) => (StatusCode::CREATED, Json(json!(b))),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        ),
+        Ok(b) => (StatusCode::CREATED, Json(json!(b))).into_response(),
+        Err(e) => HttpError(e).into_response(),
     }
 }
 
 async fn get_gather(State(state): State<GatherState>, Path(id): Path<String>) -> impl IntoResponse {
-    match state.gathers.get(&id).await {
+    match state.gathers.get(&id) {
         Some(b) => (StatusCode::OK, Json(json!(b))),
         None => (
             StatusCode::NOT_FOUND,
@@ -84,10 +83,7 @@ async fn contribute_to_gather(
         .contribute(&id, body.source, body.payload)
         .await
     {
-        Ok(b) => (StatusCode::OK, Json(json!(b))),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string() })),
-        ),
+        Ok(b) => (StatusCode::OK, Json(json!(b))).into_response(),
+        Err(e) => HttpError(e).into_response(),
     }
 }
