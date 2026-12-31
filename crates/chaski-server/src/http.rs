@@ -135,6 +135,14 @@ fn broker_router(state: AppState) -> Router {
             get(subscribe_sse),
         )
         .route(
+            "/v1/namespaces/{ns}/streams/{stream}/ack",
+            post(ack_delivery),
+        )
+        .route(
+            "/v1/namespaces/{ns}/streams/{stream}/nack",
+            post(nack_delivery),
+        )
+        .route(
             "/ws/v1/namespaces/{ns}/streams/{stream}/subscribe",
             get(subscribe_ws),
         )
@@ -844,24 +852,223 @@ async fn subscribe_ws(
         .check_consume(&ns, &stream, &q.group)
         .await
         .map_err(|e| auth_error_response(&e))?;
+    let (namespace, name, group) = (ns.clone(), stream.clone(), q.group.clone());
     let rx = state
         .broker
         .subscribe(query_to_opts(ns, stream, q))
         .await
         .map_err(|err| HttpError(err).into_response())?;
-    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx, caller)))
+    let deliveries = GroupCaller {
+        broker: Arc::clone(&state.broker),
+        caller,
+        namespace,
+        stream: name,
+        group,
+    };
+    Ok(ws.on_upgrade(move |socket| handle_ws(socket, rx, deliveries)))
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckBody {
+    group: String,
+    delivery_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NackBody {
+    group: String,
+    delivery_id: String,
+    #[serde(default)]
+    reason: String,
+    /// Zero waits longer with each attempt.
+    #[serde(default)]
+    retry_delay_ms: u64,
+}
+
+/// A message of a WebSocket subscriber.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum WsAnswer {
+    Ack {
+        ack: String,
+    },
+    Nack {
+        nack: String,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        retry_delay_ms: u64,
+    },
+}
+
+/// The consumer group that a caller answers for.
+struct GroupCaller {
+    broker: Arc<Broker>,
+    caller: Caller,
+    namespace: String,
+    stream: String,
+    group: String,
+}
+
+impl GroupCaller {
+    async fn check(&self) -> Result<(), Response> {
+        if self.group.is_empty() {
+            let error =
+                BrokerError::InvalidArgument("deliveries without a group end by themselves".into());
+            return Err(HttpError(error).into_response());
+        }
+        self.caller
+            .check_consume(&self.namespace, &self.stream, &self.group)
+            .await
+            .map_err(|e| auth_error_response(&e))
+    }
+
+    async fn ack(&self, delivery_id: &str) -> Result<serde_json::Value, Response> {
+        self.check().await?;
+        let acknowledged = self
+            .broker
+            .ack_async(&self.namespace, &self.stream, &self.group, delivery_id)
+            .await
+            .map_err(|err| HttpError(err).into_response())?;
+        Ok(serde_json::json!({ "acknowledged": acknowledged }))
+    }
+
+    async fn nack(
+        &self,
+        delivery_id: &str,
+        reason: &str,
+        retry_delay_ms: u64,
+    ) -> Result<serde_json::Value, Response> {
+        self.check().await?;
+        let (namespace, stream, group) = (&self.namespace, &self.stream, &self.group);
+        let done = self
+            .broker
+            .nack(
+                namespace,
+                stream,
+                group,
+                delivery_id,
+                reason,
+                retry_delay_ms,
+            )
+            .await
+            .map_err(|err| HttpError(err).into_response())?;
+        Ok(serde_json::json!({
+            "requeued": done.requeued,
+            "dead_lettered": done.dead_lettered,
+        }))
+    }
+
+    /// Carries out a message of the subscriber and answers it with the same delivery ID.
+    async fn answer(&self, text: &str) -> serde_json::Value {
+        let (name, delivery_id, result) = match serde_json::from_str(text) {
+            Ok(WsAnswer::Ack { ack }) => {
+                let result = self.ack(&ack).await;
+                ("ack", ack, result)
+            }
+            Ok(WsAnswer::Nack {
+                nack,
+                reason,
+                retry_delay_ms,
+            }) => {
+                let result = self.nack(&nack, &reason, retry_delay_ms).await;
+                ("nack", nack, result)
+            }
+            Err(_) => {
+                return serde_json::json!({
+                    "status": 400,
+                    "error": "expected {\"ack\": \"<delivery_id>\"} or {\"nack\": \"<delivery_id>\"}",
+                });
+            }
+        };
+        let mut reply = match result {
+            Ok(reply) => reply,
+            Err(response) => {
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await;
+                let error = body
+                    .ok()
+                    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+                    .and_then(|body| body.get("error").cloned());
+                serde_json::json!({ "status": status, "error": error })
+            }
+        };
+        reply[name] = delivery_id.into();
+        reply
+    }
+}
+
+async fn ack_delivery(
+    caller: RequestCaller,
+    State(state): State<AppState>,
+    Path((namespace, stream)): Path<(String, String)>,
+    Json(body): Json<AckBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let deliveries = GroupCaller {
+        caller: state.caller(caller),
+        broker: state.broker,
+        namespace,
+        stream,
+        group: body.group,
+    };
+    deliveries.ack(&body.delivery_id).await.map(Json)
+}
+
+async fn nack_delivery(
+    caller: RequestCaller,
+    State(state): State<AppState>,
+    Path((namespace, stream)): Path<(String, String)>,
+    Json(body): Json<NackBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let deliveries = GroupCaller {
+        caller: state.caller(caller),
+        broker: state.broker,
+        namespace,
+        stream,
+        group: body.group,
+    };
+    deliveries
+        .nack(&body.delivery_id, &body.reason, body.retry_delay_ms)
+        .await
+        .map(Json)
+}
+
+/// Answers of one WebSocket subscriber that are carried out at the same time.
+const MAX_WS_ANSWERS: usize = 64;
 
 async fn handle_ws(
     mut socket: WebSocket,
     mut rx: tokio::sync::mpsc::Receiver<Delivery>,
-    caller: Caller,
+    deliveries: GroupCaller,
 ) {
-    while let Some(delivery) = rx.recv().await {
-        if !caller.is_active().await {
+    use futures::StreamExt;
+
+    // An answer waits for a handoff in progress, and a handoff waits until this loop takes the
+    // delivery. So answers must not hold up the loop.
+    let mut answers = futures::stream::FuturesUnordered::new();
+    loop {
+        let message = tokio::select! {
+            delivery = rx.recv() => {
+                let Some(delivery) = delivery else { break };
+                delivery_to_json(&delivery)
+            }
+            Some(reply) = answers.next() => reply,
+            received = socket.recv(), if answers.len() < MAX_WS_ANSWERS => match received {
+                Some(Ok(WsMessage::Text(text))) => {
+                    let deliveries = &deliveries;
+                    answers.push(async move { deliveries.answer(&text).await });
+                    continue;
+                }
+                None | Some(Err(_) | Ok(WsMessage::Close(_))) => break,
+                Some(Ok(_)) => continue,
+            },
+        };
+        if !deliveries.caller.is_active().await {
             break;
         }
-        let text = delivery_to_json(&delivery).to_string();
+        let text = message.to_string();
         if socket.send(WsMessage::Text(text.into())).await.is_err() {
             break;
         }
