@@ -182,6 +182,29 @@ The broker keeps recently used parts of `meta.redb` in memory, up to 256 MiB.
 reads the disk more often. The limit covers this cache only, not the memory
 of the whole process. An invalid value stops startup.
 
+## Segment writers
+
+A standalone broker stores synchronous events with two threads.
+`CHASKI_SEGMENT_WRITERS` sets another number, up to 16, and `0` turns them off.
+Each partition belongs to one of them. Requests for the
+same partition that wait together share one sync. Scheduled events, clusters
+and streams that sync at intervals do not use these threads.
+
+If storing fails, the publications of that batch get the error, and other
+partitions keep working. After a failed sync the partition refuses events until
+the broker restarts. Send uncertain events again with the same ID.
+
+To choose the number for your disk, compare them with independent streams. Every
+trial kills the broker, then checks each accepted event and the audit chain:
+
+```sh
+export CHASKI_BIN="$PWD/target/release/chaski-server" PYTHONPATH="$PWD/sdks/python"
+python3 tools/compare_writer_lanes.py --lanes 2 4 --disks /path/on/disk-a /path/on/disk-b
+```
+
+Repeat it several times. A disk that pauses now and then can hide or invent a
+difference in one run.
+
 ## Memory for retained data
 
 The broker keeps in memory only the index of the segment that takes new events,
