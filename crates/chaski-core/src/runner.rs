@@ -51,6 +51,7 @@ impl From<BrokerError> for Failure {
             BrokerError::SchemaValidation(_)
             | BrokerError::InvalidArgument(_)
             | BrokerError::IdempotencyConflict { .. }
+            | BrokerError::ChainTooLong { .. }
             // A batch with such an event has no other: `MAX_READ_BYTES` is far below the limit.
             | BrokerError::Log(LogError::RecordTooLarge { .. }) => Self::Never(err),
             _ => Self::Later(err),

@@ -3,6 +3,7 @@
 pub mod actions;
 mod append_queue;
 pub mod broker;
+mod chain;
 pub mod cluster_snapshot;
 mod durable;
 mod durable_inbox;
@@ -39,6 +40,7 @@ pub use broker::{
     BatchOutcome, Broker, ConsumerGroupSummary, ControlHandler, NackOutcome, PublishOutcome,
     SchemaValidator, StreamSummary, SubscriptionOptions, ValidatedSchema, sha256_hex,
 };
+pub use chain::CHAIN_LENGTH_HEADER;
 pub use eip::{
     CreateSplitterRequest, CreateWireTapRequest, MessageSplitterEngine, PriorityChannelStats,
     PriorityEnqueueRequest, PriorityItem, PriorityQueueEngine, SplitterRule, WireTapEngine,

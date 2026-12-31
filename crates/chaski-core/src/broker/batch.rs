@@ -1,5 +1,5 @@
 //! Events of one producer that arrived together. They share a lookup, a write and a notification.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chaski_log::{
@@ -122,7 +122,7 @@ impl Broker {
         if special || events.len() < 2 {
             for event in events {
                 let admission = Arc::clone(&admission);
-                let done = self.publish_with(admission, namespace, stream, event);
+                let done = self.publish_with(admission, namespace, stream, event, true);
                 confirmed.push(done.await?);
             }
             return Ok(());
@@ -170,6 +170,7 @@ impl Broker {
     }
 
     /// Stores events with different IDs.
+    #[allow(clippy::too_many_lines)]
     async fn publish_ready(
         &self,
         target: &Arc<Target>,
@@ -196,7 +197,9 @@ impl Broker {
             .get_receipts(id, ready.iter().map(|r| r.event.id.as_str()))?;
         let mut results: Vec<BrokerResult<Option<PublishOutcome>>> = Vec::new();
         let mut parts: BTreeMap<u32, Part> = BTreeMap::new();
-        for (at, (item, known)) in ready.into_iter().zip(known).enumerate() {
+        // An event can be the cause of a later one in the same batch.
+        let mut chains = HashMap::new();
+        for (at, (mut item, known)) in ready.into_iter().zip(known).enumerate() {
             let message_id = item.event.id.clone();
             if let Some(known) = known {
                 if !known.payload_sha256.is_empty() && known.payload_sha256 != item.payload_sha256 {
@@ -215,6 +218,16 @@ impl Broker {
                     deduplicated: true,
                 })));
                 continue;
+            }
+            match self.check_chain(id, &mut item.event, &chains, true).await {
+                Ok(0) => {}
+                Ok(length) => {
+                    chains.insert(message_id.clone(), length);
+                }
+                Err(err) => {
+                    results.push(Err(err));
+                    break;
+                }
             }
             let partition =
                 self.select_partition(&item.event.partition_key, meta.config.partitions);

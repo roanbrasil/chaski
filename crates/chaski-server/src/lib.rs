@@ -1135,6 +1135,13 @@ fn configure_ingress(broker: &Broker, replicated: bool) -> anyhow::Result<()> {
             .map_err(|_| anyhow::anyhow!("invalid CHASKI_MAX_INFLIGHT_PUBLISH"))?;
         broker.limit_ingress(limit)?;
     }
+    if let Some(value) = std::env::var_os("CHASKI_MAX_EVENT_CHAIN") {
+        let limit = value
+            .to_string_lossy()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid CHASKI_MAX_EVENT_CHAIN"))?;
+        broker.limit_chains(limit)?;
+    }
     let micros = |key: &str| {
         std::env::var_os(key)
             .map(|s| s.to_string_lossy().parse::<u64>())

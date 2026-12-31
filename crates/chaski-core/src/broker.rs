@@ -145,6 +145,7 @@ pub trait SchemaValidator: Send + Sync {
 
 /// Central Chaski broker engine.
 pub struct Broker {
+    pub(crate) chains: crate::chain::Chains,
     adaptive: std::sync::OnceLock<Arc<std::sync::Mutex<crate::pressure::Window>>>,
     audit_acks: std::sync::atomic::AtomicBool,
     ingress: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
@@ -351,6 +352,7 @@ impl Broker {
         })?;
         let commits = chaski_log::meta::batch::CommitQueue::start(&meta)?;
         let broker = Arc::new_cyclic(|me| Self {
+            chains: crate::chain::Chains::default(),
             me: me.clone(),
             started: crate::finish::Started::default(),
             sync_round: Arc::default(),
@@ -885,7 +887,7 @@ impl Broker {
         stream: &str,
         event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
-        self.publish_with(Arc::default(), namespace, stream, event)
+        self.publish_with(Arc::default(), namespace, stream, event, true)
             .await
     }
 
@@ -902,10 +904,11 @@ impl Broker {
         stream: &str,
         event: CloudEventEnvelope,
     ) -> BrokerResult<PublishOutcome> {
-        self.publish_with(Arc::new(admission), namespace, stream, event)
+        self.publish_with(Arc::new(admission), namespace, stream, event, true)
             .await
     }
 
+    /// `limited` is false for events that must be kept, however long their chain is.
     #[allow(clippy::too_many_lines)]
     async fn publish_with(
         &self,
@@ -913,6 +916,7 @@ impl Broker {
         namespace: &str,
         stream: &str,
         mut event: CloudEventEnvelope,
+        limited: bool,
     ) -> BrokerResult<PublishOutcome> {
         self.ready_leader().await?;
         let ns = normalize_namespace(namespace);
@@ -961,6 +965,8 @@ impl Broker {
             });
         }
 
+        self.check_chain(&id, &mut event, &HashMap::new(), limited)
+            .await?;
         let current_ns = now_ns();
         let event_time_ns = event.time_ns;
         let deliver_at_ns = event.deliver_at_ns;
@@ -1900,8 +1906,8 @@ impl Broker {
         env.ttl_ms = 0;
         env.deliver_at_ns = 0;
 
-        let _ = self
-            .publish(&source_stream.namespace, &dlq_name, env)
+        let ns = &source_stream.namespace;
+        self.publish_with(Arc::default(), ns, &dlq_name, env, false)
             .await?;
         Ok(())
     }

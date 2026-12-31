@@ -888,7 +888,9 @@ impl IntoResponse for HttpError {
             | BrokerError::IdempotencyConflict { .. }
             | BrokerError::ForkConflict { .. } => StatusCode::CONFLICT,
             BrokerError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
-            BrokerError::SchemaValidation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            BrokerError::SchemaValidation(_) | BrokerError::ChainTooLong { .. } => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             BrokerError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             // A follower or a leader without a majority is a retryable condition, not a fault.
             BrokerError::ControlPlane(_)
