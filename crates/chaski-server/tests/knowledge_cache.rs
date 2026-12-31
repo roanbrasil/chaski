@@ -229,3 +229,32 @@ async fn check_matcher(
     );
     matcher
 }
+
+#[tokio::test]
+async fn a_described_query_is_evaluated_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, tx) = start(&dir).await;
+    let base = format!("http://{}", server.http_addr);
+    let http = reqwest::Client::new();
+    for (stars, expected) in [(4, "enters_ranking"), (3, "keep")] {
+        let answer = http
+            .post(format!("{base}/v1/db/impact/query"))
+            .json(&json!({
+                "query":{"k":1,"filters":[{"field":"stars","op":"gte","value":4}],"order":[{"field":"m"}],"projection":["name"]},
+                "rows":[{"id":"A","properties":{"stars":5,"m":1000,"name":"A"}}],
+                "revision":7,"previous_revision":7,
+                "change":{"state":"transition","id":"B","before":null,"after":{"stars":stars,"m":500,"name":"B"}}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(answer["reason"], expected);
+        assert_eq!(answer["invalidate"], stars == 4);
+    }
+    tx.send(()).unwrap();
+}

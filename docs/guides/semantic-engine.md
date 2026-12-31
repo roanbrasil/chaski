@@ -60,6 +60,36 @@ Neste exemplo o cliente já verificou quatro estrelas, estabelecimento aberto e 
 
 O endpoint é uma função sem estado. O chamador fornece o snapshot completo dos primeiros k itens, a versão e a imagem depois de uma mudança individual. Use a mesma ordenação por inteiro crescente e ID. O chamador controla a continuidade do fluxo, filtra duplicatas, calcula a elegibilidade e aplica a decisão. Não há ligação automática entre esse cálculo seletivo e a invalidação ampla do gateway. Para mudanças em lote ou que afetam várias entidades de uma só vez, recalcule a consulta.
 
+### Descrever a consulta
+
+`/v1/db/impact/query` avalia o filtro, a ordenação e a projeção. O chamador envia a consulta e as propriedades, sem calcular elegibilidade nem posição:
+
+```bash
+curl -fsS "$BASE/v1/db/impact/query" -H 'Content-Type: application/json' -d '{
+  "query":{
+    "k":2,
+    "filters":[{"field":"stars","op":"gte","value":4},{"field":"open","op":"eq","value":true}],
+    "order":[{"field":"rating","direction":"descending"},{"field":"km"}],
+    "projection":["name"]
+  },
+  "revision":7, "previous_revision":7,
+  "rows":[
+    {"id":"A","properties":{"stars":4,"open":true,"rating":9.1,"km":3,"name":"Hotel A"}},
+    {"id":"B","properties":{"stars":5,"open":true,"rating":8.7,"km":1,"name":"Hotel B"}}
+  ],
+  "change":{"state":"transition","id":"F","before":null,
+            "after":{"stars":4,"open":true,"rating":9.0,"km":9,"name":"Hotel F"}}
+}'
+```
+
+O resultado é `{"invalidate":true,"reason":"enters_ranking"}`. Com três estrelas em F, seria `keep`.
+
+- **Filtros:** os mesmos da busca do ChaskiDB, combinados por AND, com caminhos como `sla.limit`.
+- **Ordenação:** números ou textos, com desempate por ID crescente. Textos são comparados byte a byte.
+- **Mudança:** `transition` traz o estado antes e depois, e `current` só o novo. `null` indica que a entidade não existe. Use `policy_changed` quando a consulta ou uma política mudar.
+- **Dados que faltam:** se uma propriedade usada pela consulta não vier, a resposta é `revalidate`. Envie `null` para uma propriedade sem valor. Uma propriedade `null` não pode ser usada para ordenar.
+- **Eventos atrasados ou repetidos:** a revisão anterior não coincide com a do resultado, e a resposta é `revalidate`.
+
 ## Simular assinaturas
 
 ```bash
