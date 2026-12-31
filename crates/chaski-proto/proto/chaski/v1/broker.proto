@@ -83,6 +83,9 @@ message SubscribeRequest {
   uint32 max_in_flight = 8;
   uint64 visibility_timeout_ms = 9;
   uint32 max_deliveries = 10;
+  // SubscribeBidi only: send a Delivery with failed_answer for each ack or nack that has no
+  // effect. Without it the broker says nothing, as before.
+  bool report_failed_answers = 11;
 }
 
 message Delivery {
@@ -93,6 +96,15 @@ message Delivery {
   uint64 sequence = 5;
   uint32 delivery_attempt = 6;
   CloudEventEnvelope event = 7;
+  // Set instead of event if an ack or nack for delivery_id had no effect.
+  FailedAnswer failed_answer = 8;
+}
+
+message FailedAnswer {
+  // The broker does not wait for an answer to this delivery: it was answered before, its time ran
+  // out, or it is unknown. If false, the same answer can be sent again.
+  bool not_pending = 1;
+  string error = 2;
 }
 
 message AckRequest {

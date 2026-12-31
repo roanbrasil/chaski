@@ -62,7 +62,7 @@ O POST define a próxima leitura de uma partição de um grupo inativo sem pend�
 | `sequence` | Primeira sequência disponível maior ou igual a `sequence` |
 | `timestamp` | Primeira sequência com timestamp maior ou igual a `timestamp_ns` em nanossegundos Unix. Sem correspondência, acompanha novas publicações. |
 
-Em assinaturas duráveis, a posição inicial só vale se o grupo ainda não tiver cursor na partição. Use gRPC para assinar com ACK e NACK. Para inspeção efêmera, use SSE sem grupo em `/v1/namespaces/default/streams/orders/subscribe?from=timestamp&timestamp_ns=1700000000000000000`. Uma tentativa recebe novo identificador. Um ACK da tentativa anterior perde validade. O NACK permite reagendar com atraso ou encaminhar para `orders.dlq`. Caso o registro tenha expirado ou sido compactado, o broker registra um aviso e retira a pendência sem entregar outro registro em seu lugar.
+Em assinaturas duráveis, a posição inicial só vale se o grupo ainda não tiver cursor na partição. Use gRPC para assinar com ACK e NACK. Em `SubscribeBidi`, ligue `report_failed_answers` na assinatura para receber um `Delivery` com `failed_answer` quando um ACK ou NACK não tem efeito. Para inspeção efêmera, use SSE sem grupo em `/v1/namespaces/default/streams/orders/subscribe?from=timestamp&timestamp_ns=1700000000000000000`. Uma tentativa recebe novo identificador. Um ACK da tentativa anterior perde validade. O NACK permite reagendar com atraso ou encaminhar para `orders.dlq`. Caso o registro tenha expirado ou sido compactado, o broker registra um aviso e retira a pendência sem entregar outro registro em seu lugar.
 
 ## Monitoramento e agentes
 

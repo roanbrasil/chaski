@@ -302,6 +302,7 @@ fn stored_delivery(id: &StreamId, partition: u32, record: &StoredRecord) -> Opti
             sequence: record.sequence,
             delivery_attempt: 1,
             event: Some(event),
+            failed_answer: None,
         }),
         Err(err) => {
             tracing::warn!(stream = %id, partition,
