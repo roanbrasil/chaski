@@ -59,3 +59,87 @@ test("a failed publication names the ID for the next attempt", async (t) => {
   assert.equal(refused.status, 503);
   assert.notEqual(other.eventId, lost.eventId);
 });
+
+/** Answers each call with the next status of `answers`; the last one stays. */
+async function member(t, answers, leader) {
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push(body ? JSON.parse(body).id : undefined);
+    const status = answers.length > 1 ? answers.shift() : answers[0];
+    res.writeHead(status, status === 503 && leader ? { "chaski-leader": leader } : {}).end("{}");
+  });
+  await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
+  const close = () => new Promise((done) => (server.close(done), server.closeAllConnections()));
+  t.after(close);
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, close };
+}
+
+async function gone(t) {
+  const { url, close } = await member(t, [200]);
+  await close();
+  return url;
+}
+
+test("a publication goes to the leader that a member names", async (t) => {
+  const leader = await member(t, [202]);
+  const other = await member(t, [503]);
+  const first = await member(t, [503], `${leader.url}/`);
+  const client = new ChaskiClient({ baseUrl: [first.url, other.url, leader.url] });
+  await client.publish("orders", "order.created", {}, { id: "e1" });
+  await client.publish("orders", "order.created", {}, { id: "e2" });
+  assert.deepEqual([first.calls, other.calls, leader.calls], [["e1"], [], ["e1", "e2"]]);
+});
+
+test("a publication waits for a new leader and keeps its ID", async (t) => {
+  const only = await member(t, [503, 503, 202]);
+  const client = new ChaskiClient({ baseUrl: [await gone(t), only.url] });
+  await client.publish("orders", "order.created", {});
+  assert.equal(only.calls.length, 3);
+  assert.equal(new Set(only.calls).size, 1);
+});
+
+test("the attempts have a limit", async (t) => {
+  const only = await member(t, [503]);
+  const client = new ChaskiClient({ baseUrl: [only.url, await gone(t)], retryMs: 500 });
+  const failed = await client.publish("orders", "order.created", {}, { id: "e1" }).then(assert.fail, (e) => e);
+  assert.equal(failed.eventId, "e1");
+  assert.ok(only.calls.length > 1 && only.calls.length < 20, String(only.calls.length));
+});
+
+test("a member that does not answer is left after the time limit", async (t) => {
+  const silent = createServer(() => {});
+  await new Promise((ready) => silent.listen(0, "127.0.0.1", ready));
+  t.after(() => (silent.close(), silent.closeAllConnections()));
+  const second = await member(t, [202]);
+  const baseUrl = [`http://127.0.0.1:${silent.address().port}`, second.url];
+  await new ChaskiClient({ baseUrl, timeoutMs: 200 }).publish("orders", "order.created", {});
+  assert.equal(second.calls.length, 1);
+});
+
+test("other changes are not sent twice", async (t) => {
+  const leader = await member(t, [200]);
+  const first = await member(t, [503], leader.url);
+  const client = new ChaskiClient({ baseUrl: [await gone(t), first.url, leader.url] });
+  // The first address was never reached, so the call goes on to the second one.
+  await assert.rejects(client.createStream("orders"), { status: 503, leader: leader.url });
+  assert.deepEqual([first.calls.length, leader.calls.length], [1, 0]);
+  await client.createStream("orders");
+  assert.deepEqual([first.calls.length, leader.calls.length], [1, 1]);
+});
+
+test("the key goes only to the listed addresses", async (t) => {
+  const stranger = await member(t, [202]);
+  const second = await member(t, [202]);
+  const first = await member(t, [503], stranger.url);
+  await new ChaskiClient({ baseUrl: [first.url, second.url], apiKey: "secret" }).publish("orders", "a", {});
+  assert.deepEqual([stranger.calls.length, second.calls.length], [0, 1]);
+});
+
+test("one address fails at once, as before", async (t) => {
+  const only = await member(t, [503]);
+  await assert.rejects(new ChaskiClient({ baseUrl: only.url }).publish("orders", "a", {}), { status: 503 });
+  assert.equal(only.calls.length, 1);
+  assert.throws(() => new ChaskiClient({ baseUrl: [] }));
+});

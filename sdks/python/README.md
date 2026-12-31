@@ -1,4 +1,20 @@
 
+### Clusters
+
+Pass the addresses of all members. The client leaves a member that fails, and goes to the leader
+when a member names it:
+
+```python
+client = ChaskiClient(["https://chaski-1:8080", "https://chaski-2:8080", "https://chaski-3:8080"])
+client.publish("orders", "order.created", {"id": 7})
+```
+
+Reads and publications are tried again for `retry_seconds` (30 by default), with growing pauses. A
+publication keeps its event ID, so the broker stores it once. Other changes, such as
+`create_stream`, are tried again only if they were never sent: after an error, check the state and
+call again. The leader is used only if its address is in the list, because every call carries the
+API key. Write the addresses as in `CHASKI_CLUSTER_CLIENT_HTTP` of the brokers.
+
 ### Auditable semantic delivery
 
 Use a trusted controller to pass a versioned subscription preview request and

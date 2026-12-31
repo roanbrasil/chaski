@@ -260,5 +260,104 @@ class TestEventIds(unittest.TestCase):
         self.assertNotEqual(sent[0], sent[2])
 
 
+class _Member(HTTPServer):
+    """Answers each call with the next status of ``answers``; the last one stays."""
+
+    def __init__(self, *answers: int, leader: str = "") -> None:
+        super().__init__(("127.0.0.1", 0), _MemberHandler)
+        self.answers = list(answers)
+        self.leader = leader
+        self.calls: list[tuple[str, str]] = []
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+
+class _MemberHandler(BaseHTTPRequestHandler):
+    server: _Member
+
+    def _handle(self) -> None:
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.server.calls.append((self.command, json.loads(raw).get("id", "") if raw else ""))
+        answers = self.server.answers
+        status = answers.pop(0) if len(answers) > 1 else answers[0]
+        self.send_response(status)
+        if status == 503 and self.server.leader:
+            self.send_header("chaski-leader", self.server.leader)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = _handle
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class TestFailover(unittest.TestCase):
+    def member(self, *answers: int, leader: str = "") -> _Member:
+        member = _Member(*answers, leader=leader)
+        self.addCleanup(member.server_close)
+        self.addCleanup(member.shutdown)
+        return member
+
+    def gone(self) -> str:
+        member = _Member(200)
+        member.shutdown()
+        member.server_close()
+        return member.url
+
+    def test_a_publication_goes_to_the_leader_that_a_member_names(self) -> None:
+        leader, other = self.member(202), self.member(503)
+        first = self.member(503, leader=leader.url + "/")
+        client = ChaskiClient([first.url, other.url, leader.url])
+        client.publish("orders", "order.created", {}, event_id="e1")
+        client.publish("orders", "order.created", {}, event_id="e2")
+        self.assertEqual(first.calls, [("POST", "e1")])
+        self.assertEqual(other.calls, [])
+        self.assertEqual(leader.calls, [("POST", "e1"), ("POST", "e2")])
+
+    def test_a_publication_waits_for_a_new_leader_and_keeps_its_id(self) -> None:
+        member = self.member(503, 503, 202)
+        client = ChaskiClient([self.gone(), member.url])
+        client.publish("orders", "order.created", {})
+        sent = {event_id for _, event_id in member.calls}
+        self.assertEqual((len(member.calls), len(sent)), (3, 1))
+
+    def test_the_attempts_have_a_limit(self) -> None:
+        member = self.member(503)
+        client = ChaskiClient([member.url, self.gone()], retry_seconds=0.5)
+        with self.assertRaises((ChaskiError, OSError)) as failed:
+            client.publish("orders", "order.created", {}, event_id="e1")
+        self.assertEqual(failed.exception.event_id, "e1")
+        self.assertTrue(1 < len(member.calls) < 20, member.calls)
+
+    def test_other_changes_are_not_sent_twice(self) -> None:
+        leader = self.member(200)
+        first = self.member(503, leader=leader.url)
+        client = ChaskiClient([self.gone(), first.url, leader.url])
+        # The first address was never reached, so the call goes on to the second one.
+        with self.assertRaises(ChaskiError):
+            client.create_stream("orders")
+        self.assertEqual((len(first.calls), len(leader.calls)), (1, 0))
+        # The next call goes to the leader.
+        client.create_stream("orders")
+        self.assertEqual((len(first.calls), len(leader.calls)), (1, 1))
+
+    def test_the_key_goes_only_to_the_listed_addresses(self) -> None:
+        stranger, second = self.member(202), self.member(202)
+        first = self.member(503, leader=stranger.url)
+        client = ChaskiClient([first.url, second.url], api_key="secret")
+        client.publish("orders", "order.created", {})
+        self.assertEqual((len(stranger.calls), len(second.calls)), (0, 1))
+
+    def test_one_address_fails_at_once_as_before(self) -> None:
+        member = self.member(503)
+        with self.assertRaises(ChaskiError):
+            ChaskiClient(member.url).publish("orders", "order.created", {})
+        self.assertEqual(len(member.calls), 1)
+        with self.assertRaises(ValueError):
+            ChaskiClient([])
+
+
 if __name__ == "__main__":
     unittest.main()

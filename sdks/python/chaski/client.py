@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import random
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 
@@ -18,21 +22,43 @@ class ChaskiError(RuntimeError):
         super().__init__(f"HTTP {status}: {message}")
         self.status = status
         self.message = message
+        self.leader: str | None = None
+        """Address of the leader, if the member that refused the call named it."""
+
+
+_BUSY = {429, 502, 503, 504}
+"""Answers after which the same publication can succeed, on this member or on another one."""
 
 
 class ChaskiClient:
-    """Synchronous zero-dependency Python client for Chaski."""
+    """Synchronous zero-dependency Python client for Chaski.
+
+    For a cluster, pass the addresses of all members as ``base_url``. The client then goes to
+    another member when one fails, and to the leader when a member names it. Reads and
+    publications are tried again for ``retry_seconds``: 30 with several addresses, 0 with one.
+    A publication keeps its event ID, so the broker stores it once. Other changes are tried again
+    only if they were never sent. After an error, the next call uses the other member.
+    """
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8080",
+        base_url: str | Sequence[str] = "http://127.0.0.1:8080",
         *,
         api_key: str | None = None,
         agent_id: str = "",
         namespace: str = "default",
         timeout: float = 15.0,
+        retry_seconds: float | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        listed = [base_url] if isinstance(base_url, str) else base_url
+        self._addresses = [address.rstrip("/") for address in listed]
+        if not self._addresses:
+            raise ValueError("at least one address is required")
+        self._current = 0
+        self.base_url = self._addresses[0]
+        if retry_seconds is None:
+            retry_seconds = 30.0 if len(self._addresses) > 1 else 0.0
+        self.retry_seconds = retry_seconds
         self.api_key = api_key
         self.agent_id = agent_id
         self.namespace = namespace
@@ -48,14 +74,70 @@ class ChaskiClient:
             headers["X-Chaski-Namespace"] = self.namespace
         return headers
 
+    @property
+    def _address(self) -> str:
+        """The member that the next call goes to."""
+        return self._addresses[self._current]
+
+    def _move(self, used: int, leader: str | None = None) -> None:
+        """Leave a member: go to the leader if it is one of the addresses, else to the next one.
+
+        Only listed addresses are used, because every call carries the API key.
+        """
+        leader = (leader or "").rstrip("/")
+        if leader in self._addresses:
+            self._current = self._addresses.index(leader)
+        elif self._current == used:  # Else another thread has moved on already.
+            self._current = (used + 1) % len(self._addresses)
+
     def _request(
         self,
         method: str,
         path: str,
         body: Any | None = None,
         extra_headers: dict[str, str] | None = None,
+        *,
+        repeatable: bool | None = None,
     ) -> Any:
-        url = f"{self.base_url}{path}"
+        """Send a call. ``repeatable`` says that doing it twice changes nothing more."""
+        if repeatable is None:
+            repeatable = method == "GET"
+        deadline = time.monotonic() + self.retry_seconds
+        pause, tries = 0.1, 0
+        while True:
+            used = self._current
+            try:
+                url = self._addresses[used] + path
+                return self._send(method, url, body, extra_headers)
+            except ChaskiError as exc:
+                again = repeatable and exc.status in _BUSY
+                if exc.status in _BUSY - {429}:
+                    self._move(used, exc.leader)
+                if exc.status == 429:
+                    tries = len(self._addresses) - 1  # Every member would pass it to this one.
+                error: Exception = exc
+            except (OSError, http.client.HTTPException) as exc:
+                reason = getattr(exc, "reason", exc)
+                unsent = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+                again = repeatable or unsent
+                self._move(used)
+                error = exc
+            tries += 1
+            wait = 0.0
+            if tries % len(self._addresses) == 0:
+                wait = pause * random.uniform(0.5, 1.0)
+                pause = min(pause * 2, 2.0)
+            if not again or time.monotonic() + wait >= deadline:
+                raise error
+            time.sleep(wait)
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        body: Any | None,
+        extra_headers: dict[str, str] | None,
+    ) -> Any:
         headers = {"Accept": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -83,7 +165,9 @@ class ChaskiClient:
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", "replace")
-            raise ChaskiError(exc.code, err_body) from exc
+            error = ChaskiError(exc.code, err_body)
+            error.leader = exc.headers.get("chaski-leader")
+            raise error from exc
 
     # --- Streams & Events ---
 
@@ -192,7 +276,8 @@ class ChaskiClient:
             raise ValueError("expected a sealed agent envelope")
         ns = urllib.parse.quote(self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
-        return self._request("POST", f"/v1/namespaces/{ns}/streams/{st}/events", envelope)
+        path = f"/v1/namespaces/{ns}/streams/{st}/events"
+        return self._request("POST", path, envelope, repeatable=bool(envelope.get("id")))
 
     def publish(
         self,
@@ -231,6 +316,7 @@ class ChaskiClient:
                     "causation_id": causation_id,
                     "payload": payload,
                 },
+                repeatable=True,
             )
         except Exception as exc:
             # The event may be stored even so, for example if only the answer was lost.
@@ -965,7 +1051,7 @@ class ChaskiClient:
     def export_snapshot(self, stream: str, *, namespace: str | None = None) -> str:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
-        url = f"{self.base_url}/admin/v1/streams/{ns}/{st}/snapshot"
+        url = f"{self._address}/admin/v1/streams/{ns}/{st}/snapshot"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read().decode("utf-8")
@@ -975,7 +1061,7 @@ class ChaskiClient:
     ) -> dict[str, Any]:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         st = urllib.parse.quote(stream, safe="")
-        url = f"{self.base_url}/admin/v1/streams/{ns}/{st}/restore"
+        url = f"{self._address}/admin/v1/streams/{ns}/{st}/restore"
         hdrs = self._headers()
         hdrs["Content-Type"] = "application/x-ndjson"
         req = urllib.request.Request(url, data=ndjson.encode("utf-8"), headers=hdrs, method="POST")
@@ -1153,7 +1239,7 @@ class ChaskiClient:
     def get_llms_txt(self, *, full: bool = False, namespace: str | None = None) -> str:
         ns = urllib.parse.quote(namespace or self.namespace, safe="")
         path = "/llms-full.txt" if full else "/llms.txt"
-        url = f"{self.base_url}{path}?namespace={ns}"
+        url = f"{self._address}{path}?namespace={ns}"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read().decode("utf-8")
@@ -1473,7 +1559,7 @@ class ChaskiClient:
     # --- Advanced Security & Governance (AGENTS.md, AgBOM, Provenance, Privacy, Tool Sandbox) ---
 
     def get_agents_md(self) -> str:
-        url = f"{self.base_url}/AGENTS.md"
+        url = f"{self._address}/AGENTS.md"
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return resp.read().decode("utf-8")
