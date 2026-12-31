@@ -3,6 +3,8 @@
 //! - [`ObjectStore`]: Content-addressed SHA-256 blob store on disk.
 
 use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
@@ -491,18 +493,29 @@ impl ObjectStore {
         Ok(Self { root })
     }
 
-    /// Stores `data` content-addressed by its SHA-256 hex digest and returns the digest.
+    /// Stores `data` content-addressed by its SHA-256 hex digest and returns the digest. The
+    /// object is on disk when this returns. A stored object that is damaged is replaced.
     ///
     /// # Errors
     /// Returns [`AgentError::Io`] on write failure.
     pub fn put(&self, data: &[u8]) -> AgentResult<String> {
         let hash = sha256_hex(data);
         let path = self.object_path(&hash)?;
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, data)?;
+        let level = &self.root.join(&hash[..2]);
+        let dir = &level.join(&hash[2..4]);
+        fs::create_dir_all(dir)?;
+        if fs::read(&path).is_ok_and(|stored| stored == data) {
+            File::open(&path)?.sync_all()?;
+        } else {
+            // The final name must never show a part of the object.
+            let mut file = tempfile::Builder::new().make_in(dir, |path| File::create_new(path))?;
+            file.write_all(data)?;
+            file.as_file().sync_all()?;
+            file.persist(&path).map_err(|err| err.error)?;
+        }
+        #[cfg(unix)]
+        for dir in [dir, level, &self.root] {
+            File::open(dir)?.sync_all()?;
         }
         Ok(hash)
     }

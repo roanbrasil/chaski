@@ -621,10 +621,13 @@ async fn put_object(
     State(state): State<AgentsState>,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AgentHttpError> {
-    let hash = state.objects.put(&body)?;
+    let bytes = body.len();
+    let hash = tokio::task::spawn_blocking(move || state.objects.put(&body))
+        .await
+        .map_err(|err| AgentError::Io(std::io::Error::other(err)))??;
     Ok((
         StatusCode::CREATED,
-        Json(serde_json::json!({ "sha256": hash, "bytes": body.len() })),
+        Json(serde_json::json!({ "sha256": hash, "bytes": bytes })),
     ))
 }
 

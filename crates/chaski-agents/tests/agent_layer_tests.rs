@@ -356,8 +356,17 @@ fn versioned_kv_cas_and_object_store() {
         .join(&h1[..2])
         .join(&h1[2..4])
         .join(&h1);
-    std::fs::write(blob, b"damaged").unwrap();
+    std::fs::write(&blob, b"damaged").unwrap();
     assert!(
         matches!(obj.get(&h1),Err(AgentError::Io(err)) if err.kind()==std::io::ErrorKind::InvalidData)
     );
+
+    // Storing the content again repairs the object, also one that an interruption cut short.
+    for damaged in [&b"damaged"[..], b"large-arti", b""] {
+        std::fs::write(&blob, damaged).unwrap();
+        assert_eq!(obj.put(b"large-artifact-bytes").unwrap(), h1);
+        assert_eq!(obj.get(&h1).unwrap(), &b"large-artifact-bytes"[..]);
+    }
+    let files = std::fs::read_dir(blob.parent().unwrap()).unwrap();
+    assert_eq!(files.count(), 1, "no temporary file stays");
 }
