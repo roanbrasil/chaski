@@ -283,6 +283,33 @@ fn place(stage: &Path, target: &Path) -> LogResult<()> {
     sync_dir(target.parent().unwrap_or(target))
 }
 
+fn read_manifest(text: &[u8], expected: &[u8]) -> LogResult<SnapshotManifest> {
+    if hex(&Sha256::digest(text)).as_bytes() != expected.trim_ascii() {
+        return Err(damaged("the manifest is damaged"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(text)?;
+    if value["format"] != FORMAT {
+        return Err(damaged(format!(
+            "this version reads format {FORMAT}, not {}",
+            value["format"]
+        )));
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Whether `path` leads to a place below the directory it is joined to, and to nothing hidden.
+fn is_inside(path: &str) -> bool {
+    path.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':', '\0']))
+}
+
+/// A file of the package `name` in the directory `snapshots`, for sending it to another member.
+/// `None` for names that cannot belong to a finished package.
+pub(crate) fn package_file(snapshots: &Path, name: &str, path: &str) -> Option<PathBuf> {
+    (!name.contains('/') && is_inside(name) && is_inside(path))
+        .then(|| snapshots.join(name).join(path))
+}
+
 /// Reads the manifest and checks that the package holds exactly the files it names, by length.
 /// The content is not read: see [`verify`].
 fn open(package: &Path) -> LogResult<(SnapshotManifest, BTreeMap<String, PathBuf>)> {
@@ -293,17 +320,7 @@ fn open(package: &Path) -> LogResult<(SnapshotManifest, BTreeMap<String, PathBuf
             .ok_or_else(|| damaged(format!("no {name}, the package is not complete")))
     };
     let (text, expected) = (fs::read(take(MANIFEST)?)?, fs::read(take(MANIFEST_HASH)?)?);
-    if hex(&Sha256::digest(&text)).as_bytes() != expected.trim_ascii() {
-        return Err(damaged("the manifest is damaged"));
-    }
-    let value: serde_json::Value = serde_json::from_slice(&text)?;
-    if value["format"] != FORMAT {
-        return Err(damaged(format!(
-            "this version reads format {FORMAT}, not {}",
-            value["format"]
-        )));
-    }
-    let manifest: SnapshotManifest = serde_json::from_value(value)?;
+    let manifest = read_manifest(&text, &expected)?;
     for file in &manifest.files {
         let path = found
             .get(&file.path)
@@ -343,6 +360,163 @@ pub fn verify(package: &Path) -> LogResult<SnapshotManifest> {
         check(file, &found[&file.path], std::io::sink())?;
     }
     Ok(manifest)
+}
+
+/// A package that is being copied from another member.
+///
+/// The copy lies in a hidden directory until it is complete, and an interrupted one goes on from
+/// there. The caller brings the bytes: see [`Self::part`].
+#[derive(Debug)]
+pub struct Download {
+    stage: PathBuf,
+    target: PathBuf,
+    manifest: SnapshotManifest,
+}
+
+const FETCHING: &str = ".fetching-";
+
+/// The files that describe a package. Fetch them first.
+pub const DESCRIPTION: [&str; 2] = [MANIFEST, MANIFEST_HASH];
+
+impl Download {
+    /// Name of the package whose copy into `dir` was interrupted, if there is exactly one.
+    ///
+    /// # Errors
+    /// Returns I/O errors, and an error if there are several.
+    pub fn interrupted(dir: &Path) -> LogResult<Option<String>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            found.extend(
+                name.to_string_lossy()
+                    .strip_prefix(FETCHING)
+                    .map(str::to_owned),
+            );
+        }
+        if found.len() > 1 {
+            return Err(LogError::InvalidArgument(format!(
+                "several copies were interrupted, name one of them: {found:?}"
+            )));
+        }
+        Ok(found.pop())
+    }
+
+    /// Starts or continues the copy of the package `name` into the directory `dir`. `text` and
+    /// `hash` are the contents of the files in [`DESCRIPTION`].
+    ///
+    /// # Errors
+    /// Refuses a damaged manifest, paths that lead out of the package, a package that is already
+    /// there and an interrupted copy of another package with the same name.
+    pub fn open(dir: &Path, name: &str, text: &[u8], hash: &[u8]) -> LogResult<Self> {
+        let manifest = read_manifest(text, hash)?;
+        let mut paths = std::collections::HashSet::new();
+        for file in &manifest.files {
+            if !is_inside(&file.path) || DESCRIPTION.contains(&file.path.as_str()) {
+                return Err(damaged(format!("path '{}' is not allowed", file.path)));
+            }
+            if !paths.insert(&file.path) {
+                return Err(damaged(format!("path '{}' occurs twice", file.path)));
+            }
+        }
+        if name.contains('/') || !is_inside(name) {
+            return Err(LogError::InvalidArgument(format!(
+                "'{name}' is not the name of a snapshot"
+            )));
+        }
+        let target = dir.join(name);
+        if target.exists() {
+            return Err(LogError::InvalidArgument(format!(
+                "{} exists already",
+                target.display()
+            )));
+        }
+        fs::create_dir_all(dir)?;
+        let stage = dir.join(format!("{FETCHING}{name}"));
+        if !stage.exists() {
+            private_dir(&stage)?;
+        }
+        for (file, content) in DESCRIPTION.into_iter().zip([text, hash]) {
+            let path = stage.join(file);
+            match fs::read(&path) {
+                Ok(earlier) if earlier == content => {}
+                // Interrupted while it was written.
+                Ok(earlier) if content.starts_with(&earlier) => fs::write(&path, content)?,
+                Ok(_) => {
+                    return Err(LogError::InvalidArgument(format!(
+                        "{} belongs to another snapshot",
+                        stage.display()
+                    )));
+                }
+                Err(_) => private_file(&path)?.write_all(content)?,
+            }
+        }
+        Ok(Self {
+            stage,
+            target,
+            manifest,
+        })
+    }
+
+    /// What the package holds.
+    #[must_use]
+    pub const fn manifest(&self) -> &SnapshotManifest {
+        &self.manifest
+    }
+
+    /// Opens a file of the package for appending. Returns how many bytes of it are there already.
+    ///
+    /// # Errors
+    /// Returns I/O errors.
+    pub fn part(&self, file: &SnapshotFile) -> LogResult<(File, u64)> {
+        let path = self.stage.join(&file.path);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let part = options.open(&path)?;
+        let bytes = part.metadata()?.len();
+        if bytes > file.bytes {
+            part.set_len(0)?;
+            return Ok((part, 0));
+        }
+        Ok((part, bytes))
+    }
+
+    /// Compares a complete file with the manifest and syncs it. A damaged one is removed, so the
+    /// next attempt fetches it again.
+    ///
+    /// # Errors
+    /// Fails on a damaged file and on I/O errors.
+    pub fn check(&self, file: &SnapshotFile) -> LogResult<()> {
+        let path = self.stage.join(&file.path);
+        let checked = check(file, &path, std::io::sink());
+        if checked.is_err() {
+            fs::remove_file(&path)?;
+            return checked;
+        }
+        Ok(File::open(&path)?.sync_all()?)
+    }
+
+    /// Gives the package its name. Returns where it is.
+    ///
+    /// # Errors
+    /// Fails if a file is missing or was not expected, and on I/O errors.
+    pub fn finish(&self) -> LogResult<(PathBuf, SnapshotManifest)> {
+        let (manifest, _) = open(&self.stage)?;
+        for file in DESCRIPTION {
+            File::open(self.stage.join(file))?.sync_all()?;
+        }
+        place(&self.stage, &self.target)?;
+        Ok((self.target.clone(), manifest))
+    }
 }
 
 /// Who a snapshot is restored for.
@@ -445,5 +619,109 @@ impl Restore<'_> {
             fs::remove_dir(self.target)?;
         }
         self::place(stage, self.target)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn describe(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<u8>) {
+        let files = files.iter().map(|(path, content)| SnapshotFile {
+            path: (*path).to_owned(),
+            bytes: content.len() as u64,
+            sha256: hex(&Sha256::digest(content)),
+        });
+        let text = serde_json::to_vec(&SnapshotManifest {
+            format: FORMAT,
+            chaski_version: String::new(),
+            created_at_ms: 0,
+            node_id: 1,
+            members: vec![1, 2, 3],
+            index: 7,
+            term: 1,
+            files: files.collect(),
+        })
+        .unwrap();
+        let hash = hex(&Sha256::digest(&text)).into_bytes();
+        (text, hash)
+    }
+
+    #[test]
+    fn a_copy_goes_on_where_it_stopped_and_appears_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let content: [(&str, &[u8]); 2] = [("raft.json", b"consensus"), ("streams/a/b.seg", b"")];
+        let (text, hash) = describe(&content);
+        assert_eq!(Download::interrupted(&out).unwrap(), None);
+        let copy = Download::open(&out, "7-1", &text, &hash).unwrap();
+        let [raft, segment] = copy.manifest().files.clone().try_into().unwrap();
+        copy.part(&raft).unwrap().0.write_all(b"cons").unwrap();
+        drop(copy);
+
+        assert_eq!(Download::interrupted(&out).unwrap().as_deref(), Some("7-1"));
+        // The manifest was cut off as well.
+        fs::write(out.join(".fetching-7-1/manifest.json"), &text[..9]).unwrap();
+        let copy = Download::open(&out, "7-1", &text, &hash).unwrap();
+        let (mut part, at) = copy.part(&raft).unwrap();
+        assert_eq!(at, 4);
+        part.write_all(b"xnsus").unwrap();
+        // A damaged file starts again from the first byte.
+        assert!(copy.check(&raft).is_err());
+        assert!(copy.finish().is_err());
+        assert!(!out.join("7-1").exists());
+        let (mut part, at) = copy.part(&raft).unwrap();
+        assert_eq!(at, 0);
+        part.write_all(b"consensus and more").unwrap();
+        let (mut part, at) = copy.part(&raft).unwrap();
+        assert_eq!(at, 0, "a file that is too long is dropped");
+        part.write_all(b"consensus").unwrap();
+        copy.check(&raft).unwrap();
+        assert!(copy.finish().is_err(), "a file is missing");
+        drop(copy.part(&segment).unwrap());
+        copy.check(&segment).unwrap();
+        let (path, _) = copy.finish().unwrap();
+        assert_eq!(verify(&path).unwrap().index, 7);
+        assert_eq!(Download::interrupted(&out).unwrap(), None);
+        assert!(Download::open(&out, "7-1", &text, &hash).is_err());
+    }
+
+    #[test]
+    fn a_copy_never_leaves_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        for path in [
+            "../a",
+            "/a",
+            "a/../../b",
+            "a//b",
+            ".",
+            "",
+            "a/",
+            "a\\b",
+            "c:a",
+            ".hidden",
+            "manifest.json",
+        ] {
+            let (text, hash) = describe(&[(path, b"x")]);
+            assert!(Download::open(&out, "7-1", &text, &hash).is_err(), "{path}");
+        }
+        let (text, hash) = describe(&[("a", b"x"), ("a", b"y")]);
+        assert!(Download::open(&out, "7-1", &text, &hash).is_err());
+        let (text, hash) = describe(&[("a", b"x")]);
+        for name in ["../a", "..", "", "a/b", ".fetching-a", "/a"] {
+            assert!(Download::open(&out, name, &text, &hash).is_err(), "{name}");
+            assert_eq!(package_file(&out, name, "a"), None);
+            assert_eq!(package_file(&out, "7-1", name).is_some(), name == "a/b");
+        }
+        assert!(Download::open(&out, "7-1", &text, &describe(&[]).1).is_err());
+        assert!(!out.exists());
+
+        drop(Download::open(&out, "7-1", &text, &hash).unwrap());
+        let (other, hash) = describe(&[("b", b"x")]);
+        assert!(Download::open(&out, "7-1", &other, &hash).is_err());
+        drop(Download::open(&out, "8-1", &other, &hash).unwrap());
+        assert!(Download::interrupted(&out).is_err());
     }
 }

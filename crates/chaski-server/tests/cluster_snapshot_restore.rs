@@ -3,17 +3,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use chaski_log::RaftRole;
 use chaski_server::{
-    ClusterConfig, RunningServer, ServerConfig, restore_cluster_snapshot, spawn_quorum_server,
-    verify_cluster_snapshot,
+    ClusterConfig, RunningServer, ServerConfig, SnapshotSource, fetch_cluster_snapshot,
+    restore_cluster_snapshot, spawn_quorum_server, verify_cluster_snapshot,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use tokio::io::AsyncReadExt as _;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 fn member(id: u64) -> ClusterConfig {
@@ -117,6 +122,33 @@ impl Cluster {
             let _ = server.handle.await;
         }
     }
+}
+
+/// Passes connections on to `to`, and breaks each one after `limit` bytes of answers.
+async fn unreliable(to: SocketAddr, limit: u64, cuts: &Arc<AtomicU32>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let cuts = Arc::clone(cuts);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let cuts = Arc::clone(&cuts);
+            tokio::spawn(async move {
+                let server = TcpStream::connect(to).await.unwrap();
+                let (mut requests, mut client) = client.into_split();
+                let (answers, mut server) = server.into_split();
+                let up = tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut requests, &mut server).await;
+                });
+                let passed = tokio::io::copy(&mut answers.take(limit), &mut client).await;
+                cuts.fetch_add(
+                    u32::from(passed.is_ok_and(|n| n == limit)),
+                    Ordering::Relaxed,
+                );
+                up.abort();
+            });
+        }
+    });
+    url
 }
 
 fn holds(file: &Path, text: &str) -> bool {
@@ -228,6 +260,48 @@ async fn a_cluster_restarts_from_a_snapshot_with_data_and_control_plane() {
         let mode = package.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);
     }
+    // Only an administrator can copy it, and only files of finished packages.
+    let name = report["name"].as_str().unwrap();
+    let file = |path: &str| format!("/admin/v1/cluster/snapshots/{path}");
+    let raft = file(&format!("{name}/raft.json"));
+    for (token, status) in [("", 401), (agent.as_str(), 403), (admin.as_str(), 200)] {
+        let answer = old.call(leader, token, Method::GET, &raft, &Value::Null);
+        assert_eq!(answer.await.0, status);
+    }
+    for path in [
+        format!("{name}/..%2F..%2Fraft-1.redb"),
+        format!("..%2Fsnapshots/{name}%2Fraft.json"),
+        "%2E%2E/meta.redb".to_owned(),
+        format!("{name}/none"),
+        format!("{name}/streams"),
+    ] {
+        let url = file(&path);
+        let answer = old.call(leader, &admin, Method::GET, &url, &Value::Null);
+        assert_eq!(answer.await.0, 404, "{path}");
+    }
+    let backup = tempdir().unwrap();
+    let refused = SnapshotSource {
+        url: format!("http://{}", old.servers[leader].http_addr),
+        token: agent.clone(),
+    };
+    let error = fetch_cluster_snapshot(&refused, backup.path(), None).await;
+    assert!(error.unwrap_err().to_string().contains("403"));
+
+    // Every connection breaks after a part of the largest file.
+    let largest = manifest.files.iter().map(|f| f.bytes).max().unwrap();
+    let cuts = Arc::new(AtomicU32::new(0));
+    let source = SnapshotSource {
+        url: unreliable(old.servers[leader].http_addr, largest * 2 / 3, &cuts).await,
+        token: admin.clone(),
+    };
+    let fetched = fetch_cluster_snapshot(&source, backup.path(), Some(name)).await;
+    let (package, copied) = fetched.unwrap();
+    assert!(cuts.load(Ordering::Relaxed) > 0);
+    assert_eq!(copied, manifest);
+    assert_eq!(verify_cluster_snapshot(&package).unwrap(), manifest);
+    assert!(package.starts_with(backup.path()));
+    let package = package.as_path();
+
     // Later changes are not part of it.
     let (status, _) = old
         .lead(

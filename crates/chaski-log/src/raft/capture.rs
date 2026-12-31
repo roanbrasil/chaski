@@ -20,7 +20,7 @@ use super::types::Vote;
 use crate::error::{LogError, LogResult};
 use crate::segment::fork::ForkCopy;
 use crate::snapshot::{
-    FORMAT, RAFT_FILE, STREAMS, SnapshotManifest, StoreExport, private_dir, seal,
+    FORMAT, RAFT_FILE, STREAMS, SnapshotManifest, StoreExport, package_file, private_dir, seal,
 };
 
 /// Directory for finished packages, beside the journal. Hard links need the same filesystem.
@@ -80,6 +80,13 @@ impl Machine {
 }
 
 impl RaftNode {
+    /// Where a file of the snapshot `name` lies, for sending it to another member. The file may
+    /// not exist. `None` without a durable journal and for names that no snapshot can have.
+    #[must_use]
+    pub fn snapshot_file(&self, name: &str, path: &str) -> Option<PathBuf> {
+        package_file(&self.root.as_ref()?.join(DIR), name, path)
+    }
+
     /// Writes a snapshot of everything this member applied into a new package in the directory
     /// `snapshots` beside the journal.
     ///
