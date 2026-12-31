@@ -154,7 +154,7 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let _ = writeln!(out, "# TYPE chaski_schemas_total gauge");
     let _ = writeln!(out, "chaski_schemas_total {}", subjects.len());
 
-    let agents = state.agent_registry.list("").await;
+    let agents = state.agent_registry.list("");
     let _ = writeln!(
         out,
         "# HELP chaski_agents_registered_total Registered agents."
@@ -193,7 +193,7 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
         ai.total_cost_usd_micros
     );
 
-    let mcp = state.mcp_gateway.stats().await;
+    let mcp = state.mcp_gateway.stats();
     let _ = writeln!(out, "# TYPE chaski_mcp_tool_calls_total counter");
     let _ = writeln!(out, "chaski_mcp_tool_calls_total {}", mcp.total_tool_calls);
     let _ = writeln!(out, "# TYPE chaski_mcp_proxied_calls_total counter");
@@ -205,7 +205,7 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let _ = writeln!(out, "# TYPE chaski_mcp_denied_calls_total counter");
     let _ = writeln!(out, "chaski_mcp_denied_calls_total {}", mcp.denied_calls);
 
-    let a2a = state.a2a_gateway.stats().await;
+    let a2a = state.a2a_gateway.stats();
     let _ = writeln!(out, "# TYPE chaski_a2a_messages_total counter");
     let _ = writeln!(out, "chaski_a2a_messages_total {}", a2a.messages_received);
     let _ = writeln!(out, "# TYPE chaski_a2a_remote_delegations_total counter");
@@ -332,7 +332,7 @@ async fn get_topology(State(state): State<ObsState>) -> Json<Value> {
         }));
     }
 
-    for a in state.agent_registry.list("").await {
+    for a in state.agent_registry.list("") {
         let aid = format!("agent:{}", a.agent_id);
         let kind = if a.agent_id.starts_with("mcp-proxy:") {
             "mcp_proxy"

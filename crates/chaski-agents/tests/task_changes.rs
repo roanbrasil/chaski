@@ -27,7 +27,10 @@ impl Setup {
         let card = json!({ "agent_id": "worker", "name": "w", "version": "1", "model": "m",
             "capabilities": [{ "name": "work" }], "max_concurrency": 4,
             "heartbeat_ttl_ms": 600_000 });
-        agents.register(serde_json::from_value(card).unwrap()).await;
+        agents
+            .register(serde_json::from_value(card).unwrap())
+            .await
+            .unwrap();
         let tasks = TaskManager::open(broker.clone(), agents.clone())
             .await
             .unwrap();
@@ -61,8 +64,8 @@ impl Setup {
         }
     }
 
-    async fn slots(&self) -> u32 {
-        self.agents.list("default").await[0].in_flight
+    fn slots(&self) -> u32 {
+        self.agents.list("default")[0].in_flight
     }
 
     async fn kinds(&self, stream: &str) -> Vec<String> {
@@ -96,11 +99,11 @@ async fn an_abandoned_change_still_takes_effect_everywhere() {
     let mut setup = Setup::new().await;
     abandon(&setup.tasks, setup.tasks.submit(setup.work().await)).await;
     let known = setup.tasks.list_tasks("").await;
-    assert_eq!((known.len(), setup.slots().await), (1, 1));
+    assert_eq!((known.len(), setup.slots()), (1, 1));
     let id = known[0].task_id.clone();
     // The client tries again and gets the same task.
     let again = setup.tasks.submit(setup.work().await).await.unwrap();
-    assert_eq!((&again.task_id, setup.slots().await), (&id, 1));
+    assert_eq!((&again.task_id, setup.slots()), (&id, 1));
     assert_eq!(
         setup.kinds(&agent_stream("worker")).await,
         ["chaski.task.assigned"]
@@ -113,7 +116,7 @@ async fn an_abandoned_change_still_takes_effect_everywhere() {
             .transition(&id, TaskState::Completed, None, None),
     )
     .await;
-    assert_eq!(setup.slots().await, 0);
+    assert_eq!(setup.slots(), 0);
     let canceled = setup.tasks.cancel_task(&id, "late").await.unwrap();
     assert_eq!(canceled, [""; 0]);
     let history = ["chaski.task.submitted", "chaski.task.completed"];
@@ -220,9 +223,9 @@ async fn nothing_starts_below_a_canceled_task() {
         message_id: None,
         ..setup.work().await
     };
-    assert_eq!(setup.slots().await, 1);
+    assert_eq!(setup.slots(), 1);
     assert!(setup.tasks.submit(child).await.is_err());
-    assert_eq!(setup.slots().await, 0);
+    assert_eq!(setup.slots(), 0);
 }
 
 #[tokio::test]

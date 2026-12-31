@@ -464,9 +464,9 @@ async fn get_llmapi_spec(
 
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
     let subjects = state.schemas.list_subjects(false).unwrap_or_default();
-    let agents = state.agents.list(&ns).await;
+    let agents = state.agents.list(&ns);
     let prompts = state.prompts.list(&ns);
-    let canaries = state.agents.list_canary_policies().await;
+    let canaries = state.agents.list_canary_policies();
     let tools = fetch_mcp_tools(&state.mcp).await;
     let egress = state.security.egress_policy().await;
     let guardrails = state.security.guardrail_policy().await;
@@ -539,7 +539,7 @@ async fn get_llms_txt(
     let ns = normalize_namespace(&query.namespace);
     let base = format!("http://{}", host_from_headers(&headers));
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
-    let agents = state.agents.list(&ns).await;
+    let agents = state.agents.list(&ns);
     let tools = fetch_mcp_tools(&state.mcp).await;
 
     let mut md = String::new();
@@ -631,7 +631,7 @@ async fn get_agents_md(
     let ns = normalize_namespace(&query.namespace);
     let base = format!("http://{}", host_from_headers(&headers));
     let tools = fetch_mcp_tools(&state.mcp).await;
-    let agents = state.agents.list(&ns).await;
+    let agents = state.agents.list(&ns);
     let db_stats = state.chaskidb.stats().await;
     let egress = state.security.egress_policy().await;
     let guardrails = state.security.guardrail_policy().await;
@@ -719,7 +719,7 @@ async fn get_fleet_agbom(
     Query(query): Query<SpecQuery>,
 ) -> Json<Value> {
     let ns = normalize_namespace(&query.namespace);
-    let agents = state.agents.list(&ns).await;
+    let agents = state.agents.list(&ns);
     let prompts = state.prompts.list(&ns);
     let tools = fetch_mcp_tools(&state.mcp).await;
     let streams = state.broker.list_streams(&ns).await.unwrap_or_default();
@@ -772,7 +772,7 @@ async fn get_agent_agbom(
     Query(query): Query<SpecQuery>,
 ) -> Result<Json<Value>, Response> {
     let ns = normalize_namespace(&query.namespace);
-    let agents = state.agents.list(&ns).await;
+    let agents = state.agents.list(&ns);
     let Some(agent) = agents.into_iter().find(|a| a.agent_id == agent_id) else {
         return Err((
             StatusCode::NOT_FOUND,

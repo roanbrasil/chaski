@@ -1,17 +1,19 @@
 //! A2A `v1.0` Client Federation: discovers external A2A agents via `/.well-known/agent-card.json`,
 //! registers their skills in [`AgentRegistry`], and forwards tasks via `SendMessage`.
+//!
+//! Registrations are saved with the card that was fetched. The connection is made on the first
+//! message, and its address is checked again then, also after a restart.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chaski_agents::{AgentCard, AgentRegistry, CapabilitySpec};
 use chaski_auth::outbound_client;
-use chaski_core::{normalize_namespace, now_ns};
+use chaski_core::{Durable, Registry, normalize_namespace, now_ns};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::error::{A2aError, A2aResult};
@@ -223,25 +225,41 @@ impl RemoteA2aTransport for MockA2aTransport {
     }
 }
 
-struct FederatedRemote {
+/// Saved form of a registration. The token is a separate field because `config` never serializes
+/// it.
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedRemote {
+    /// Differs for every registration, so that a changed one is noticed.
+    registration: Uuid,
     config: RemoteA2aConfig,
+    auth_token: Option<String>,
     card: A2aAgentCard,
-    transport: Arc<dyn RemoteA2aTransport>,
 }
 
-impl std::fmt::Debug for FederatedRemote {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FederatedRemote")
-            .field("name", &self.config.name)
-            .field("base_url", &self.config.base_url)
-            .finish_non_exhaustive()
+impl SavedRemote {
+    fn bridged_agent_id(&self) -> String {
+        format!("a2a-remote:{}", self.config.name)
+    }
+
+    fn summary(&self) -> RemoteA2aSummary {
+        RemoteA2aSummary {
+            name: self.config.name.clone(),
+            base_url: self.config.base_url.clone(),
+            namespace: self.config.namespace.clone(),
+            bridged_agent_id: self.bridged_agent_id(),
+            card: self.card.clone(),
+        }
     }
 }
+
+/// The connections of this process, with the registration that each one belongs to.
+type Connections = HashMap<String, (Uuid, Arc<dyn RemoteA2aTransport>)>;
 
 /// Manages federated remote A2A `v1.0` agents and bridges their skills into [`AgentRegistry`].
 #[derive(Debug)]
 pub struct A2aClient {
-    remotes: RwLock<HashMap<String, Arc<FederatedRemote>>>,
+    remotes: Registry<SavedRemote>,
+    connections: Mutex<Connections>,
     agent_registry: Arc<AgentRegistry>,
 }
 
@@ -250,9 +268,46 @@ impl A2aClient {
     #[must_use]
     pub fn new(agent_registry: Arc<AgentRegistry>) -> Self {
         Self {
-            remotes: RwLock::new(HashMap::new()),
+            remotes: Registry::default(),
+            connections: Mutex::default(),
             agent_registry,
         }
+    }
+
+    /// Restores the remote agents saved in `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`A2aError::Broker`] if saved agents cannot be read.
+    pub fn with_durable(mut self, durable: Durable) -> A2aResult<Self> {
+        self.remotes = Registry::open(durable)?;
+        Ok(self)
+    }
+
+    fn connections(&self) -> MutexGuard<'_, Connections> {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection to `remote`, made anew after a restart or a changed registration.
+    fn connect(&self, remote: &SavedRemote) -> A2aResult<Arc<dyn RemoteA2aTransport>> {
+        let mut connections = self.connections();
+        if let Some((registration, transport)) = connections.get(&remote.config.name)
+            && *registration == remote.registration
+        {
+            return Ok(Arc::clone(transport));
+        }
+        validate_a2a_url(&remote.config.base_url, remote.config.allow_private_urls)?;
+        let transport: Arc<dyn RemoteA2aTransport> =
+            Arc::new(HttpA2aTransport::new(&RemoteA2aConfig {
+                auth_token: remote.auth_token.clone(),
+                ..remote.config.clone()
+            })?);
+        connections.insert(
+            remote.config.name.clone(),
+            (remote.registration, Arc::clone(&transport)),
+        );
+        Ok(transport)
     }
 
     /// Registers a remote A2A agent over HTTP, validates SSRF, fetches its Agent Card,
@@ -270,6 +325,7 @@ impl A2aClient {
     ///
     /// # Errors
     /// Returns [`A2aError::InvalidParams`], [`A2aError::SsrfBlocked`], or [`A2aError::Remote`].
+    /// Also fails if the registration cannot be saved.
     pub async fn register_with_transport(
         &self,
         mut config: RemoteA2aConfig,
@@ -284,7 +340,6 @@ impl A2aClient {
         config.namespace = normalize_namespace(&config.namespace);
 
         let card = transport.fetch_agent_card().await?;
-        let bridged_agent_id = format!("a2a-remote:{}", config.name);
 
         let capabilities = card
             .skills
@@ -302,15 +357,33 @@ impl A2aClient {
         metadata.insert("a2a_remote_name".to_owned(), config.name.clone());
         metadata.insert("base_url".to_owned(), config.base_url.clone());
 
+        let auth_token = config.auth_token.take();
+        let remote = SavedRemote {
+            registration: Uuid::now_v7(),
+            config,
+            auth_token,
+            card,
+        };
+        let name = remote.config.name.clone();
+        self.remotes
+            .change(|all| {
+                all.insert(name.clone(), remote.clone());
+                Ok(())
+            })
+            .await?;
+        self.connections()
+            .insert(name, (remote.registration, transport));
+
+        // If this fails, the caller registers again and repeats both steps.
         self.agent_registry
-            .register(AgentCard {
-                agent_id: bridged_agent_id.clone(),
-                namespace: config.namespace.clone(),
-                name: card.name.clone(),
-                version: if card.version.is_empty() {
+            .register_permanent(AgentCard {
+                agent_id: remote.bridged_agent_id(),
+                namespace: remote.config.namespace.clone(),
+                name: remote.card.name.clone(),
+                version: if remote.card.version.is_empty() {
                     A2A_PROTOCOL_VERSION.to_owned()
                 } else {
-                    card.version.clone()
+                    remote.card.version.clone()
                 },
                 model: "a2a-federated".to_owned(),
                 capabilities,
@@ -320,56 +393,36 @@ impl A2aClient {
                 last_heartbeat_ns: now_ns(),
                 metadata,
             })
-            .await;
-
-        let summary = RemoteA2aSummary {
-            name: config.name.clone(),
-            base_url: config.base_url.clone(),
-            namespace: config.namespace.clone(),
-            bridged_agent_id,
-            card: card.clone(),
-        };
-
-        self.remotes.write().await.insert(
-            config.name.clone(),
-            Arc::new(FederatedRemote {
-                config,
-                card,
-                transport,
-            }),
-        );
-
-        Ok(summary)
+            .await?;
+        Ok(remote.summary())
     }
 
-    /// Unregisters a federated remote A2A agent and removes it from [`AgentRegistry`].
-    pub async fn unregister(&self, name: &str) -> bool {
-        let removed = self.remotes.write().await.remove(name);
-        if let Some(entry) = removed {
-            let bridged = format!("a2a-remote:{}", entry.config.name);
-            let _ = self
-                .agent_registry
-                .deregister(&entry.config.namespace, &bridged)
-                .await;
-            true
-        } else {
-            false
-        }
+    /// Unregisters a federated remote A2A agent and removes it from [`AgentRegistry`]. Returns
+    /// whether it was registered.
+    ///
+    /// # Errors
+    /// Fails if the change cannot be saved.
+    pub async fn unregister(&self, name: &str) -> A2aResult<bool> {
+        let Some(remote) = self.remotes.get(name) else {
+            return Ok(false);
+        };
+        self.agent_registry
+            .deregister(&remote.config.namespace, &remote.bridged_agent_id())
+            .await?;
+        let removed = self
+            .remotes
+            .change(|all| Ok(all.remove(name).is_some()))
+            .await?;
+        self.connections().remove(name);
+        Ok(removed)
     }
 
     /// Lists all federated remote A2A agents.
-    pub async fn list(&self) -> Vec<RemoteA2aSummary> {
-        let guard = self.remotes.read().await;
-        let mut list: Vec<RemoteA2aSummary> = guard
-            .values()
-            .map(|r| RemoteA2aSummary {
-                name: r.config.name.clone(),
-                base_url: r.config.base_url.clone(),
-                namespace: r.config.namespace.clone(),
-                bridged_agent_id: format!("a2a-remote:{}", r.config.name),
-                card: r.card.clone(),
-            })
-            .collect();
+    #[must_use]
+    pub fn list(&self) -> Vec<RemoteA2aSummary> {
+        let mut list: Vec<RemoteA2aSummary> = self
+            .remotes
+            .read(|all| all.values().map(SavedRemote::summary).collect());
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
     }
@@ -383,19 +436,19 @@ impl A2aClient {
         remote_name: &str,
         params: SendMessageParams,
     ) -> A2aResult<A2aTask> {
-        let remote = {
-            let guard = self.remotes.read().await;
-            guard.get(remote_name).cloned()
-        }
-        .ok_or_else(|| A2aError::Remote {
-            agent: remote_name.to_owned(),
-            message: "remote A2A agent not registered".to_owned(),
-        })?;
-        remote.transport.send_message(params).await
+        let remote = self
+            .remotes
+            .get(remote_name)
+            .ok_or_else(|| A2aError::Remote {
+                agent: remote_name.to_owned(),
+                message: "remote A2A agent not registered".to_owned(),
+            })?;
+        self.connect(&remote)?.send_message(params).await
     }
 
     /// Returns the number of federated remote A2A agents.
-    pub async fn count(&self) -> usize {
-        self.remotes.read().await.len()
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.remotes.read(HashMap::len)
     }
 }

@@ -146,6 +146,16 @@ impl McpGateway {
         Ok(self)
     }
 
+    /// Restores upstream MCP servers from `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`McpError::Broker`] if saved servers cannot be read.
+    pub fn with_durable_servers(mut self, durable: Durable) -> McpResult<Self> {
+        self.proxy =
+            Arc::new(McpProxy::new(Arc::clone(&self.agent_registry)).with_durable(durable)?);
+        Ok(self)
+    }
+
     /// Attaches a shared [`VectorMemoryStore`] so MCP memory tools share state with REST APIs.
     #[must_use]
     pub fn with_memory_store(mut self, memory_store: Arc<VectorMemoryStore>) -> Self {
@@ -243,25 +253,30 @@ impl McpGateway {
     }
 
     /// Unregisters an upstream MCP server and emits a tools list changed notification.
-    pub async fn unregister_upstream(&self, name: &str) -> bool {
-        let removed = self.proxy.unregister_server(name).await;
+    ///
+    /// # Errors
+    /// Fails if the change cannot be saved.
+    pub async fn unregister_upstream(&self, name: &str) -> McpResult<bool> {
+        let removed = self.proxy.unregister_server(name).await?;
         if removed {
             let _ = self.notifications.send(JsonRpcNotification::new(
                 "notifications/tools/list_changed",
                 Some(json!({ "server": name, "removed": true })),
             ));
         }
-        removed
+        Ok(removed)
     }
 
     /// Lists all registered upstream MCP servers (secrets redacted).
-    pub async fn list_upstreams(&self) -> Vec<UpstreamServerSummary> {
-        self.proxy.list_servers().await
+    #[must_use]
+    pub fn list_upstreams(&self) -> Vec<UpstreamServerSummary> {
+        self.proxy.list_servers()
     }
 
     /// Returns a snapshot of MCP gateway metrics.
-    pub async fn stats(&self) -> McpGatewayStats {
-        let (upstream_servers, proxied_tools) = self.proxy.counts().await;
+    #[must_use]
+    pub fn stats(&self) -> McpGatewayStats {
+        let (upstream_servers, proxied_tools) = self.proxy.counts();
         McpGatewayStats {
             total_tool_calls: self.total_tool_calls.load(Ordering::Relaxed),
             proxied_tool_calls: self.proxied_tool_calls.load(Ordering::Relaxed),
@@ -290,7 +305,7 @@ impl McpGateway {
             _ if self.is_refused(&ctx) => {
                 Err(McpError::Forbidden("credential required".to_owned()))
             }
-            "tools/list" => self.handle_tools_list(&ctx).await,
+            "tools/list" => Ok(self.handle_tools_list(&ctx)),
             "tools/call" => self.handle_tools_call(&ctx, req.params).await,
             "resources/list" => self.handle_resources_list(&ctx).await,
             "resources/read" => self.handle_resources_read(&ctx, req.params).await,
@@ -889,14 +904,13 @@ impl McpGateway {
             .await
     }
 
-    async fn handle_tools_list(&self, ctx: &RequestContext) -> McpResult<Value> {
+    fn handle_tools_list(&self, ctx: &RequestContext) -> Value {
         let mut tools = Self::builtin_tools();
         let proxied = self
             .proxy
-            .list_proxied_tools_for(&ctx.agent_id, |ns| self.can_see(ctx, ns))
-            .await;
+            .list_proxied_tools_for(&ctx.agent_id, |ns| self.can_see(ctx, ns));
         tools.extend(proxied);
-        Ok(json!({ "tools": tools }))
+        json!({ "tools": tools })
     }
 
     async fn handle_tools_call(
@@ -1014,7 +1028,7 @@ impl McpGateway {
         tool: &str,
         arguments: Value,
     ) -> McpResult<ToolCallResult> {
-        if let Some(ns) = self.proxy.server_namespace(server).await {
+        if let Some(ns) = self.proxy.server_namespace(server) {
             self.authorize_agents(ctx, &ns).await?;
         }
         self.proxy
@@ -1218,7 +1232,7 @@ impl McpGateway {
         let capability_filter = args.get("capability").and_then(Value::as_str);
 
         self.authorize_agents(ctx, ns).await?;
-        let mut agents = self.agent_registry.list(ns).await;
+        let mut agents = self.agent_registry.list(ns);
         agents.retain(|a| self.can_see(ctx, &a.namespace));
         if let Some(cap) = capability_filter {
             agents.retain(|a| a.capabilities.iter().any(|c| c.name == cap));
@@ -1838,7 +1852,7 @@ impl McpGateway {
             serde_json::to_string(&schema)?
         } else if uri == "chaski://agents" {
             let mut agents = Vec::new();
-            for agent in self.agent_registry.list("").await {
+            for agent in self.agent_registry.list("") {
                 if self
                     .is_allowed(ctx, Action::ManageAgents, &agent.namespace, "agents")
                     .await

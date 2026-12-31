@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chaski_agents::{AgentError, AgentRegistry, NewTask, RoutingStrategy, TaskManager, TaskRecord};
 use chaski_auth::outbound_client;
-use chaski_core::{Broker, now_ns};
+use chaski_core::{Broker, Durable, now_ns};
 use chaski_log::StreamConfig;
 use chaski_proto::v1::CloudEventEnvelope;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,16 @@ impl A2aGateway {
         }
     }
 
+    /// Restores federated remote agents from `durable` and keeps them up to date.
+    ///
+    /// # Errors
+    /// Returns [`A2aError::Broker`] if saved agents cannot be read.
+    pub fn with_durable_remotes(mut self, durable: Durable) -> A2aResult<Self> {
+        self.client =
+            Arc::new(A2aClient::new(Arc::clone(&self.agent_registry)).with_durable(durable)?);
+        Ok(self)
+    }
+
     /// Configures an `HS256` signing key for `/.well-known/agent-card.json` JWS signatures.
     pub async fn set_card_signing_key(&self, key_id: impl Into<String>, secret: Vec<u8>) {
         *self.signing_secret.write().await = Some((key_id.into(), secret));
@@ -117,7 +127,7 @@ impl A2aGateway {
     /// Dynamically builds the A2A `v1.0` Agent Card from live `AgentRegistry` capabilities.
     pub async fn agent_card(&self, base_url: &str) -> A2aAgentCard {
         let base = base_url.trim_end_matches('/');
-        let agents = self.agent_registry.list("").await;
+        let agents = self.agent_registry.list("");
         let mut skills = Vec::new();
         for agent in agents {
             for cap in agent.capabilities {
@@ -245,7 +255,7 @@ impl A2aGateway {
             self.remote_delegations.fetch_add(1, Ordering::Relaxed);
             let sent = self.client.send_to_remote(remote_name, params).await;
             // The other broker tracks the task from here on.
-            self.agent_registry.release_slot(&ns, &card.agent_id).await;
+            self.agent_registry.release_slot(&ns, &card.agent_id);
             let remote_task = sent?;
             self.emit_audit("remote_send_message", &remote_task.id, &skill, &ns)
                 .await;
@@ -255,7 +265,7 @@ impl A2aGateway {
         let assigned_agent = routed.map(|c| c.agent_id);
         if let Some(unknown) = params.message.task_id {
             if let Some(agent_id) = &assigned_agent {
-                self.agent_registry.release_slot(&ns, agent_id).await;
+                self.agent_registry.release_slot(&ns, agent_id);
             }
             return Err(A2aError::TaskNotFound(unknown));
         }
@@ -457,17 +467,22 @@ impl A2aGateway {
     }
 
     /// Unregisters a federated remote A2A agent.
-    pub async fn unregister_remote(&self, name: &str) -> bool {
+    ///
+    /// # Errors
+    /// Fails if the change cannot be saved.
+    pub async fn unregister_remote(&self, name: &str) -> A2aResult<bool> {
         self.client.unregister(name).await
     }
 
     /// Lists federated remote A2A agents.
-    pub async fn list_remotes(&self) -> Vec<RemoteA2aSummary> {
-        self.client.list().await
+    #[must_use]
+    pub fn list_remotes(&self) -> Vec<RemoteA2aSummary> {
+        self.client.list()
     }
 
     /// Returns gateway telemetry statistics.
-    pub async fn stats(&self) -> A2aGatewayStats {
+    #[must_use]
+    pub fn stats(&self) -> A2aGatewayStats {
         A2aGatewayStats {
             messages_received: self.messages_received.load(Ordering::Relaxed),
             remote_delegations: self.remote_delegations.load(Ordering::Relaxed),
@@ -476,7 +491,7 @@ impl A2aGateway {
                 .notifier
                 .push_notifications_sent
                 .load(Ordering::Relaxed),
-            federated_agents: self.client.count().await,
+            federated_agents: self.client.count(),
         }
     }
 

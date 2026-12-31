@@ -372,7 +372,7 @@ async fn handle_mcp_post(
 }
 
 async fn list_servers(State(state): State<McpState>) -> Json<serde_json::Value> {
-    let servers = state.gateway.list_upstreams().await;
+    let servers = state.gateway.list_upstreams();
     Json(json!({ "servers": servers }))
 }
 
@@ -404,7 +404,7 @@ async fn unregister_server(
     State(state): State<McpState>,
     Path(name): Path<String>,
 ) -> Result<StatusCode, McpHttpError> {
-    if state.gateway.unregister_upstream(&name).await {
+    if state.gateway.unregister_upstream(&name).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(McpHttpError(McpError::NotFound(format!(
@@ -414,7 +414,7 @@ async fn unregister_server(
 }
 
 async fn gateway_stats(State(state): State<McpState>) -> Json<serde_json::Value> {
-    let snapshot = state.gateway.stats().await;
+    let snapshot = state.gateway.stats();
     Json(serde_json::to_value(snapshot).unwrap_or_default())
 }
 
@@ -465,10 +465,13 @@ impl From<McpError> for McpHttpError {
 
 impl IntoResponse for McpHttpError {
     fn into_response(self) -> Response {
-        if let McpError::Broker(error) = self.0 {
-            return crate::http::HttpError(error).into_response();
-        }
-        let status = match &self.0 {
+        let error = match self.0 {
+            McpError::Broker(error) | McpError::Agent(chaski_agents::AgentError::Broker(error)) => {
+                return crate::http::HttpError(error).into_response();
+            }
+            error => error,
+        };
+        let status = match &error {
             McpError::InvalidParams(_) | McpError::SsrfBlocked(_) => StatusCode::BAD_REQUEST,
             McpError::Forbidden(_) => StatusCode::FORBIDDEN,
             McpError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -478,6 +481,6 @@ impl IntoResponse for McpHttpError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+        (status, Json(json!({ "error": error.to_string() }))).into_response()
     }
 }

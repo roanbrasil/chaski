@@ -32,8 +32,8 @@ fn default_version() -> String {
 }
 
 /// A2A `v1.0` server capability flags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct A2aCapabilities {
     /// Whether SSE streaming (`message/stream`, `tasks/subscribe`) is supported.
     pub streaming: bool,

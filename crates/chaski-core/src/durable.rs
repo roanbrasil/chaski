@@ -196,6 +196,22 @@ where
         }
     }
 
+    /// Changes records in memory only, for state that a restart may forget.
+    pub fn update<R>(&self, update: impl FnOnce(&mut Records<T>) -> R) -> R {
+        update(&mut write(&self.records))
+    }
+
+    /// Fails on a member of a cluster that does not lead, so that a caller goes to the leader.
+    ///
+    /// # Errors
+    /// Returns [`LogError::NotLeader`] in that case.
+    pub async fn ready_leader(&self) -> BrokerResult<()> {
+        match self.place.as_ref().and_then(|place| place.cluster.as_ref()) {
+            Some(cluster) => cluster.broker()?.ready_leader().await,
+            None => Ok(()),
+        }
+    }
+
     /// Replaces all records in memory only, for registries saved by other means.
     pub fn replace(&self, records: HashMap<String, T>) {
         *write(&self.records) = records;

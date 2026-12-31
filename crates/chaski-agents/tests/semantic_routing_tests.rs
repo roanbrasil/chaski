@@ -79,8 +79,8 @@ async fn cosine_semantic_router_matches_best_agent_by_intent() {
     let reg = AgentRegistry::new();
     reg.set_semantic_router(Arc::new(CosineSemanticRouter::new(0.10)))
         .await;
-    reg.register(billing).await;
-    reg.register(devops).await;
+    reg.register(billing).await.unwrap();
+    reg.register(devops).await.unwrap();
     let picked = reg
         .route_semantic("default", "duplicate invoice charge refund")
         .await
