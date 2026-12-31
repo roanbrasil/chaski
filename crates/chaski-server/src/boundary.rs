@@ -452,6 +452,8 @@ fn is_stream_route(path: &str) -> bool {
         path,
         "/v1/namespaces/{ns}/streams/{stream}/events"
             | "/v1/namespaces/{ns}/streams/{stream}/subscribe"
+            | "/v1/namespaces/{ns}/streams/{stream}/ack"
+            | "/v1/namespaces/{ns}/streams/{stream}/nack"
             | "/ws/v1/namespaces/{ns}/streams/{stream}/subscribe"
     )
 }

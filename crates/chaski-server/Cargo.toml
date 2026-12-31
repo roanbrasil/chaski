@@ -46,6 +46,7 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 chaski-client.workspace = true
 tempfile.workspace = true
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true
