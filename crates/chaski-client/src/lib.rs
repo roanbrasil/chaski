@@ -12,7 +12,7 @@ use chaski_proto::v1::{
 };
 use thiserror::Error;
 use tonic::Streaming;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 
 /// Result alias for [`ChaskiClient`] operations.
 pub type ClientResult<T> = Result<T, ClientError>;
@@ -59,6 +59,25 @@ impl tonic::service::Interceptor for Bearer {
 }
 type AuthChannel = tonic::service::interceptor::InterceptedService<Channel, Bearer>;
 
+/// How [`ChaskiClient::connect_with`] reaches the broker.
+#[derive(Clone, Default)]
+pub struct ConnectOptions {
+    /// A single stream grant, an API key or an administrative bearer.
+    pub token: Option<String>,
+    /// Certificate authorities in PEM format that replace those of the system, for a broker with
+    /// a private certificate. It needs an `https` address.
+    pub ca_certificates: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("ca_certificates", &self.ca_certificates.is_some())
+            .finish()
+    }
+}
+
 /// Async gRPC client for Chaski's `BrokerService` and `AdminService`.
 #[derive(Debug, Clone)]
 pub struct ChaskiClient {
@@ -68,11 +87,12 @@ pub struct ChaskiClient {
 
 impl ChaskiClient {
     /// Connects to a Chaski broker gRPC endpoint (e.g. `"http://127.0.0.1:50051"`).
+    /// An `https` address uses TLS and checks the certificate against the system's authorities.
     ///
     /// # Errors
     /// Returns [`ClientError::Transport`] if the endpoint is unreachable or invalid.
     pub async fn connect(endpoint: impl Into<String>) -> ClientResult<Self> {
-        Self::connect_inner(endpoint.into(), Bearer(None)).await
+        Self::connect_with(endpoint, ConnectOptions::default()).await
     }
 
     /// Connect using a single stream grant or an administrative bearer.
@@ -83,15 +103,47 @@ impl ChaskiClient {
         endpoint: impl Into<String>,
         token: &str,
     ) -> ClientResult<Self> {
-        let mut value: tonic::metadata::AsciiMetadataValue = format!("Bearer {token}")
-            .parse()
-            .map_err(|_| tonic::Status::invalid_argument("invalid credential"))?;
-        value.set_sensitive(true);
-        Self::connect_inner(endpoint.into(), Bearer(Some(value))).await
+        let options = ConnectOptions {
+            token: Some(token.to_owned()),
+            ..Default::default()
+        };
+        Self::connect_with(endpoint, options).await
     }
 
-    async fn connect_inner(endpoint: String, auth: Bearer) -> ClientResult<Self> {
-        let channel = Endpoint::from_shared(endpoint)?.connect().await?;
+    /// Connects with a credential, a private certificate authority, or both.
+    ///
+    /// # Errors
+    /// Returns a transport error, or an error for an invalid credential or for certificate
+    /// authorities without an `https` address.
+    pub async fn connect_with(
+        endpoint: impl Into<String>,
+        options: ConnectOptions,
+    ) -> ClientResult<Self> {
+        let auth = match options.token {
+            Some(token) => {
+                let mut value: tonic::metadata::AsciiMetadataValue = format!("Bearer {token}")
+                    .parse()
+                    .map_err(|_| tonic::Status::invalid_argument("invalid credential"))?;
+                value.set_sensitive(true);
+                Bearer(Some(value))
+            }
+            None => Bearer(None),
+        };
+        let mut endpoint = Endpoint::from_shared(endpoint.into())?;
+        let tls = endpoint.uri().scheme_str() == Some("https");
+        endpoint = match options.ca_certificates {
+            Some(_) if !tls => {
+                let message = "certificate authorities need an https address";
+                return Err(tonic::Status::invalid_argument(message).into());
+            }
+            Some(pem) => {
+                let trusted = Certificate::from_pem(pem);
+                endpoint.tls_config(ClientTlsConfig::new().ca_certificate(trusted))?
+            }
+            None if tls => endpoint.tls_config(ClientTlsConfig::new().with_native_roots())?,
+            None => endpoint,
+        };
+        let channel = endpoint.connect().await?;
         Ok(Self {
             broker: BrokerServiceClient::with_interceptor(channel.clone(), auth.clone()),
             admin: AdminServiceClient::with_interceptor(channel, auth),

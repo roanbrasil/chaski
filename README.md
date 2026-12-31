@@ -176,6 +176,8 @@ chaski canary set support.triage --weights '{"1.0.0":80,"2.0.0":20}'
 chaski snapshot export tasks --out tasks.ndjson
 ```
 
+For a broker with authentication, put an API key or token in a file and set `CHASKI_TOKEN_FILE` to its path, or set `CHASKI_TOKEN` to the value. `CHASKI_ENDPOINT` (gRPC) and `CHASKI_HTTP_ENDPOINT` set the addresses. For a private certificate authority, set `CHASKI_CA_FILE`. A command that the broker refuses ends with a status other than 0.
+
 ### 3. Run the Reference Demos
 
 ```bash
