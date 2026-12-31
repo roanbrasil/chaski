@@ -626,11 +626,13 @@ impl MetaStore {
             .map_err(|e| LogError::Meta(e.to_string()))?;
 
         let mut groups: BTreeMap<String, BTreeMap<u32, u64>> = BTreeMap::new();
-        for entry in table.iter().map_err(|e| LogError::Meta(e.to_string()))? {
+        let rows = table.range(prefix.as_str()..);
+        for entry in rows.map_err(|e| LogError::Meta(e.to_string()))? {
             let (k, v) = entry.map_err(|e| LogError::Meta(e.to_string()))?;
-            let key_str = k.value();
-            if let Some(rest) = key_str.strip_prefix(&prefix)
-                && let Some((group, part_str)) = rest.rsplit_once('/')
+            let Some(rest) = k.value().strip_prefix(&prefix) else {
+                break;
+            };
+            if let Some((group, part_str)) = rest.rsplit_once('/')
                 && let Ok(partition) = part_str.parse::<u32>()
             {
                 groups
@@ -722,9 +724,14 @@ impl MetaStore {
             .map_err(|e| LogError::Meta(e.to_string()))?;
 
         let mut results = Vec::new();
-        for entry in table.iter().map_err(|e| LogError::Meta(e.to_string()))? {
+        let rows = table.range(prefix.as_str()..);
+        for entry in rows.map_err(|e| LogError::Meta(e.to_string()))? {
             let (k, v) = entry.map_err(|e| LogError::Meta(e.to_string()))?;
-            if k.value().starts_with(&prefix) {
+            let Some(delivery_id) = k.value().strip_prefix(&prefix) else {
+                break;
+            };
+            // With more parts, the row belongs to a group whose name begins with this one.
+            if !delivery_id.contains('/') {
                 results.push(serde_json::from_str(v.value())?);
             }
         }
