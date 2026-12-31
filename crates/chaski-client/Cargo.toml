@@ -12,7 +12,7 @@ authors.workspace = true
 bytes.workspace = true
 chaski-proto.workspace = true
 thiserror.workspace = true
-tonic.workspace = true
+tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
 
 [dev-dependencies]
 chaski-server = { path = "../chaski-server" }

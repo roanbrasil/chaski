@@ -1,18 +1,22 @@
 //! `chaski` CLI for running, inspecting, and operating a Chaski broker.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use anyhow::Context;
 use bytes::Bytes;
-use chaski_client::ChaskiClient;
+use chaski_client::{ChaskiClient, ClientError, ConnectOptions};
 use chaski_proto::v1::StartPosition;
 use chaski_schema::{
     AvroSchemaFormat, JsonSchemaFormat, ProtobufSchemaFormat, SchemaFormat, SchemaType,
 };
 use chaski_server::{ServerConfig, prepare_split_storage, run_version};
 use clap::{Parser, Subcommand};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Certificate, RequestBuilder, StatusCode};
 use tokio_stream::StreamExt;
+use tonic::Code;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -45,6 +49,15 @@ struct Cli {
         global = true
     )]
     namespace: String,
+
+    /// File with the API key or token for the broker. `CHASKI_TOKEN` can have the value itself.
+    #[arg(long, env = "CHASKI_TOKEN_FILE", global = true)]
+    token_file: Option<PathBuf>,
+
+    /// File with the certificate authorities (PEM) to trust for `https` addresses, instead of those
+    /// of the system.
+    #[arg(long, env = "CHASKI_CA_FILE", global = true)]
+    ca_file: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -480,10 +493,132 @@ enum ConsumerAction {
     },
 }
 
+/// The HTTP address of the broker, with the credential for every request.
+struct Http {
+    base: String,
+    client: reqwest::Client,
+}
+
+impl Http {
+    fn new(endpoint: &str, options: &ConnectOptions) -> anyhow::Result<Self> {
+        let mut headers = HeaderMap::new();
+        if let Some(token) = &options.token {
+            let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+                .context("the token has characters that a header cannot carry")?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+        let mut client = reqwest::Client::builder().default_headers(headers);
+        if let Some(pem) = &options.ca_certificates {
+            client = client.tls_certs_only(Certificate::from_pem_bundle(pem)?);
+        }
+        Ok(Self {
+            base: endpoint.trim_end_matches('/').to_owned(),
+            client: client.build()?,
+        })
+    }
+
+    fn get(&self, path: impl AsRef<str>) -> RequestBuilder {
+        self.client.get(self.url(path))
+    }
+
+    fn post(&self, path: impl AsRef<str>) -> RequestBuilder {
+        self.client.post(self.url(path))
+    }
+
+    fn delete(&self, path: impl AsRef<str>) -> RequestBuilder {
+        self.client.delete(self.url(path))
+    }
+
+    fn url(&self, path: impl AsRef<str>) -> String {
+        format!("{}{}", self.base, path.as_ref())
+    }
+}
+
+const NO_ACCESS: &str = "the broker asks for a valid credential: \
+    set CHASKI_TOKEN_FILE (or --token-file) to a file with it, or CHASKI_TOKEN to its value";
+
+const NO_RIGHT: &str = "the credential is not valid, or it does not allow this command";
+
+/// Sends `request`. An answer with an error status becomes an error, so that scripts notice it.
+async fn accepted(request: RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    let response = request.send().await?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let error = anyhow::anyhow!("the broker answered {status}: {}", body.trim());
+    Err(match status {
+        StatusCode::UNAUTHORIZED => error.context(NO_ACCESS),
+        StatusCode::FORBIDDEN => error.context(NO_RIGHT),
+        _ => error,
+    })
+}
+
+async fn answer(request: RequestBuilder) -> anyhow::Result<serde_json::Value> {
+    Ok(accepted(request).await?.json().await?)
+}
+
+/// Reads the credential from `file` or `CHASKI_TOKEN`. It is not an argument, because other users
+/// of the machine can see arguments.
+fn read_token(file: Option<&Path>) -> anyhow::Result<Option<String>> {
+    let token = match (file, std::env::var("CHASKI_TOKEN")) {
+        (Some(_), Ok(_)) => anyhow::bail!("set CHASKI_TOKEN or a token file, not both"),
+        (Some(path), Err(_)) => std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read the token file {}", path.display()))?,
+        (None, Ok(token)) => token,
+        (None, Err(std::env::VarError::NotPresent)) => return Ok(None),
+        (None, Err(_)) => anyhow::bail!("CHASKI_TOKEN is not valid text"),
+    };
+    let token = token.trim();
+    anyhow::ensure!(!token.is_empty(), "the token is empty");
+    Ok(Some(token.to_owned()))
+}
+
+fn read_authorities(file: &Path) -> anyhow::Result<Vec<u8>> {
+    let pem = std::fs::read(file)
+        .with_context(|| format!("cannot read the certificate file {}", file.display()))?;
+    let found = Certificate::from_pem_bundle(&pem).is_ok_and(|found| !found.is_empty());
+    anyhow::ensure!(found, "{} has no PEM certificate", file.display());
+    Ok(pem)
+}
+
+/// Connects over gRPC. The certificate authorities can be meant for the HTTP address only.
+async fn connect(endpoint: &str, options: &ConnectOptions) -> anyhow::Result<ChaskiClient> {
+    let mut options = options.clone();
+    if !endpoint.starts_with("https:") {
+        options.ca_certificates = None;
+    }
+    Ok(ChaskiClient::connect_with(endpoint, options).await?)
+}
+
 #[tokio::main]
-#[allow(clippy::too_many_lines)]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    run(Cli::parse()).await.map_err(|err| {
+        let code = match err.downcast_ref::<ClientError>() {
+            Some(ClientError::Rpc { code, .. }) => *code,
+            _ => return err,
+        };
+        match code {
+            Code::Unauthenticated => err.context(NO_ACCESS),
+            Code::PermissionDenied => err.context(NO_RIGHT),
+            _ => err,
+        }
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    // The server does not use the credential of the client commands.
+    let options = match cli.command {
+        Commands::Server { .. } => ConnectOptions::default(),
+        _ => ConnectOptions {
+            token: read_token(cli.token_file.as_deref())?,
+            ca_certificates: cli.ca_file.as_deref().map(read_authorities).transpose()?,
+        },
+    };
+    let http = Http::new(&cli.http_endpoint, &options)?;
 
     match cli.command {
         Commands::Server {
@@ -517,7 +652,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Streams { action } => {
-            let mut client = ChaskiClient::connect(&cli.endpoint).await?;
+            let mut client = connect(&cli.endpoint, &options).await?;
             match action {
                 StreamAction::Create {
                     name,
@@ -592,7 +727,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Consumers { action } => {
-            let mut client = ChaskiClient::connect(&cli.endpoint).await?;
+            let mut client = connect(&cli.endpoint, &options).await?;
             match action {
                 ConsumerAction::List { stream } => {
                     let groups = client.list_consumer_groups(&cli.namespace, &stream).await?;
@@ -627,7 +762,7 @@ async fn main() -> anyhow::Result<()> {
             stream,
             from_beginning,
         } => {
-            let mut client = ChaskiClient::connect(&cli.endpoint).await?;
+            let mut client = connect(&cli.endpoint, &options).await?;
             let pos = if from_beginning {
                 StartPosition::Earliest
             } else {
@@ -647,23 +782,13 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Schema { action } => {
-            handle_schema_action(&cli.http_endpoint, action).await?;
+            handle_schema_action(&http, action).await?;
         }
 
         Commands::Audit { action } => match action {
             AuditAction::Verify => {
-                let base = cli.http_endpoint.trim_end_matches('/');
-                let client = reqwest::Client::new();
-                let resp = client
-                    .get(format!("{base}/admin/v1/auth/audit/verify"))
-                    .send()
-                    .await?;
-                let status = resp.status();
-                let body: serde_json::Value = resp.json().await?;
+                let body = answer(http.get("/admin/v1/auth/audit/verify")).await?;
                 println!("{}", serde_json::to_string_pretty(&body)?);
-                if !status.is_success() {
-                    anyhow::bail!("audit verification failed with HTTP {status}");
-                }
             }
         },
 
@@ -672,18 +797,12 @@ async fn main() -> anyhow::Result<()> {
                 baseline_stream,
                 candidate_stream,
             } => {
-                let base = cli.http_endpoint.trim_end_matches('/');
-                let client = reqwest::Client::new();
-                let resp: serde_json::Value = client
-                    .post(format!("{base}/admin/v1/replay/diff"))
-                    .json(&serde_json::json!({
+                let resp: serde_json::Value =
+                    answer(http.post("/admin/v1/replay/diff").json(&serde_json::json!({
                         "namespace": cli.namespace,
                         "baseline_stream": baseline_stream,
                         "candidate_stream": candidate_stream,
-                    }))
-                    .send()
-                    .await?
-                    .json()
+                    })))
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
@@ -691,24 +810,17 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Dlq { action } => match action {
             DlqAction::Redrive { stream, group } => {
-                let base = cli.http_endpoint.trim_end_matches('/');
-                let client = reqwest::Client::new();
-                let resp: serde_json::Value = client
-                    .post(format!(
-                        "{base}/admin/v1/dlq/{}/{stream}/redrive",
-                        cli.namespace
-                    ))
-                    .json(&serde_json::json!({ "group": group }))
-                    .send()
-                    .await?
-                    .json()
-                    .await?;
+                let resp: serde_json::Value = answer(
+                    http.post(format!("/admin/v1/dlq/{}/{stream}/redrive", cli.namespace))
+                        .json(&serde_json::json!({ "group": group })),
+                )
+                .await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             }
         },
 
         Commands::Schedule { action } => {
-            handle_schedule_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_schedule_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Query {
@@ -718,11 +830,9 @@ async fn main() -> anyhow::Result<()> {
             group_by,
             limit,
         } => {
-            let base = cli.http_endpoint.trim_end_matches('/');
-            let client = reqwest::Client::new();
-            let resp: serde_json::Value = client
-                .post(format!(
-                    "{base}/v1/namespaces/{}/streams/{stream}/query",
+            let resp: serde_json::Value = answer(
+                http.post(format!(
+                    "/v1/namespaces/{}/streams/{stream}/query",
                     cli.namespace
                 ))
                 .json(&serde_json::json!({
@@ -730,36 +840,34 @@ async fn main() -> anyhow::Result<()> {
                     "sender": sender,
                     "group_by": group_by,
                     "limit": limit,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?;
+                })),
+            )
+            .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
 
         Commands::Window { action } => {
-            handle_window_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_window_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Gather { action } => {
-            handle_gather_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_gather_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Reflection { action } => {
-            handle_reflection_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_reflection_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Eval { action } => {
-            handle_eval_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_eval_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Webhook { action } => {
-            handle_webhook_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_webhook_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::Snapshot { action } => {
-            handle_snapshot_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_snapshot_action(&http, &cli.namespace, action).await?;
         }
 
         Commands::ClusterSnapshot { action } => {
@@ -797,7 +905,7 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::Canary { action } => {
-            handle_canary_action(&cli.http_endpoint, &cli.namespace, action).await?;
+            handle_canary_action(&http, &cli.namespace, action).await?;
         }
     }
 
@@ -805,21 +913,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn handle_webhook_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: WebhookAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
-        WebhookAction::List => {
-            client
-                .get(format!("{base}/admin/v1/webhooks"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        WebhookAction::List => answer(http.get("/admin/v1/webhooks")).await?,
         WebhookAction::Create {
             source_stream,
             target_url,
@@ -827,28 +926,18 @@ async fn handle_webhook_action(
             secret,
             max_retries,
         } => {
-            client
-                .post(format!("{base}/admin/v1/webhooks"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "source_stream": source_stream,
-                    "target_url": target_url,
-                    "event_type_filter": event_type,
-                    "signing_secret": secret,
-                    "max_retries": max_retries,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post("/admin/v1/webhooks").json(&serde_json::json!({
+                "namespace": namespace,
+                "source_stream": source_stream,
+                "target_url": target_url,
+                "event_type_filter": event_type,
+                "signing_secret": secret,
+                "max_retries": max_retries,
+            })))
+            .await?
         }
         WebhookAction::Delete { id } => {
-            client
-                .delete(format!("{base}/admin/v1/webhooks/{id}"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.delete(format!("/admin/v1/webhooks/{id}"))).await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -856,23 +945,17 @@ async fn handle_webhook_action(
 }
 
 async fn handle_snapshot_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: SnapshotAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     match action {
         SnapshotAction::Export { stream, out } => {
-            let ndjson = client
-                .get(format!(
-                    "{base}/admin/v1/streams/{namespace}/{stream}/snapshot"
-                ))
-                .send()
-                .await?
-                .error_for_status()?
-                .text()
-                .await?;
+            let ndjson =
+                accepted(http.get(format!("/admin/v1/streams/{namespace}/{stream}/snapshot")))
+                    .await?
+                    .text()
+                    .await?;
             if let Some(path) = out {
                 std::fs::write(&path, &ndjson)?;
                 println!(
@@ -886,64 +969,44 @@ async fn handle_snapshot_action(
         }
         SnapshotAction::Restore { stream, file } => {
             let ndjson = std::fs::read_to_string(&file)?;
-            let resp: serde_json::Value = client
-                .post(format!(
-                    "{base}/admin/v1/streams/{namespace}/{stream}/restore"
-                ))
-                .header("content-type", "application/x-ndjson")
-                .body(ndjson)
-                .send()
-                .await?
-                .json()
-                .await?;
+            let resp: serde_json::Value = answer(
+                http.post(format!("/admin/v1/streams/{namespace}/{stream}/restore"))
+                    .header("content-type", "application/x-ndjson")
+                    .body(ndjson),
+            )
+            .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+            let failed = resp["failed"].as_u64().unwrap_or(0);
+            anyhow::ensure!(failed == 0, "{failed} events were not restored");
         }
     }
     Ok(())
 }
 
 async fn handle_canary_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: CanaryAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
-        CanaryAction::List => {
-            client
-                .get(format!("{base}/admin/v1/agents/canary"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        CanaryAction::List => answer(http.get("/admin/v1/agents/canary")).await?,
         CanaryAction::Set {
             capability,
             weights,
         } => {
             let parsed: serde_json::Value = serde_json::from_str(&weights)?;
-            client
-                .post(format!("{base}/admin/v1/agents/canary"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "capability": capability,
-                    "version_weights": parsed,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(
+                http.post("/admin/v1/agents/canary")
+                    .json(&serde_json::json!({
+                        "namespace": namespace,
+                        "capability": capability,
+                        "version_weights": parsed,
+                    })),
+            )
+            .await?
         }
         CanaryAction::Delete { capability } => {
-            client
-                .delete(format!(
-                    "{base}/admin/v1/agents/canary/{namespace}/{capability}"
-                ))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.delete(format!("/admin/v1/agents/canary/{namespace}/{capability}"))).await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -951,21 +1014,12 @@ async fn handle_canary_action(
 }
 
 async fn handle_window_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: WindowAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
-        WindowAction::List => {
-            client
-                .get(format!("{base}/admin/v1/windows"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        WindowAction::List => answer(http.get("/admin/v1/windows")).await?,
         WindowAction::Create {
             source_stream,
             target_stream,
@@ -974,29 +1028,19 @@ async fn handle_window_action(
             debounce_ms,
             event_type,
         } => {
-            client
-                .post(format!("{base}/admin/v1/windows"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "source_stream": source_stream,
-                    "target_stream": target_stream,
-                    "max_events": max_events,
-                    "max_wait_ms": max_wait_ms,
-                    "debounce_ms": debounce_ms,
-                    "event_type_filter": event_type,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post("/admin/v1/windows").json(&serde_json::json!({
+                "namespace": namespace,
+                "source_stream": source_stream,
+                "target_stream": target_stream,
+                "max_events": max_events,
+                "max_wait_ms": max_wait_ms,
+                "debounce_ms": debounce_ms,
+                "event_type_filter": event_type,
+            })))
+            .await?
         }
         WindowAction::Delete { id } => {
-            client
-                .delete(format!("{base}/admin/v1/windows/{id}"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.delete(format!("/admin/v1/windows/{id}"))).await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -1004,21 +1048,12 @@ async fn handle_window_action(
 }
 
 async fn handle_gather_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: GatherAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
-        GatherAction::List => {
-            client
-                .get(format!("{base}/admin/v1/gathers"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        GatherAction::List => answer(http.get("/admin/v1/gathers")).await?,
         GatherAction::Create {
             target_stream,
             contributors,
@@ -1029,77 +1064,50 @@ async fn handle_gather_action(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect();
-            client
-                .post(format!("{base}/admin/v1/gathers"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "target_stream": target_stream,
-                    "expected_contributors": expected,
-                    "timeout_ms": timeout_ms,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post("/admin/v1/gathers").json(&serde_json::json!({
+                "namespace": namespace,
+                "target_stream": target_stream,
+                "expected_contributors": expected,
+                "timeout_ms": timeout_ms,
+            })))
+            .await?
         }
-        GatherAction::Get { id } => {
-            client
-                .get(format!("{base}/admin/v1/gathers/{id}"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        GatherAction::Get { id } => answer(http.get(format!("/admin/v1/gathers/{id}"))).await?,
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
 async fn handle_reflection_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: ReflectionAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
-        ReflectionAction::List => {
-            client
-                .get(format!("{base}/admin/v1/reflection/policies"))
-                .send()
-                .await?
-                .json()
-                .await?
-        }
+        ReflectionAction::List => answer(http.get("/admin/v1/reflection/policies")).await?,
         ReflectionAction::Create {
             source_stream,
             repair_stream,
             max_repair_attempts,
             dlq_stream,
         } => {
-            client
-                .post(format!("{base}/admin/v1/reflection/policies"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "source_stream": source_stream,
-                    "repair_stream": repair_stream,
-                    "max_repair_attempts": max_repair_attempts,
-                    "dlq_stream": dlq_stream.unwrap_or_default(),
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(
+                http.post("/admin/v1/reflection/policies")
+                    .json(&serde_json::json!({
+                        "namespace": namespace,
+                        "source_stream": source_stream,
+                        "repair_stream": repair_stream,
+                        "max_repair_attempts": max_repair_attempts,
+                        "dlq_stream": dlq_stream.unwrap_or_default(),
+                    })),
+            )
+            .await?
         }
         ReflectionAction::Delete { source_stream } => {
-            client
-                .delete(format!(
-                    "{base}/admin/v1/reflection/policies/{namespace}/{source_stream}"
-                ))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.delete(format!(
+                "/admin/v1/reflection/policies/{namespace}/{source_stream}"
+            )))
+            .await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
@@ -1107,12 +1115,10 @@ async fn handle_reflection_action(
 }
 
 async fn handle_eval_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: EvalAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     match action {
         EvalAction::Compare {
             baseline,
@@ -1122,9 +1128,8 @@ async fn handle_eval_action(
             ignore_fields,
             min_pass_rate,
         } => {
-            let body: serde_json::Value = client
-                .post(format!("{base}/admin/v1/evals/compare"))
-                .json(&serde_json::json!({
+            let body: serde_json::Value = answer(http.post("/admin/v1/evals/compare").json(
+                &serde_json::json!({
                     "namespace": namespace,
                     "name": name,
                     "baseline_stream": baseline,
@@ -1132,25 +1137,19 @@ async fn handle_eval_action(
                     "event_type": event_type,
                     "ignore_fields": ignore_fields,
                     "min_pass_rate": min_pass_rate,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?;
+                }),
+            ))
+            .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             if body.get("gate_passed").and_then(serde_json::Value::as_bool) != Some(true) {
                 anyhow::bail!("evaluation CI gate failed (gate_passed != true)");
             }
         }
         EvalAction::History { limit } => {
-            let body: serde_json::Value = client
-                .get(format!(
-                    "{base}/admin/v1/evals/history?namespace={namespace}&limit={limit}"
-                ))
-                .send()
-                .await?
-                .json()
-                .await?;
+            let body: serde_json::Value = answer(http.get(format!(
+                "/admin/v1/evals/history?namespace={namespace}&limit={limit}"
+            )))
+            .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
     }
@@ -1158,20 +1157,13 @@ async fn handle_eval_action(
 }
 
 async fn handle_schedule_action(
-    http_endpoint: &str,
+    http: &Http,
     namespace: &str,
     action: ScheduleAction,
 ) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
-    let client = reqwest::Client::new();
     let body: serde_json::Value = match action {
         ScheduleAction::List => {
-            client
-                .get(format!("{base}/admin/v1/schedules?namespace={namespace}"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.get(format!("/admin/v1/schedules?namespace={namespace}"))).await?
         }
         ScheduleAction::Create {
             stream,
@@ -1182,61 +1174,35 @@ async fn handle_schedule_action(
             max_runs,
         } => {
             let parsed: serde_json::Value = serde_json::from_str(&payload)?;
-            client
-                .post(format!("{base}/admin/v1/schedules"))
-                .json(&serde_json::json!({
-                    "namespace": namespace,
-                    "stream": stream,
-                    "event_type": event_type,
-                    "cron": cron,
-                    "interval_ms": interval_ms,
-                    "payload": parsed,
-                    "max_runs": max_runs,
-                }))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post("/admin/v1/schedules").json(&serde_json::json!({
+                "namespace": namespace,
+                "stream": stream,
+                "event_type": event_type,
+                "cron": cron,
+                "interval_ms": interval_ms,
+                "payload": parsed,
+                "max_runs": max_runs,
+            })))
+            .await?
         }
         ScheduleAction::Pause { id } => {
-            client
-                .post(format!("{base}/admin/v1/schedules/{id}/pause"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post(format!("/admin/v1/schedules/{id}/pause"))).await?
         }
         ScheduleAction::Resume { id } => {
-            client
-                .post(format!("{base}/admin/v1/schedules/{id}/resume"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post(format!("/admin/v1/schedules/{id}/resume"))).await?
         }
         ScheduleAction::Trigger { id } => {
-            client
-                .post(format!("{base}/admin/v1/schedules/{id}/trigger"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.post(format!("/admin/v1/schedules/{id}/trigger"))).await?
         }
         ScheduleAction::Delete { id } => {
-            client
-                .delete(format!("{base}/admin/v1/schedules/{id}"))
-                .send()
-                .await?
-                .json()
-                .await?
+            answer(http.delete(format!("/admin/v1/schedules/{id}"))).await?
         }
     };
     println!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
-async fn handle_schema_action(http_endpoint: &str, action: SchemaAction) -> anyhow::Result<()> {
-    let base = http_endpoint.trim_end_matches('/');
+async fn handle_schema_action(http: &Http, action: SchemaAction) -> anyhow::Result<()> {
     match action {
         SchemaAction::Register {
             subject,
@@ -1245,36 +1211,23 @@ async fn handle_schema_action(http_endpoint: &str, action: SchemaAction) -> anyh
             owner,
         } => {
             let raw = std::fs::read_to_string(&file)?;
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(format!("{base}/subjects/{subject}/versions"))
-                .json(&serde_json::json!({
+            let body = answer(http.post(format!("/subjects/{subject}/versions")).json(
+                &serde_json::json!({
                     "schema": raw,
                     "schemaType": schema_type.to_uppercase(),
                     "metadata": { "owner": owner }
-                }))
-                .send()
-                .await?;
-            let status = resp.status();
-            let body: serde_json::Value = resp.json().await?;
-            if !status.is_success() {
-                anyhow::bail!("register failed ({status}): {body}");
-            }
+                }),
+            ))
+            .await?;
             println!("Registered subject='{subject}' id={}", body["id"]);
         }
         SchemaAction::List => {
-            let body: serde_json::Value = reqwest::get(format!("{base}/subjects"))
-                .await?
-                .json()
-                .await?;
+            let body: serde_json::Value = answer(http.get("/subjects")).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         SchemaAction::Get { subject, version } => {
             let body: serde_json::Value =
-                reqwest::get(format!("{base}/subjects/{subject}/versions/{version}"))
-                    .await?
-                    .json()
-                    .await?;
+                answer(http.get(format!("/subjects/{subject}/versions/{version}"))).await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
         SchemaAction::CheckCompat {
@@ -1283,18 +1236,14 @@ async fn handle_schema_action(http_endpoint: &str, action: SchemaAction) -> anyh
             schema_type,
         } => {
             let raw = std::fs::read_to_string(&file)?;
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(format!(
-                    "{base}/compatibility/subjects/{subject}/versions/latest"
-                ))
-                .json(&serde_json::json!({
-                    "schema": raw,
-                    "schemaType": schema_type.to_uppercase()
-                }))
-                .send()
-                .await?;
-            let body: serde_json::Value = resp.json().await?;
+            let body = answer(
+                http.post(format!("/compatibility/subjects/{subject}/versions/latest"))
+                    .json(&serde_json::json!({
+                        "schema": raw,
+                        "schemaType": schema_type.to_uppercase()
+                    })),
+            )
+            .await?;
             println!("{}", serde_json::to_string_pretty(&body)?);
             if body["is_compatible"] != serde_json::Value::Bool(true) {
                 anyhow::bail!("schema is NOT compatible with subject '{subject}'");
