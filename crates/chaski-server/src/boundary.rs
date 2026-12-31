@@ -23,6 +23,7 @@ use subtle::ConstantTimeEq;
 use tonic::Status;
 use tracing::Instrument as _;
 
+use crate::client_addresses::ClientAddresses;
 use crate::stream_access::{Access, Permit};
 
 /// Certificate subject forwarded by a TLS-terminating proxy.
@@ -38,6 +39,7 @@ pub(crate) struct Boundary {
     security: Arc<SecurityManager>,
     ai: Option<Arc<AiGateway>>,
     proxy_secret: Option<[u8; 32]>,
+    pub(crate) addresses: Arc<ClientAddresses>,
 }
 
 impl std::fmt::Debug for Boundary {
@@ -242,6 +244,7 @@ impl Boundary {
         access: Option<Arc<Access>>,
         security: Arc<SecurityManager>,
         ai: Option<Arc<AiGateway>>,
+        addresses: Arc<ClientAddresses>,
     ) -> anyhow::Result<Arc<Self>> {
         let proxy_secret = match std::env::var("CHASKI_MTLS_PROXY_SECRET") {
             Err(std::env::VarError::NotPresent) => None,
@@ -253,6 +256,7 @@ impl Boundary {
             security,
             ai,
             proxy_secret,
+            addresses,
         }))
     }
 
@@ -533,6 +537,9 @@ pub(crate) async fn enforce(
     }
     request.extensions_mut().insert(caller);
     let mut response = next.run(request).await;
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        boundary.addresses.name_http(response.headers_mut());
+    }
     if enforcing {
         response
             .headers_mut()

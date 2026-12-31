@@ -8,6 +8,7 @@ pub mod ai_http;
 pub mod auth_http;
 mod boundary;
 pub mod budget_http;
+mod client_addresses;
 pub mod cluster_http;
 pub mod commerce_http;
 pub mod config;
@@ -89,6 +90,7 @@ use tokio::net::TcpListener;
 use tonic::transport::Server as TonicServer;
 use tracing::{info, warn};
 
+pub use client_addresses::{ClientAddresses, LEADER_HEADER};
 pub use cluster_http::{ClusterConfig, HttpRaftTransport};
 pub use config::{ServerConfig, Version};
 use grpc::{GrpcAdminService, GrpcBrokerService};
@@ -120,6 +122,8 @@ pub struct RunningServer {
     pub raft_node: Arc<RaftNode>,
     /// HTTP Raft peer transport when running in multi-node cluster mode.
     pub raft_transport: Option<Arc<HttpRaftTransport>>,
+    /// Addresses for clients, which a follower names when it refuses a call.
+    pub client_addresses: Arc<ClientAddresses>,
     /// Durable recurring event scheduler & workflow timers (`_sys.timers`).
     pub scheduler: Arc<EventScheduler>,
     /// Long-term vector memory store for AI agents (`_sys.memory`).
@@ -538,8 +542,13 @@ where
         Arc::clone(&security),
         durable("ingest.sources"),
     )?;
-    let boundary =
-        boundary::Boundary::new(access, Arc::clone(&security), Some(Arc::clone(&ai_gateway)))?;
+    let client_addresses = Arc::new(ClientAddresses::from_env(Arc::clone(&broker))?);
+    let boundary = boundary::Boundary::new(
+        access,
+        Arc::clone(&security),
+        Some(Arc::clone(&ai_gateway)),
+        Arc::clone(&client_addresses),
+    )?;
     let connectors = Arc::new(
         connect_http::ConnectorEngine::new(
             Arc::clone(&broker),
@@ -786,6 +795,7 @@ where
         security,
         raft_node,
         raft_transport,
+        client_addresses,
         scheduler,
         memory_store,
         pipes,
@@ -964,7 +974,14 @@ async fn serve_grpc(
         security,
         Arc::clone(&boundary),
     );
+    let addresses = Arc::clone(&boundary.addresses);
     TonicServer::builder()
+        .layer(tower::util::MapResponseLayer::new(
+            move |mut answer: axum::http::Response<tonic::body::Body>| {
+                addresses.name_grpc(answer.headers_mut());
+                answer
+            },
+        ))
         .add_service(BrokerServiceServer::new(grpc))
         .add_service(AdminServiceServer::new(GrpcAdminService::new(
             broker_for_task,
@@ -1068,7 +1085,8 @@ where
     )?);
     security_profile::check_exposure(&config, security.is_enforcing())?;
     security.require_audit(security_profile::audit_required()?);
-    let boundary = boundary::Boundary::new(access, Arc::clone(&security), None)?;
+    let addresses = Arc::new(ClientAddresses::from_env(Arc::clone(&broker))?);
+    let boundary = boundary::Boundary::new(access, Arc::clone(&security), None, addresses)?;
     let mut router = http::lightweight(broker.clone(), schemas.clone(), Arc::clone(&security))
         .merge(schema_http::build_schema_router(
             schema_replication::SchemaWriter::new(

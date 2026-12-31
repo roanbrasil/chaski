@@ -56,6 +56,7 @@ Save the token to a file that the Prometheus user can read, set `CHASKI_METRICS_
 | `CHASKI_RAFT_SHARED_SECRET` | Required by the experimental cluster outside an open loopback setup |
 | `CHASKI_CLUSTER_NODE_ID`, `CHASKI_CLUSTER_PEERS` | This node's number and the peers of the experimental cluster, as `2=http://host:port,3=http://host:port` |
 | `CHASKI_CLUSTER_QUORUM` | `true` replicates the record log across those peers. Required with `CHASKI_CLUSTER_PEERS`; the broker refuses to start without it |
+| `CHASKI_CLUSTER_CLIENT_HTTP`, `CHASKI_CLUSTER_CLIENT_GRPC` | Addresses at which clients reach the members of a quorum cluster, this one included, as `1=https://host:port,2=https://host:port`. Give every member the same lists. See [the leader's address](enterprise-readiness.md#find-the-leader). Default empty |
 
 ## 1. AuthN, RBAC/ACL & Tamper-Evident Audit
 - API keys (`chk_ak_*`), HS256 JWT, and client certificate subjects vouched for by a trusted proxy, with broker-stamped verified sender headers.
