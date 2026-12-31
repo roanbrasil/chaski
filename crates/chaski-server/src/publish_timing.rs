@@ -67,7 +67,6 @@ impl Drop for Timer<'_> {
 pub(super) static HANDLER: Stage = Stage::new();
 pub(super) static VALIDATION: Stage = Stage::new();
 pub(super) static BROKER: Stage = Stage::new();
-pub(super) static EXTENSIONS: Stage = Stage::new();
 
 pub(super) fn render(out: &mut String) {
     out.push_str("# TYPE chaski_http_publish_duration_microseconds histogram\n");
@@ -75,7 +74,6 @@ pub(super) fn render(out: &mut String) {
         ("handler", &HANDLER),
         ("validation", &VALIDATION),
         ("broker", &BROKER),
-        ("extensions", &EXTENSIONS),
     ] {
         stage.render(label, out);
     }

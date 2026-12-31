@@ -440,6 +440,30 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
         assert!((200..300).contains(&done.0), "{path}: {}", done.1);
     }
 
+    // A window has the first of two events.
+    let windows = "/admin/v1/windows";
+    let raw = "/v1/namespaces/default/streams/raw/events";
+    let first = json!({ "id": "one", "type": "t", "partition_key": "k", "payload": 1 });
+    for (path, body) in [
+        (
+            "/admin/v1/streams",
+            json!({ "name": "raw", "schemaless": true }),
+        ),
+        (
+            windows,
+            json!({ "id": "pairs", "source_stream": "raw", "target_stream": "pairs",
+                "max_items": 2, "window_ms": hour }),
+        ),
+        (raw, first),
+    ] {
+        let done = change(&http, &servers, None, Method::POST, path, &body).await;
+        assert!((200..300).contains(&done.0), "{path}: {}", done.1);
+    }
+    agree(&http, &servers, windows, |body| {
+        body["windows"][0]["pending_items"] == 1
+    })
+    .await;
+
     // One call of an agent is paid, another one is in flight.
     let budgets = "/admin/v1/budgets";
     let reserve = "/admin/v1/budgets/team/reserve";
@@ -538,6 +562,14 @@ async fn registrations_and_budgets_survive_the_loss_of_the_leader() {
     // A result that cannot be stored at once is tried again.
     agree(&http, &servers, "/admin/v1/gathers/both", |body| {
         body["emitted_sequence"] == 1
+    })
+    .await;
+    let second = json!({ "id": "two", "type": "t", "partition_key": "k", "payload": 2 });
+    let done = change(&http, &servers, None, Method::POST, raw, &second).await;
+    assert!((200..300).contains(&done.0), "{}", done.1);
+    agree(&http, &servers, windows, |body| {
+        let window = &body["windows"][0];
+        window["flushed_batches_count"] == 1 && window["accepted_count"] == 2
     })
     .await;
     let more = json!({ "reservation_id": "more", "estimated_tokens": 21 });

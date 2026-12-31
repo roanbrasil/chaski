@@ -104,12 +104,16 @@ pub trait Worker: Send + Sync {
         CHUNK
     }
 
-    /// Works on events of a partition in order. After a crash it is called again with the same
-    /// events.
+    /// Works on events of a partition in order, each with its sequence. After a crash it is called
+    /// again with the same events.
     ///
     /// # Errors
     /// Returns the index of the first event that failed, and why. All before it are done.
-    async fn work(&self, events: Vec<CloudEventEnvelope>) -> Result<(), (usize, Failure)>;
+    async fn work(
+        &self,
+        partition: u32,
+        events: Vec<(u64, CloudEventEnvelope)>,
+    ) -> Result<(), (usize, Failure)>;
 
     /// Whether the worker holds results in memory until `store`. A pass then reads one batch.
     fn holds(&self) -> bool {
@@ -398,7 +402,7 @@ async fn work_through<W: Worker>(
             }
             match stored_record_to_envelope(record) {
                 Ok(event) => {
-                    events.push(event);
+                    events.push((record.sequence, event));
                     places.push(place);
                 }
                 Err(err) => unreadable.push((place, err)),
@@ -406,7 +410,7 @@ async fn work_through<W: Worker>(
         }
         let failed = match places.last() {
             None => None,
-            Some(last) => match worker.work(events).await {
+            Some(last) => match worker.work(partition, events).await {
                 Ok(()) => None,
                 Err((at, failure)) => Some((places.get(at).copied().unwrap_or(*last), failure)),
             },

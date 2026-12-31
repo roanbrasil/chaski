@@ -18,9 +18,9 @@ use chaski_auth::{
     extract_pii_fields_from_json_schema,
 };
 use chaski_core::{
-    Broker, BrokerError, BrokerResult, CoalescingWindowEngine, EventPage, REPAIR_ATTEMPT_HEADER,
-    ReflectionGuard, StreamQuery, SubscriptionOptions, format_positions, normalize_namespace,
-    parse_positions, query_stream,
+    Broker, BrokerError, BrokerResult, EventPage, REPAIR_ATTEMPT_HEADER, ReflectionGuard,
+    StreamQuery, SubscriptionOptions, format_positions, normalize_namespace, parse_positions,
+    query_stream,
 };
 use chaski_log::StreamConfig;
 use chaski_proto::v1::{CloudEventEnvelope, Delivery, StartPosition};
@@ -42,7 +42,6 @@ struct AppState {
 
 #[derive(Clone)]
 struct Extensions {
-    windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
 }
 
@@ -52,17 +51,13 @@ pub fn build_router(
     broker: Arc<Broker>,
     schema_registry: Arc<SchemaRegistry>,
     security: Arc<SecurityManager>,
-    windows: Arc<CoalescingWindowEngine>,
     reflection: Arc<ReflectionGuard>,
 ) -> Router {
     broker_router(AppState {
         broker,
         schema_registry,
         security,
-        extensions: Some(Extensions {
-            windows,
-            reflection,
-        }),
+        extensions: Some(Extensions { reflection }),
         started_at: Instant::now(),
     })
 }
@@ -596,14 +591,6 @@ async fn publish_event(
         }
         Err(e) => return Err(HttpError(e).into_response()),
     };
-    if !out.deduplicated
-        && let Some(ext) = &state.extensions
-    {
-        let _extensions = crate::publish_timing::EXTENSIONS.start();
-        let mut routed_env = env;
-        routed_env.id.clone_from(&out.message_id);
-        let _ = ext.windows.ingest_event(&ns, &stream, &routed_env).await;
-    }
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({

@@ -211,10 +211,10 @@ export function AgentPatternsV5View() {
                     {w.source_stream} → {w.target_stream}
                   </td>
                   <td className="mono">
-                    max={w.max_events}, debounce={w.debounce_ms}ms
+                    max={w.max_items}, debounce={w.debounce_ms}ms
                   </td>
                   <td className="mono">
-                    {w.flushed_batches} / {w.coalesced_events}
+                    {w.flushed_batches_count} / {w.accepted_count}
                   </td>
                   <td>
                     <button
