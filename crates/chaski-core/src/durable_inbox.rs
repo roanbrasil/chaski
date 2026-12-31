@@ -5,6 +5,9 @@ use std::path::Path;
 
 type Identity<'a> = (&'a str, &'a str, &'a str);
 const CLAIMS: TableDefinition<'_, Identity<'_>, (i64, i64)> = TableDefinition::new("claims");
+const CURSOR: TableDefinition<'_, u8, Identity<'_>> = TableDefinition::new("cleanup_cursor");
+const CLEANUP_BATCH: usize = 16;
+
 const COUNTS: TableDefinition<'_, &str, (u64, u64)> = TableDefinition::new("counts");
 
 /// Claims and counters commit together before acknowledgement.
@@ -48,8 +51,35 @@ impl DurableInbox {
             } else {
                 let ttl = i64::try_from(req.ttl_ms.max(1)).unwrap_or(i64::MAX);
                 let expiry = now.saturating_add(ttl.saturating_mul(1_000_000));
-                if unique % 4096 == 4095 {
-                    claims.retain(|_, (_, end)| end > now)?;
+                // Advance one global cursor across groups. At most one bounded
+                // scan per 8 new claims in a group, including the old 4096 boundary.
+                if unique % 8 == 7 {
+                    let mut cursor = tx.open_table(CURSOR)?;
+                    let previous = cursor.get(0)?;
+                    let start = previous
+                        .as_ref()
+                        .map_or(("", "", ""), redb::AccessGuard::value);
+                    let mut entries = claims.range(start..)?;
+                    let mut expired = Vec::new();
+                    for entry in entries.by_ref().take(CLEANUP_BATCH) {
+                        let (identity, value) = entry?;
+                        if value.value().1 <= now {
+                            let (g, s, e) = identity.value();
+                            expired.push((g.to_owned(), s.to_owned(), e.to_owned()));
+                        }
+                    }
+                    let next = entries.next().transpose()?;
+                    drop(entries);
+                    drop(previous);
+                    if let Some((identity, _)) = &next {
+                        cursor.insert(0, identity.value())?;
+                    } else {
+                        cursor.remove(0)?;
+                    }
+                    drop(next);
+                    for (g, s, e) in expired {
+                        claims.remove((g.as_str(), s.as_str(), e.as_str()))?;
+                    }
                 }
                 claims.insert(key, (now, expiry))?;
                 counts.insert(group, (unique.saturating_add(1), repeats))?;
@@ -73,9 +103,12 @@ impl DurableInbox {
         let tx = self.0.begin_read()?;
         let now = now_ns();
         let mut active_keys = 0;
-        for entry in tx.open_table(CLAIMS)?.iter()? {
+        for entry in tx.open_table(CLAIMS)?.range((group, "", "")..)? {
             let (key, value) = entry?;
-            if key.value().0 == group && value.value().1 > now {
+            if key.value().0 != group {
+                break;
+            }
+            if value.value().1 > now {
                 active_keys += 1;
             }
         }
@@ -119,5 +152,82 @@ fn claims_survive_restart() -> anyhow::Result<()> {
         ),
         (1, 1, 1)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "manual latency sample with synchronous disk commits"]
+fn inbox_latency() -> anyhow::Result<()> {
+    use std::time::Instant;
+    for unrelated in [0, 4096] {
+        let dir = tempfile::tempdir()?;
+        let db = DurableInbox::open(&dir.path().join("bench.redb"))?;
+        let tx = db.0.begin_write()?;
+        {
+            let mut claims = tx.open_table(CLAIMS)?;
+            for id in 0..unrelated {
+                let expiry = if id % 2 == 0 { 0 } else { i64::MAX };
+                claims.insert(("other", "s", id.to_string().as_str()), (0, expiry))?;
+            }
+            tx.open_table(COUNTS)?.insert("target", (4095, 0))?;
+        }
+        tx.commit()?;
+        let mut times = Vec::new();
+        for id in 0..101 {
+            let req = InboxClaimRequest {
+                source: "s".into(),
+                event_id: id.to_string(),
+                ttl_ms: 60_000,
+            };
+            let start = Instant::now();
+            db.claim("target", &req)?;
+            times.push(start.elapsed());
+        }
+        let boundary = times[0];
+        times.sort_unstable();
+        let start = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(db.stats("target")?.active_keys, 101);
+        }
+        println!(
+            "other={unrelated} boundary={boundary:?} p50={:?} p95={:?} p99={:?} stats={:?}",
+            times[50],
+            times[95],
+            times[99],
+            start.elapsed() / 100
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claims.redb");
+    let db = DurableInbox::open(&path)?;
+    let tx = db.0.begin_write()?;
+    {
+        let mut claims = tx.open_table(CLAIMS)?;
+        tx.open_table(COUNTS)?.insert("g", (31, 0))?;
+        for id in 0..=CLEANUP_BATCH {
+            let name = id.to_string();
+            let key = ("g", "s", name.as_str());
+            claims.insert(key, (0, 0))?;
+        }
+    }
+    tx.commit()?;
+    let req = InboxClaimRequest {
+        source: "s".into(),
+        event_id: "live".into(),
+        ttl_ms: 60_000,
+    };
+    db.claim("g", &req)?;
+    assert_eq!(db.stats("g")?.active_keys, 1);
+    assert_eq!(db.stats("ga")?.active_keys, 0);
+    assert_eq!(db.0.begin_read()?.open_table(CLAIMS)?.iter()?.count(), 2);
+    drop(db);
+    let reopened = DurableInbox::open(&path)?;
+    assert!(reopened.claim("g", &req)?.already_processed);
+    assert_eq!(reopened.stats("g")?.active_keys, 1);
     Ok(())
 }
