@@ -115,6 +115,8 @@ def check_startup_policy():
         broker.refuses("32", CHASKI_STREAM_ADMIN_TOKEN="short")
         broker.refuses("KEK", CHASKI_MASTER_KEK_B64="invalid")
         broker.refuses("CHASKI_RAFT_SHARED_SECRET", CHASKI_RAFT_SHARED_SECRET="short")
+        # Peers without a replicated log would look like a cluster and store events once.
+        broker.refuses("CHASKI_CLUSTER_QUORUM=true", CHASKI_CLUSTER_PEERS="2=http://127.0.0.1:9")
         same = secrets.token_hex(32)
         broker.refuses("must differ", CHASKI_RAFT_SHARED_SECRET=same,
                        CHASKI_STREAM_ADMIN_TOKEN=same)

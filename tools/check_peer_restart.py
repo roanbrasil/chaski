@@ -76,6 +76,8 @@ def probe(host, image):
                 # A node without peers would elect itself. Nobody answers at this address.
                 "-e",
                 "CHASKI_CLUSTER_PEERS=2=http://127.0.0.1:9",
+                "-e",
+                "CHASKI_CLUSTER_QUORUM=true",
                 image,
             )
             if len(sys.argv) == 4:
