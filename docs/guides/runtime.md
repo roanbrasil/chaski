@@ -195,6 +195,31 @@ a segment closes, its index stays in memory until the next start.
 Up to 0.10.5 the index of all retained data stayed in memory, about 6 to 8 GiB
 per TiB.
 
+## Limits for publications
+
+`CHASKI_MAX_INFLIGHT_PUBLISH` sets how many publications the broker works on at
+once. Further ones are refused with HTTP 429 or gRPC `RESOURCE_EXHAUSTED`. Send
+a refused event again with the same ID, with growing pauses and some jitter.
+The refusal says when to start: `retry_after_ms` in the HTTP body, the
+`Retry-After` header in whole seconds and `google.rpc.RetryInfo` in gRPC. It is
+the current wait for a segment writer, between 50 ms and 5 s.
+
+Two optional targets lower the limit under load, down to half of it. Only one
+can be set, and both need `CHASKI_MAX_INFLIGHT_PUBLISH`:
+
+| Option | Lowers the limit when |
+|---|---|
+| `CHASKI_PUBLISH_TARGET_MS` | publications take longer than this in total |
+| `CHASKI_QUEUE_TARGET_US` | they wait longer than this for a segment writer or for the metadata writer |
+
+**Prefer the fixed limit alone.** With a lower limit, publications wait for the
+limit instead of for the writer, and writers store fewer events per sync.
+Compare both on your disk with `tools/check_queue_admission.py` before you set a
+target.
+
+`chaski_writer_lane_wait_microseconds` and `chaski_writer_lane_waiting` show how
+long publications waited for each segment writer and how many wait now.
+
 ## Storage admission and recovery
 
 Both profiles use the same embedded segment writer. Inject CHASKI_STORAGE_LIMITS

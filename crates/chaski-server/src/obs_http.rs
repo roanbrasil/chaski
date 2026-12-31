@@ -97,6 +97,7 @@ async fn prometheus_metrics(State(state): State<ObsState>) -> Response {
     let mut out = String::with_capacity(2048);
 
     chaski_log::timing::render(&mut out);
+    state.broker.render_writer_lanes(&mut out);
     crate::publish_timing::render(&mut out);
     let audit = chaski_auth::audit::audit_timing();
     for (metric, value) in [

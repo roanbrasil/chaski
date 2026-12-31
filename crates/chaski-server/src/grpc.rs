@@ -24,6 +24,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
+use tonic_types::{ErrorDetails, StatusExt as _};
 
 /// gRPC implementation of `chaski.v1.BrokerService`.
 #[derive(Debug, Clone)]
@@ -56,6 +57,15 @@ impl GrpcBrokerService {
         let boundary = Arc::clone(&self.boundary);
         Box::pin(stream.map(move |item| item.map_err(|e| boundary.addresses.name_status(e))))
     }
+}
+
+/// Tells the client when to try again, with the standard `google.rpc.RetryInfo`.
+fn capacity_reached(broker: &Broker) -> Status {
+    Status::with_error_details(
+        tonic::Code::ResourceExhausted,
+        "publish capacity reached",
+        ErrorDetails::with_retry_info(Some(broker.retry_after())),
+    )
 }
 
 /// Applies the same admission controls as the HTTP publish route.
@@ -172,7 +182,7 @@ impl Group {
         if !self.events.is_empty() {
             // The group is one bounded piece of work, so it takes one place.
             let Ok(slot) = broker.admit_publish().await else {
-                return vec![Err(Status::resource_exhausted("publish capacity reached"))];
+                return vec![Err(capacity_reached(broker))];
             };
             let done = broker
                 .publish_batch_admitted(slot, &self.namespace, &self.stream, self.events)
@@ -210,7 +220,7 @@ async fn publish_one(
     let slot = broker
         .admit_publish()
         .await
-        .map_err(|_| Status::resource_exhausted("publish capacity reached"))?;
+        .map_err(|_| capacity_reached(broker))?;
     broker
         .publish_admitted(slot, &req.namespace, &req.stream, event)
         .await
