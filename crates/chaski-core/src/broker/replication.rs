@@ -14,15 +14,15 @@ use std::time::Duration;
 
 use chaski_log::snapshot::{StoreExport, StoreWriter};
 use chaski_log::{
-    AppendReceipt, ApplyHook, DedupKey, EmbeddedLogStore, FsyncPolicy, IdempotencyRecord, LogError,
-    LogRecord, LogResult, RaftCommand, RaftNode, StreamConfig, StreamId, StreamMetadata,
+    Append, AppendReceipt, ApplyHook, DedupKey, EmbeddedLogStore, FsyncPolicy, IdempotencyRecord,
+    LogError, LogRecord, LogResult, RaftCommand, RaftNode, StreamConfig, StreamId, StreamMetadata,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 use twox_hash::XxHash3_64;
 
-use super::Broker;
 use super::consumer::{CONSUMER_OP, ConsumerOp};
+use super::{Broker, PublishOutcome};
 use crate::cluster_snapshot::{META_FILE, control_file};
 use crate::error::{BrokerError, BrokerResult};
 
@@ -541,4 +541,67 @@ impl Broker {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Like [`Self::replicate`] for new events of one caller, in order. The list ends after an
+    /// error that concerns all remaining events.
+    pub(super) async fn replicate_all(
+        &self,
+        id: &StreamId,
+        meta: &StreamMetadata,
+        events: Vec<NewEvent>,
+    ) -> BrokerResult<Vec<BrokerResult<PublishOutcome>>> {
+        let Some(node) = self.raft() else {
+            return Err(LogError::Raft("not a cluster".to_owned()).into());
+        };
+        self.announce_stream(node, id, meta, node.current_term())
+            .await?;
+        let mut ids = Vec::with_capacity(events.len());
+        let mut appends = Vec::with_capacity(events.len());
+        for event in events {
+            let context = serde_json::to_string(&(&event.message_id, &event.payload_sha256))
+                .map_err(LogError::from)?;
+            ids.push(event.message_id.clone());
+            appends.push(Append {
+                partition: event.partition,
+                record: event.record,
+                context: Some(context),
+                dedup: DedupKey {
+                    key: event.message_id,
+                    digest: event.payload_sha256,
+                },
+            });
+        }
+        let done = node
+            .propose_appends(id, meta.config.fsync_policy, appends)
+            .await?;
+        Ok(ids
+            .into_iter()
+            .zip(done)
+            .map(|(message_id, result)| match result {
+                Ok((receipt, deduplicated)) => Ok(PublishOutcome {
+                    message_id,
+                    partition: receipt.partition,
+                    sequence: receipt.first_sequence,
+                    timestamp_ns: receipt.timestamp_ns,
+                    deduplicated,
+                }),
+                Err(LogError::IdempotencyConflict { expected, actual }) => {
+                    Err(BrokerError::IdempotencyConflict {
+                        message_id,
+                        expected_sha256: expected,
+                        actual_sha256: actual,
+                    })
+                }
+                Err(e) => Err(e.into()),
+            })
+            .collect())
+    }
+}
+
+/// An event without a receipt, ready for the log.
+pub(super) struct NewEvent {
+    pub(super) partition: u32,
+    pub(super) message_id: String,
+    pub(super) payload_sha256: String,
+    pub(super) record: LogRecord,
 }

@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use openraft::async_runtime::WatchReceiver;
-use openraft::errors::{ClientWriteError, ForwardReason, RaftError};
+use openraft::errors::{ClientWriteError, Fatal, ForwardReason};
+use openraft::raft::WriteOption;
 use openraft::{Raft, RaftMetrics, ServerState, SnapshotPolicy};
 use tokio::sync::OnceCell;
 
@@ -85,6 +87,47 @@ impl Drop for RaftNode {
 pub(super) fn membership(node_id: NodeId, peers: &[NodeId]) -> Membership {
     let members: BTreeSet<NodeId> = peers.iter().copied().chain([node_id]).collect();
     Membership::new_with_defaults(vec![members], [])
+}
+
+/// One event of [`RaftNode::propose_appends`].
+#[derive(Debug, Clone)]
+pub struct Append {
+    /// Partition that stores it.
+    pub partition: u32,
+    /// The event.
+    pub record: LogRecord,
+    /// Opaque text for the [`ApplyHook`].
+    pub context: Option<String>,
+    /// Recognizes a repetition.
+    pub dedup: DedupKey,
+}
+
+/// Index and term of a committed entry, and what applying it gave.
+type Written = (u64, u64, Option<Applied>);
+
+fn append_receipt((index, term, applied): Written) -> LogResult<(AppendReceipt, bool)> {
+    let (receipt, repeated) = match applied {
+        Some(Applied::Stored(receipt)) => (receipt, false),
+        Some(Applied::Repeated(receipt)) => (receipt, true),
+        Some(Applied::Conflict { expected, actual }) => {
+            return Err(LogError::IdempotencyConflict { expected, actual });
+        }
+        Some(Applied::Moved { expected, next }) => {
+            return Err(LogError::SequenceMoved { expected, next });
+        }
+        None => {
+            return Err(LogError::Raft(format!(
+                "entry {index} missing applied receipt"
+            )));
+        }
+    };
+    Ok((
+        AppendReceipt {
+            raft_term: term,
+            ..receipt
+        },
+        repeated,
+    ))
 }
 
 impl RaftNode {
@@ -562,30 +605,38 @@ impl RaftNode {
             .map(|(receipt, _)| receipt)
     }
 
+    /// Like [`RaftNode::propose_append_outcome`] for several batches of one caller, which share
+    /// their rounds. They get consecutive places in the log, in this order.
+    ///
+    /// Returns the result of each. An error that concerns all remaining ones ends the list early.
+    /// After [`LogError::NoQuorum`] they may still commit.
+    ///
+    /// # Errors
+    /// Same failures as [`RaftNode::propose_append`]. No batch enters the log then.
+    pub async fn propose_appends(
+        self: &Arc<Self>,
+        stream: &StreamId,
+        fsync: FsyncPolicy,
+        appends: Vec<Append>,
+    ) -> LogResult<Vec<LogResult<(AppendReceipt, bool)>>> {
+        let commands = appends.into_iter().map(|append| RaftCommand::AppendBatch {
+            stream: stream.clone(),
+            partition: append.partition,
+            fsync,
+            records: vec![ReplicatedRecord::from(&append.record)],
+            context: append.context,
+            dedup: Some(append.dedup),
+            first: None,
+        });
+        let done = Box::pin(self.propose_all(commands.collect())).await?;
+        Ok(done
+            .into_iter()
+            .map(|result| result.and_then(append_receipt))
+            .collect())
+    }
+
     async fn append_outcome(&self, command: RaftCommand) -> LogResult<(AppendReceipt, bool)> {
-        let (index, term, receipt) = Box::pin(self.propose(command)).await?;
-        let (receipt, repeated) = match receipt {
-            Some(Applied::Stored(receipt)) => (receipt, false),
-            Some(Applied::Repeated(receipt)) => (receipt, true),
-            Some(Applied::Conflict { expected, actual }) => {
-                return Err(LogError::IdempotencyConflict { expected, actual });
-            }
-            Some(Applied::Moved { expected, next }) => {
-                return Err(LogError::SequenceMoved { expected, next });
-            }
-            None => {
-                return Err(LogError::Raft(format!(
-                    "entry {index} missing applied receipt"
-                )));
-            }
-        };
-        Ok((
-            AppendReceipt {
-                raft_term: term,
-                ..receipt
-            },
-            repeated,
-        ))
+        append_receipt(Box::pin(self.propose(command)).await?)
     }
 
     /// Proposes a control command interpreted by the [`ApplyHook`] on every node.
@@ -603,8 +654,18 @@ impl RaftNode {
         Ok(index)
     }
 
+    async fn propose(&self, command: RaftCommand) -> LogResult<Written> {
+        let mut done = self.propose_all(vec![command]).await?;
+        done.pop().unwrap_or_else(|| Err(fault()))
+    }
+
+    /// Proposes `commands` at consecutive places in the log. See [`Self::propose_appends`].
+    ///
     /// The future is large: callers box it, or every caller up the stack would carry it.
-    async fn propose(&self, command: RaftCommand) -> LogResult<(u64, u64, Option<Applied>)> {
+    async fn propose_all(
+        &self,
+        mut commands: Vec<RaftCommand>,
+    ) -> LogResult<Vec<LogResult<Written>>> {
         let core = self.core().await?;
         if !self.is_leader() {
             if self.is_faulted() {
@@ -612,26 +673,35 @@ impl RaftNode {
             }
             return Err(self.not_leader());
         }
-        let size = command.approx_bytes();
-        if size > MAX_ENTRY_BYTES {
-            return Err(LogError::RecordTooLarge {
-                size,
-                max: MAX_ENTRY_BYTES,
-            });
+        // The entries before one that is too large still go.
+        let sizes = commands.iter().map(RaftCommand::approx_bytes);
+        let too_large = sizes.enumerate().find(|(_, size)| *size > MAX_ENTRY_BYTES);
+        let too_large = too_large.map(|(at, size)| {
+            commands.truncate(at);
+            let max = MAX_ENTRY_BYTES;
+            LogError::RecordTooLarge { size, max }
+        });
+        if let Some(e) = too_large {
+            if commands.is_empty() {
+                return Err(e);
+            }
+            let mut done = Box::pin(self.propose_all(commands)).await?;
+            if done.iter().all(Result::is_ok) {
+                done.push(Err(e));
+            }
+            return Ok(done);
         }
         let started = Instant::now();
-        let command = Proposal(Arc::new(command));
+        let commands: Vec<Proposal> = commands
+            .into_iter()
+            .map(|command| Proposal(Arc::new(command)))
+            .collect();
         loop {
-            let write = core.client_write(command.clone());
-            match self.unless_quorum_lost(started, write).await? {
-                Ok(done) => {
-                    return Ok((done.log_id.index, done.log_id.leader_id.term, done.data));
-                }
+            let mut done = Vec::with_capacity(commands.len());
+            match self.write(core, started, &commands, &mut done).await {
                 // The leader heard from no majority lately, for example because nobody sends
                 // heartbeats. Nothing was appended, so asking again is safe once it has.
-                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f)))
-                    if f.reason == ForwardReason::LeaseExpired =>
-                {
+                Ok(true) => {
                     let _ = core.trigger().heartbeat().await;
                     tokio::time::sleep(POLL).await;
                     if !self.is_leader() {
@@ -640,20 +710,53 @@ impl RaftNode {
                     // Each answer comes at once, so the wait for one never notices this.
                     self.check_quorum(started).await?;
                 }
-                Err(RaftError::APIError(
-                    ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),
-                )) => {
-                    return Err(LogError::NotLeader {
-                        leader_id: f.leader_id.filter(|id| *id != self.node_id),
-                    });
-                }
-                Err(RaftError::APIError(e)) => return Err(err(e)),
-                Err(RaftError::Fatal(e)) => {
-                    tracing::error!(error = %e, "consensus stopped");
-                    return Err(fault());
+                Ok(false) => return Ok(done),
+                Err(e) if done.is_empty() => return Err(e),
+                Err(e) => {
+                    done.push(Err(e));
+                    return Ok(done);
                 }
             }
         }
+    }
+
+    /// Writes `commands` once and collects their results. True if the leader refused them all
+    /// because its lease has expired.
+    async fn write(
+        &self,
+        core: &Core,
+        mut started: Instant,
+        commands: &[Proposal],
+        done: &mut Vec<LogResult<Written>>,
+    ) -> LogResult<bool> {
+        let stopped = |e: Fatal<TypeConfig>| {
+            tracing::error!(error = %e, "consensus stopped");
+            fault()
+        };
+        let write = core.client_write_many(commands.iter().cloned(), WriteOption::default());
+        let mut results = (self.unless_quorum_lost(started, write).await?).map_err(stopped)?;
+        while let Some(result) = self.unless_quorum_lost(started, results.next()).await? {
+            done.push(match result.map_err(stopped)? {
+                Ok(written) => {
+                    // The limit is for one entry, however many are ahead of it.
+                    started = Instant::now();
+                    let id = written.log_id;
+                    Ok((id.index, id.leader_id.term, written.response))
+                }
+                Err(ClientWriteError::ForwardToLeader(f))
+                    if f.reason == ForwardReason::LeaseExpired =>
+                {
+                    return Ok(true);
+                }
+                Err(
+                    ClientWriteError::ForwardToLeader(f) | ClientWriteError::LogEntryDiscarded(f),
+                ) => Err(LogError::NotLeader {
+                    leader_id: f.leader_id.filter(|id| *id != self.node_id),
+                }),
+                Err(e) => Err(err(e)),
+            });
+        }
+        Ok(false)
     }
 
     /// Waits for `work`, but gives up when [`Self::check_quorum`] fails meanwhile.

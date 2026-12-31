@@ -15,7 +15,7 @@ pub use embedded::EmbeddedLogStore;
 pub use error::{LogError, LogResult};
 pub use meta::MetaStore;
 pub use raft::{
-    AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
+    Append, AppendEntriesRequest, AppendEntriesResponse, ApplyHook, ClusterStatus, DedupKey,
     InMemoryNodeTransport, InMemoryRaftNetwork, MAX_ENTRY_BYTES, NodeId, RaftCommand, RaftEntry,
     RaftLogStore, RaftNode, RaftRole, RaftSequencer, RaftTiming, RaftTransport, ReplicatedRecord,
     RequestVoteRequest, RequestVoteResponse, SingleNodeTransport, SnapshotReport,
