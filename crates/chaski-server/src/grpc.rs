@@ -46,6 +46,16 @@ impl GrpcBrokerService {
             broker,
         }
     }
+
+    /// Names the leader in an error of `stream`. It comes after the headers, so the layer of the
+    /// server does not see it.
+    fn answers<T: 'static>(
+        &self,
+        stream: impl Stream<Item = Result<T, Status>> + Send + 'static,
+    ) -> BoxStream<T> {
+        let boundary = Arc::clone(&self.boundary);
+        Box::pin(stream.map(move |item| item.map_err(|e| boundary.addresses.name_status(e))))
+    }
 }
 
 /// Applies the same admission controls as the HTTP publish route.
@@ -275,7 +285,7 @@ impl BrokerService for GrpcBrokerService {
         });
 
         let replies = ReceiverStream::new(rx).flat_map(futures::stream::iter);
-        Ok(Response::new(Box::pin(replies)))
+        Ok(Response::new(self.answers(replies)))
     }
 
     async fn subscribe(
@@ -307,7 +317,7 @@ impl BrokerService for GrpcBrokerService {
             }
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+        Ok(Response::new(self.answers(ReceiverStream::new(out_rx))))
     }
 
     async fn subscribe_bidi(
@@ -406,7 +416,7 @@ impl BrokerService for GrpcBrokerService {
             }
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+        Ok(Response::new(self.answers(ReceiverStream::new(out_rx))))
     }
 
     async fn ack(&self, request: Request<AckRequest>) -> Result<Response<AckResponse>, Status> {
@@ -533,7 +543,7 @@ impl BrokerService for GrpcBrokerService {
             }
         });
 
-        Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
+        Ok(Response::new(self.answers(ReceiverStream::new(out_rx))))
     }
 }
 

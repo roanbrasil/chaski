@@ -139,3 +139,16 @@ These stay on the node that stored them: PII data keys, objects, the knowledge g
 - KV reads use the local copy, so a member that lags behind can return an older version. A write with `expected_version` is always decided on the current one. Each KV change waits for a majority, so prefer events for high rates.
 - Give every member the same `CHASKI_MASTER_KEK_B64`. Webhook signing secrets then travel and rest encrypted. Without it they are readable in the Raft log. A member with another key stops applying entries.
 - Deleting a webhook does not remove its secret from the older entries of the Raft log. Rotate a secret that leaked.
+
+### Find the leader
+
+A member that does not lead can name the leader to a client that it refuses. Set `CHASKI_CLUSTER_CLIENT_HTTP` and `CHASKI_CLUSTER_CLIENT_GRPC` on every member, with the addresses that clients use. They can differ from the peer addresses:
+
+```
+CHASKI_CLUSTER_CLIENT_HTTP=1=https://chaski-1.example.com,2=https://chaski-2.example.com,3=https://chaski-3.example.com
+CHASKI_CLUSTER_CLIENT_GRPC=1=https://chaski-1.example.com:9443,2=https://chaski-2.example.com:9443,3=https://chaski-3.example.com:9443
+```
+
+An HTTP answer with status 503 then has the header `chaski-leader: https://chaski-2.example.com`. A gRPC call that fails with `UNAVAILABLE` has the same key in its metadata. Send the call again to that address, with the same event ID.
+
+The field is missing without these settings, during an election, and when the leader itself refuses. It names the last leader that this member knows, which may have failed since. A client without a credential on a closed broker gets 401 and no address.
