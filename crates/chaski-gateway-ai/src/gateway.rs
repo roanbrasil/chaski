@@ -619,25 +619,7 @@ impl AiGateway {
             Some((last, earlier)) if last.role == "user" => {
                 // Numeric identifiers and explicit negation must match literally.
                 let sensitive = last.content.chars().any(char::is_numeric)
-                    || last.content.split(|c: char| !c.is_alphanumeric()).any(|w| {
-                        matches!(
-                            w.to_lowercase().as_str(),
-                            "not"
-                                | "never"
-                                | "no"
-                                | "não"
-                                | "nao"
-                                | "pas"
-                                | "jamais"
-                                | "sans"
-                                | "without"
-                                | "sem"
-                                | "cannot"
-                                | "don"
-                                | "isn"
-                                | "won"
-                        )
-                    });
+                    || chaski_core::wording::has_negation(&last.content);
                 (earlier, Some(sensitive.then_some(&last.content)))
             }
             _ => (req.messages.as_slice(), None),
