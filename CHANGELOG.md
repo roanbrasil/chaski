@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cache of `meta.redb` takes up to 256 MiB, down from 1 GiB. `CHASKI_META_CACHE_MIB` changes it.
 
 ### Fixed
+- Protobuf schemas with a nested message, an enum, a map or a well-known type can get new versions. Before, every change to them was refused, even a comment. The check now also looks inside nested and imported messages and names the path of an incompatible field (#405).
+- Protobuf schemas are compiled in memory. Before, registering one and publishing to its stream wrote temporary files, which failed with the Helm chart and the static image (#407).
 - The console built into the server is up to date again. It was not rebuilt after the last changes to its source.
 - Windows created with the CLI, the SDKs or the console use the given `max_events`, `max_wait_ms` and `debounce_ms`. Before, the server ignored these names and used 10 events and 5 seconds. With `debounce_ms` a window ends after that much quiet time, at the latest after `max_wait_ms`.
 - A delayed event that cannot be stored no longer holds up the delayed events after it. The broker tries it again after 1 second, then with growing pauses of up to 1 minute, and logs each attempt. The metric `chaski_delayed_events_failing` counts such events.
