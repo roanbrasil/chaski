@@ -2,17 +2,22 @@
 use crate::{InboxClaimRequest, InboxClaimResponse, InboxStats, now_ns};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Identity<'a> = (&'a str, &'a str, &'a str);
 const CLAIMS: TableDefinition<'_, Identity<'_>, (i64, i64)> = TableDefinition::new("claims");
 const CURSOR: TableDefinition<'_, u8, Identity<'_>> = TableDefinition::new("cleanup_cursor");
+const CLEANUP_CADENCE: u64 = 8;
 const CLEANUP_BATCH: usize = 16;
 
 const COUNTS: TableDefinition<'_, &str, (u64, u64)> = TableDefinition::new("counts");
 
 /// Claims and counters commit together before acknowledgement.
 #[derive(Debug)]
-pub struct DurableInbox(Database);
+pub struct DurableInbox {
+    db: Database,
+    writes: AtomicU64,
+}
 
 impl DurableInbox {
     /// Opens the local database.
@@ -24,9 +29,13 @@ impl DurableInbox {
         let now = now_ns();
         tx.open_table(CLAIMS)?
             .retain(|_, (_, expiry)| expiry > now)?;
+        tx.open_table(CURSOR)?.remove(0)?;
         tx.open_table(COUNTS)?;
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self {
+            db,
+            writes: AtomicU64::new(0),
+        })
     }
 
     /// Records a delivery or recognizes a live claim.
@@ -37,7 +46,7 @@ impl DurableInbox {
         group: &str,
         req: &InboxClaimRequest,
     ) -> anyhow::Result<InboxClaimResponse> {
-        let tx = self.0.begin_write()?;
+        let tx = self.db.begin_write()?;
         let now = now_ns();
         let key = (group, req.source.as_str(), req.event_id.as_str());
         let (duplicate, first, expires) = {
@@ -52,8 +61,9 @@ impl DurableInbox {
                 let ttl = i64::try_from(req.ttl_ms.max(1)).unwrap_or(i64::MAX);
                 let expiry = now.saturating_add(ttl.saturating_mul(1_000_000));
                 // Advance one global cursor across groups. At most one bounded
-                // scan per 8 new claims in a group, including the old 4096 boundary.
-                if unique % 8 == 7 {
+                // scan per 8 new claims globally so sparse groups still purge expired rows.
+                let step = self.writes.fetch_add(1, Ordering::Relaxed);
+                if step % CLEANUP_CADENCE == CLEANUP_CADENCE - 1 {
                     let mut cursor = tx.open_table(CURSOR)?;
                     let previous = cursor.get(0)?;
                     let start = previous
@@ -100,7 +110,7 @@ impl DurableInbox {
     /// # Errors
     /// Returns an error if the snapshot cannot be read.
     pub fn stats(&self, group: &str) -> anyhow::Result<InboxStats> {
-        let tx = self.0.begin_read()?;
+        let tx = self.db.begin_read()?;
         let now = now_ns();
         let mut active_keys = 0;
         for entry in tx.open_table(CLAIMS)?.range((group, "", "")..)? {
@@ -162,7 +172,7 @@ fn inbox_latency() -> anyhow::Result<()> {
     for unrelated in [0, 4096] {
         let dir = tempfile::tempdir()?;
         let db = DurableInbox::open(&dir.path().join("bench.redb"))?;
-        let tx = db.0.begin_write()?;
+        let tx = db.db.begin_write()?;
         {
             let mut claims = tx.open_table(CLAIMS)?;
             for id in 0..unrelated {
@@ -172,6 +182,7 @@ fn inbox_latency() -> anyhow::Result<()> {
             tx.open_table(COUNTS)?.insert("target", (4095, 0))?;
         }
         tx.commit()?;
+        db.writes.store(4095, Ordering::Relaxed);
         let mut times = Vec::new();
         for id in 0..101 {
             let req = InboxClaimRequest {
@@ -205,7 +216,7 @@ fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("claims.redb");
     let db = DurableInbox::open(&path)?;
-    let tx = db.0.begin_write()?;
+    let tx = db.db.begin_write()?;
     {
         let mut claims = tx.open_table(CLAIMS)?;
         tx.open_table(COUNTS)?.insert("g", (31, 0))?;
@@ -216,6 +227,7 @@ fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
         }
     }
     tx.commit()?;
+    db.writes.store(CLEANUP_CADENCE - 1, Ordering::Relaxed);
     let req = InboxClaimRequest {
         source: "s".into(),
         event_id: "live".into(),
@@ -224,10 +236,58 @@ fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
     db.claim("g", &req)?;
     assert_eq!(db.stats("g")?.active_keys, 1);
     assert_eq!(db.stats("ga")?.active_keys, 0);
-    assert_eq!(db.0.begin_read()?.open_table(CLAIMS)?.iter()?.count(), 2);
+    assert_eq!(db.db.begin_read()?.open_table(CLAIMS)?.iter()?.count(), 2);
     drop(db);
     let reopened = DurableInbox::open(&path)?;
     assert!(reopened.claim("g", &req)?.already_processed);
     assert_eq!(reopened.stats("g")?.active_keys, 1);
+    Ok(())
+}
+
+#[test]
+fn sparse_groups_purge_expired_deliveries() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sparse.redb");
+    let db = DurableInbox::open(&path)?;
+    let tx = db.db.begin_write()?;
+    {
+        let mut claims = tx.open_table(CLAIMS)?;
+        let mut counts = tx.open_table(COUNTS)?;
+        for group_id in 0..64 {
+            let group = format!("g{group_id:02}");
+            claims.insert((group.as_str(), "s", "expired"), (0, 0))?;
+            counts.insert(group.as_str(), (1, 0))?;
+        }
+    }
+    tx.commit()?;
+
+    // Each of the 64 groups records only a single live claim (below any per-group cadence),
+    // yet global cleanup must still sweep and purge all 64 expired records.
+    for group_id in 0..64 {
+        let group = format!("g{group_id:02}");
+        let req = InboxClaimRequest {
+            source: "s".into(),
+            event_id: "live".into(),
+            ttl_ms: 60_000,
+        };
+        assert!(!db.claim(&group, &req)?.already_processed);
+    }
+
+    let now = now_ns();
+    let mut expired_remaining = 0usize;
+    let mut live_remaining = 0usize;
+    for entry in db.db.begin_read()?.open_table(CLAIMS)?.iter()? {
+        let (_, value) = entry?;
+        if value.value().1 <= now {
+            expired_remaining += 1;
+        } else {
+            live_remaining += 1;
+        }
+    }
+    assert_eq!(expired_remaining, 0);
+    assert_eq!(live_remaining, 64);
+    for group_id in 0..64 {
+        assert_eq!(db.stats(&format!("g{group_id:02}"))?.active_keys, 1);
+    }
     Ok(())
 }
