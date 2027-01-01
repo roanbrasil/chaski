@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use chaski_schema::{
-    CompatibilityMode, ContractMetadata, SchemaError, SchemaReference, SchemaRegistry, SchemaType,
+    CompatibilityMode, ContractMetadata, ProtobufSchemaFormat, ResolvedReference, SchemaError,
+    SchemaFormat, SchemaReference, SchemaRegistry, SchemaType,
 };
 use proptest::prelude::*;
 use tempfile::tempdir;
@@ -259,6 +260,184 @@ fn protobuf_schema_references_validation_and_compatibility() {
         ),
         Err(SchemaError::IncompatibleSchema(_))
     ));
+}
+
+/// An imported file, and a schema with a nested message, an enum, a map, a recursive message and
+/// a well-known type. `{extra}` marks where the tests add to each message.
+const SHIPMENT_PLACE: &str = r#"
+    syntax = "proto3";
+    package test.geo;
+    message Place { string city = 1; Point point = 2; {extra} }
+    message Point { double lat = 1; double lon = 2; }
+"#;
+const SHIPMENT: &str = r#"
+    syntax = "proto3";
+    package test.shipping;
+    import "geo/place.proto";
+    import "google/protobuf/timestamp.proto";
+    enum State { UNKNOWN = 0; SENT = 1; }
+    message Shipment {
+        message Item { string sku = 1; int32 count = 2; }
+        repeated Item items = 1;
+        State state = 2;
+        map<string, Item> by_shelf = 3;
+        google.protobuf.Timestamp sent_at = 4;
+        test.geo.Place to = 5;
+        Box box = 6;
+        {extra}
+    }
+    message Box { Box inner = 1; string label = 2; }
+"#;
+
+fn place_refs(place: &str) -> [ResolvedReference; 1] {
+    [ResolvedReference {
+        name: "geo/place.proto".to_owned(),
+        schema_type: SchemaType::Protobuf,
+        raw_schema: place.replace("{extra}", ""),
+    }]
+}
+
+/// Problems when a reader of `new` gets old events, and when a reader of the old schema gets new
+/// ones.
+fn shipment_issues(new: &str, new_place: &str) -> [String; 2] {
+    let (old, new) = (SHIPMENT.replace("{extra}", ""), new.replace("{extra}", ""));
+    let (old_refs, new_refs) = (place_refs(SHIPMENT_PLACE), place_refs(new_place));
+    let format = ProtobufSchemaFormat;
+    [
+        format.can_read(&old, &old_refs, &new, &new_refs),
+        format.can_read(&new, &new_refs, &old, &old_refs),
+    ]
+    .map(|report| report.unwrap().messages.join("; "))
+}
+
+fn changed(from: &str, to: &str) -> String {
+    assert!(SHIPMENT.contains(from), "{from}");
+    SHIPMENT.replace(from, to)
+}
+
+#[test]
+fn protobuf_accepts_compatible_changes_around_nested_types() {
+    for (from, to) in [
+        ("{extra}", "// only a comment"),
+        ("{extra}", "string carrier = 7;"),
+        ("int32 count = 2;", "int64 count = 2; string note = 3;"),
+        ("SENT = 1;", "SENT = 1; LOST = 2;"),
+        ("string label = 2;", "string label = 2; Box next = 3;"),
+    ] {
+        let issues = shipment_issues(&changed(from, to), SHIPMENT_PLACE);
+        assert_eq!(issues, ["", ""], "{to}");
+    }
+    let place = SHIPMENT_PLACE.replace("{extra}", "string zip = 3;");
+    assert_eq!(shipment_issues(SHIPMENT, &place), ["", ""]);
+}
+
+#[test]
+fn protobuf_refuses_incompatible_changes_inside_nested_types() {
+    let refused = |schema: &str, place: &str, path: &str| {
+        for issue in shipment_issues(schema, place) {
+            assert!(issue.contains(path), "{path}: {issue}");
+        }
+    };
+    for (from, to, path) in [
+        ("string sku = 1;", "double sku = 1;", "'items.sku'"),
+        (
+            "map<string, Item> by",
+            "map<int32, Item> by",
+            "'by_shelf.key'",
+        ),
+        (
+            "map<string, Item> by",
+            "map<string, double> by",
+            "'by_shelf.value'",
+        ),
+        ("map<string, Item> by", "repeated Item by", "'by_shelf'"),
+        ("State state = 2;", "string state = 2;", "'state'"),
+        ("string label = 2;", "Box label = 2;", "'box.label'"),
+        ("google.protobuf.Timestamp s", "Box s", "'sent_at'"),
+        ("repeated Item items", "Item items", "'items'"),
+    ] {
+        refused(&changed(from, to), SHIPMENT_PLACE, path);
+    }
+    let place = SHIPMENT_PLACE.replace("double lat = 1;", "string lat = 1;");
+    refused(SHIPMENT, &place, "'to.point.lat'");
+}
+
+#[test]
+fn every_mode_lets_a_nested_protobuf_schema_evolve() {
+    let dir = tempdir().unwrap();
+    let reg = SchemaRegistry::open(&dir.path().join("schemas.redb")).unwrap();
+    let register = |subject: &str, schema: &str, references: Vec<SchemaReference>| {
+        reg.register(
+            subject,
+            SchemaType::Protobuf,
+            &schema.replace("{extra}", ""),
+            references,
+            ContractMetadata::default(),
+        )
+    };
+    let place = register("place", SHIPMENT_PLACE, vec![]).unwrap();
+    let refs = vec![SchemaReference {
+        name: "geo/place.proto".to_owned(),
+        subject: "place".to_owned(),
+        version: place.version,
+    }];
+    for mode in [
+        CompatibilityMode::Backward,
+        CompatibilityMode::Forward,
+        CompatibilityMode::Full,
+    ] {
+        let subject = format!("{mode:?}");
+        reg.set_subject_config(&subject, mode).unwrap();
+        register(&subject, SHIPMENT, refs.clone()).unwrap();
+        let more = changed("{extra}", "string carrier = 7;");
+        let version = register(&subject, &more, refs.clone()).unwrap().version;
+        assert_eq!(version, 2, "{mode:?}");
+        let bad = changed("string sku = 1;", "double sku = 1;");
+        assert!(matches!(
+            register(&subject, &bad, refs.clone()),
+            Err(SchemaError::IncompatibleSchema(_))
+        ));
+    }
+}
+
+#[test]
+fn protobuf_needs_no_temporary_directory() {
+    const CHILD: &str = "CHASKI_TEST_NO_TMP";
+    if std::env::var_os(CHILD).is_none() {
+        // The variable is read for the whole process, so a separate one gets it.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "protobuf_needs_no_temporary_directory"])
+            .env(CHILD, "1")
+            .env("TMPDIR", "/nonexistent/chaski")
+            .env("TMP", "/nonexistent/chaski")
+            .env("TEMP", "/nonexistent/chaski")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    assert!(tempdir().is_err());
+    let format = ProtobufSchemaFormat;
+    let refs = place_refs(SHIPMENT_PLACE);
+    let schema = SHIPMENT.replace("{extra}", "");
+    format.validate_definition(&schema, &refs).unwrap();
+    let event = br#"{"to":{"city":"Rio"},"sentAt":"2026-01-01T00:00:00Z"}"#;
+    format.validate_payload(&schema, &refs, event).unwrap();
+    assert!(
+        format
+            .validate_payload(&schema, &refs, br#"{"to":{"city":1}}"#)
+            .is_err()
+    );
+    assert!(
+        format
+            .can_read(&schema, &refs, &schema, &refs)
+            .unwrap()
+            .is_compatible
+    );
+    let error = format.validate_definition(&schema, &[]).unwrap_err();
+    assert!(error.to_string().contains("geo/place.proto"), "{error}");
 }
 
 proptest! {

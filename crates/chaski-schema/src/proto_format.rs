@@ -1,8 +1,10 @@
 //! Protocol Buffers schema backend (`protox` + `prost-reflect`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
-use prost_reflect::{DescriptorPool, DynamicMessage, Kind, MessageDescriptor};
+use prost_reflect::{DescriptorPool, DynamicMessage, FieldDescriptor, Kind, MessageDescriptor};
+use protox::Compiler;
+use protox::file::{ChainFileResolver, File, FileResolver, GoogleFileResolver};
 
 use crate::error::{SchemaError, SchemaResult};
 use crate::format::SchemaFormat;
@@ -10,28 +12,42 @@ use crate::types::{CompatibilityReport, LintWarning, ResolvedReference, SchemaDi
 
 const ROOT_PROTO_NAME: &str = "__root__.proto";
 
+/// The schema and its references by import name. Compiling needs no writable directory.
+struct MemoryFiles(BTreeMap<String, String>);
+
+impl FileResolver for MemoryFiles {
+    fn open_file(&self, name: &str) -> Result<File, protox::Error> {
+        match self.0.get(name) {
+            Some(source) => File::from_source(name, source),
+            None => Err(protox::Error::file_not_found(name)),
+        }
+    }
+}
+
 /// Protocol Buffers (proto2/proto3) format engine.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProtobufSchemaFormat;
 
 impl ProtobufSchemaFormat {
     fn compile_pool(raw: &str, refs: &[ResolvedReference]) -> SchemaResult<DescriptorPool> {
-        let dir = tempfile::tempdir()?;
-        let root_path = dir.path().join(ROOT_PROTO_NAME);
-        std::fs::write(&root_path, raw)?;
+        let mut files: BTreeMap<String, String> = refs
+            .iter()
+            .filter(|r| r.schema_type == SchemaType::Protobuf)
+            .map(|r| {
+                let name = r.name.strip_prefix("./").unwrap_or(&r.name);
+                (name.to_owned(), r.raw_schema.clone())
+            })
+            .collect();
+        files.insert(ROOT_PROTO_NAME.to_owned(), raw.to_owned());
 
-        for r in refs {
-            if r.schema_type == SchemaType::Protobuf {
-                let ref_path = dir.path().join(&r.name);
-                if let Some(parent) = ref_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&ref_path, &r.raw_schema)?;
-            }
-        }
-
-        let fds = protox::compile([&root_path], [dir.path()])
-            .map_err(|e| SchemaError::InvalidSchema(format!("Protobuf compile error: {e}")))?;
+        let mut resolver = ChainFileResolver::new();
+        resolver.add(MemoryFiles(files));
+        resolver.add(GoogleFileResolver::new());
+        let fds = Compiler::with_file_resolver(resolver)
+            .include_imports(true)
+            .open_file(ROOT_PROTO_NAME)
+            .map_err(|e| SchemaError::InvalidSchema(format!("Protobuf compile error: {e}")))?
+            .file_descriptor_set();
         DescriptorPool::from_file_descriptor_set(fds)
             .map_err(|e| SchemaError::InvalidSchema(format!("DescriptorPool error: {e}")))
     }
@@ -94,27 +110,7 @@ impl SchemaFormat for ProtobufSchemaFormat {
         let w_msg = Self::primary_message(&w_pool)?;
         let r_msg = Self::primary_message(&r_pool)?;
 
-        let mut issues = Vec::new();
-        for w_field in w_msg.fields() {
-            if let Some(r_field) = r_msg.get_field(w_field.number()) {
-                if !proto_kind_wire_compatible(&w_field.kind(), &r_field.kind()) {
-                    issues.push(format!(
-                        "field #{} ('{}' -> '{}'): incompatible wire type change",
-                        w_field.number(),
-                        w_field.name(),
-                        r_field.name()
-                    ));
-                }
-                if w_field.is_list() != r_field.is_list() {
-                    issues.push(format!(
-                        "field #{} ('{}'): cardinality (repeated) changed",
-                        w_field.number(),
-                        w_field.name()
-                    ));
-                }
-            }
-        }
-
+        let issues = message_issues(w_msg, r_msg);
         if issues.is_empty() {
             Ok(CompatibilityReport::compatible())
         } else {
@@ -195,7 +191,59 @@ impl SchemaFormat for ProtobufSchemaFormat {
     }
 }
 
+/// Compares two messages and every message they contain, each pair once.
+///
+/// The descriptors come from two pools, so they are never equal. Names and fields are compared
+/// instead.
+fn message_issues(writer: MessageDescriptor, reader: MessageDescriptor) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut seen = HashSet::new();
+    let mut open = VecDeque::from([(writer, reader, String::new())]);
+    while let Some((writer, reader, prefix)) = open.pop_front() {
+        if !seen.insert((writer.full_name().to_owned(), reader.full_name().to_owned())) {
+            continue;
+        }
+        for w_field in writer.fields() {
+            let Some(r_field) = reader.get_field(w_field.number()) else {
+                continue;
+            };
+            let path = format!("{prefix}{}", w_field.name());
+            if w_field.is_list() != r_field.is_list() || w_field.is_map() != r_field.is_map() {
+                issues.push(format!(
+                    "field #{} ('{path}'): cardinality (repeated) changed",
+                    w_field.number()
+                ));
+                continue;
+            }
+            match (w_field.kind(), r_field.kind()) {
+                (Kind::Message(w), Kind::Message(r)) if same_encoding(&w_field, &r_field) => {
+                    open.push_back((w, r, format!("{path}.")));
+                }
+                // An unknown number in an enum field does not stop a reader.
+                (Kind::Enum(_), Kind::Enum(_)) => {}
+                (w, r) if proto_kind_wire_compatible(&w, &r) => {}
+                _ => issues.push(format!(
+                    "field #{} ('{path}' -> '{}'): incompatible wire type change",
+                    w_field.number(),
+                    r_field.name()
+                )),
+            }
+        }
+    }
+    issues
+}
+
+/// Groups have their own wire type, and well-known types have their own `ProtoJSON` form.
+fn same_encoding(w_field: &FieldDescriptor, r_field: &FieldDescriptor) -> bool {
+    let well_known = |field: &FieldDescriptor| match field.kind() {
+        Kind::Message(m) if m.package_name() == "google.protobuf" => Some(m.full_name().to_owned()),
+        _ => None,
+    };
+    w_field.is_group() == r_field.is_group() && well_known(w_field) == well_known(r_field)
+}
+
 fn proto_kind_wire_compatible(w: &Kind, r: &Kind) -> bool {
+    // Messages and enums of two pools are never equal. `message_issues` handles them.
     if w == r {
         return true;
     }
