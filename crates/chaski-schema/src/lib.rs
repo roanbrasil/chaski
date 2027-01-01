@@ -4,6 +4,7 @@ pub mod avro_format;
 pub mod cdc;
 pub mod error;
 pub mod format;
+mod json_compat;
 pub mod json_format;
 pub mod proto_format;
 pub mod registry;
