@@ -46,6 +46,9 @@ pub struct EvalCompareRequest {
     /// Top-level JSON payload fields to ignore during drift comparison (e.g. `latency_ms`).
     #[serde(default)]
     pub ignore_fields: Vec<String>,
+    /// Distinguish missing top-level fields from explicit nulls. Defaults to false.
+    #[serde(default)]
+    pub strict_presence: bool,
     /// Minimum required `pass_rate` in `[0.0, 1.0]` for `gate_passed` to be `true`.
     #[serde(default = "default_min_pass_rate")]
     pub min_pass_rate: f64,
@@ -202,7 +205,13 @@ pub async fn compare_streams(
             continue;
         };
 
-        let diffs = diff_payloads(base_val, cand_val, &compare_set, &ignore_set);
+        let diffs = diff_payloads(
+            base_val,
+            cand_val,
+            &compare_set,
+            &ignore_set,
+            req.strict_presence,
+        );
         if diffs.is_empty() {
             matched_cases = matched_cases.saturating_add(1);
         } else {
@@ -360,6 +369,7 @@ fn diff_payloads(
     candidate: &serde_json::Value,
     compare_set: &BTreeSet<&str>,
     ignore_set: &BTreeSet<&str>,
+    strict_presence: bool,
 ) -> Vec<FieldDiff> {
     if let (Some(base_obj), Some(cand_obj)) = (baseline.as_object(), candidate.as_object()) {
         let keys: BTreeSet<&str> = if compare_set.is_empty() {
@@ -381,7 +391,9 @@ fn diff_payloads(
         for key in keys {
             let b = base_obj.get(key).unwrap_or(&serde_json::Value::Null);
             let c = cand_obj.get(key).unwrap_or(&serde_json::Value::Null);
-            if b != c {
+            if b != c
+                || (strict_presence && base_obj.contains_key(key) != cand_obj.contains_key(key))
+            {
                 diffs.push(FieldDiff {
                     field: key.to_owned(),
                     baseline: b.clone(),
@@ -398,5 +410,25 @@ fn diff_payloads(
         }]
     } else {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn presence_checks_are_opt_in_and_respect_filters() {
+        let empty = BTreeSet::new();
+        let amount = BTreeSet::from(["amount"]);
+        let a = json!({"amount": null});
+        let b = json!({});
+        for (left, right) in [(&a, &b), (&b, &a)] {
+            assert_eq!(diff_payloads(left, right, &empty, &empty, false).len(), 0);
+            assert_eq!(diff_payloads(left, right, &amount, &empty, true).len(), 1);
+            assert_eq!(diff_payloads(left, right, &empty, &amount, true).len(), 0);
+        }
+        assert_eq!(diff_payloads(&a, &a, &empty, &empty, true).len(), 0);
     }
 }
