@@ -2,17 +2,25 @@
 use crate::{InboxClaimRequest, InboxClaimResponse, InboxStats, now_ns};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 type Identity<'a> = (&'a str, &'a str, &'a str);
 const CLAIMS: TableDefinition<'_, Identity<'_>, (i64, i64)> = TableDefinition::new("claims");
 const CURSOR: TableDefinition<'_, u8, Identity<'_>> = TableDefinition::new("cleanup_cursor");
 const CLEANUP_BATCH: usize = 16;
+/// New claims, of all groups together, between two cleanup scans.
+const CLEANUP_EVERY: u64 = 8;
 
 const COUNTS: TableDefinition<'_, &str, (u64, u64)> = TableDefinition::new("counts");
 
 /// Claims and counters commit together before acknowledgement.
 #[derive(Debug)]
-pub struct DurableInbox(Database);
+pub struct DurableInbox {
+    db: Database,
+    /// New claims since the start. Opening the database removes every expired claim, so this
+    /// count does not have to survive a restart.
+    claimed: AtomicU64,
+}
 
 impl DurableInbox {
     /// Opens the local database.
@@ -26,7 +34,10 @@ impl DurableInbox {
             .retain(|_, (_, expiry)| expiry > now)?;
         tx.open_table(COUNTS)?;
         tx.commit()?;
-        Ok(Self(db))
+        Ok(Self {
+            db,
+            claimed: AtomicU64::new(0),
+        })
     }
 
     /// Records a delivery or recognizes a live claim.
@@ -37,7 +48,7 @@ impl DurableInbox {
         group: &str,
         req: &InboxClaimRequest,
     ) -> anyhow::Result<InboxClaimResponse> {
-        let tx = self.0.begin_write()?;
+        let tx = self.db.begin_write()?;
         let now = now_ns();
         let key = (group, req.source.as_str(), req.event_id.as_str());
         let (duplicate, first, expires) = {
@@ -51,9 +62,11 @@ impl DurableInbox {
             } else {
                 let ttl = i64::try_from(req.ttl_ms.max(1)).unwrap_or(i64::MAX);
                 let expiry = now.saturating_add(ttl.saturating_mul(1_000_000));
-                // Advance one global cursor across groups. At most one bounded
-                // scan per 8 new claims in a group, including the old 4096 boundary.
-                if unique % 8 == 7 {
+                // One cursor and one count for all groups, so that many groups with little
+                // traffic are cleaned too. A scan reads at most twice as many claims as were
+                // added since the last one.
+                if self.claimed.fetch_add(1, Ordering::Relaxed) % CLEANUP_EVERY == CLEANUP_EVERY - 1
+                {
                     let mut cursor = tx.open_table(CURSOR)?;
                     let previous = cursor.get(0)?;
                     let start = previous
@@ -100,7 +113,7 @@ impl DurableInbox {
     /// # Errors
     /// Returns an error if the snapshot cannot be read.
     pub fn stats(&self, group: &str) -> anyhow::Result<InboxStats> {
-        let tx = self.0.begin_read()?;
+        let tx = self.db.begin_read()?;
         let now = now_ns();
         let mut active_keys = 0;
         for entry in tx.open_table(CLAIMS)?.range((group, "", "")..)? {
@@ -162,7 +175,7 @@ fn inbox_latency() -> anyhow::Result<()> {
     for unrelated in [0, 4096] {
         let dir = tempfile::tempdir()?;
         let db = DurableInbox::open(&dir.path().join("bench.redb"))?;
-        let tx = db.0.begin_write()?;
+        let tx = db.db.begin_write()?;
         {
             let mut claims = tx.open_table(CLAIMS)?;
             for id in 0..unrelated {
@@ -205,10 +218,9 @@ fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("claims.redb");
     let db = DurableInbox::open(&path)?;
-    let tx = db.0.begin_write()?;
+    let tx = db.db.begin_write()?;
     {
         let mut claims = tx.open_table(CLAIMS)?;
-        tx.open_table(COUNTS)?.insert("g", (31, 0))?;
         for id in 0..=CLEANUP_BATCH {
             let name = id.to_string();
             let key = ("g", "s", name.as_str());
@@ -221,13 +233,38 @@ fn expiry_cleanup_is_bounded_and_preserves_live_claims() -> anyhow::Result<()> {
         event_id: "live".into(),
         ttl_ms: 60_000,
     };
+    db.claimed.store(CLEANUP_EVERY - 1, Ordering::Relaxed);
     db.claim("g", &req)?;
     assert_eq!(db.stats("g")?.active_keys, 1);
     assert_eq!(db.stats("ga")?.active_keys, 0);
-    assert_eq!(db.0.begin_read()?.open_table(CLAIMS)?.iter()?.count(), 2);
+    assert_eq!(db.db.begin_read()?.open_table(CLAIMS)?.iter()?.count(), 2);
     drop(db);
     let reopened = DurableInbox::open(&path)?;
     assert!(reopened.claim("g", &req)?.already_processed);
     assert_eq!(reopened.stats("g")?.active_keys, 1);
+    Ok(())
+}
+
+#[test]
+fn expiry_cleanup_covers_many_groups_with_little_traffic() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = DurableInbox::open(&dir.path().join("claims.redb"))?;
+    let claim = |group: &str, id: usize, ttl_ms| {
+        let req = InboxClaimRequest {
+            source: "s".into(),
+            event_id: id.to_string(),
+            ttl_ms,
+        };
+        db.claim(group, &req)
+    };
+    claim("live", 0, 60_000)?;
+    for id in 0..64 {
+        claim(&format!("g{id}"), id, 1)?;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let stored = db.db.begin_read()?.open_table(CLAIMS)?.iter()?.count();
+    let most = 1 + 2 * usize::try_from(CLEANUP_EVERY)?;
+    assert!(stored <= most, "{stored} claims are still stored");
+    assert!(claim("live", 0, 60_000)?.already_processed);
     Ok(())
 }
