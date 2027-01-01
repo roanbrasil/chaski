@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::error::{SchemaError, SchemaResult};
 use crate::format::SchemaFormat;
+use crate::json_compat;
 use crate::types::{CompatibilityReport, LintWarning, ResolvedReference, SchemaDiff, SchemaType};
 
 /// JSON Schema (Draft 2020-12 / Draft-07) format engine.
@@ -101,14 +102,7 @@ impl SchemaFormat for JsonSchemaFormat {
         let _ = Self::compile(writer_raw, writer_refs)?;
         let _ = Self::compile(reader_raw, reader_refs)?;
 
-        let writer: Value = serde_json::from_str(writer_raw)
-            .map_err(|e| SchemaError::InvalidSchema(e.to_string()))?;
-        let reader: Value = serde_json::from_str(reader_raw)
-            .map_err(|e| SchemaError::InvalidSchema(e.to_string()))?;
-
-        let mut issues = Vec::new();
-        check_json_object_compat(&writer, &reader, "", &mut issues);
-
+        let issues = json_compat::issues((writer_raw, writer_refs), (reader_raw, reader_refs))?;
         if issues.is_empty() {
             Ok(CompatibilityReport::compatible())
         } else {
@@ -183,98 +177,6 @@ impl SchemaFormat for JsonSchemaFormat {
             });
         }
         Ok(warnings)
-    }
-}
-
-fn check_json_object_compat(
-    writer: &Value,
-    reader: &Value,
-    prefix: &str,
-    issues: &mut Vec<String>,
-) {
-    // 1. Top-level type compatibility.
-    if let (Some(wt), Some(rt)) = (writer.get("type"), reader.get("type"))
-        && !json_type_compatible(wt, rt)
-    {
-        issues.push(format!(
-            "field '{prefix}': incompatible type change from {wt} to {rt}"
-        ));
-        return;
-    }
-
-    // 2. Enum compatibility: reader must accept every enum value writer can emit.
-    if let (Some(Value::Array(w_enum)), Some(Value::Array(r_enum))) =
-        (writer.get("enum"), reader.get("enum"))
-    {
-        for v in w_enum {
-            if !r_enum.contains(v) {
-                issues.push(format!(
-                    "field '{prefix}': enum value {v} removed in reader schema"
-                ));
-            }
-        }
-    }
-
-    let w_props = extract_props(writer);
-    let r_props = extract_props(reader);
-    let w_req = extract_required(writer);
-    let r_req = extract_required(reader);
-
-    // 3. Reader cannot require a field that writer does not require unless reader supplies a default.
-    for req_field in &r_req {
-        if !w_req.contains(req_field) {
-            let has_default = r_props
-                .get(req_field)
-                .and_then(|p| p.get("default"))
-                .is_some();
-            if !has_default {
-                let path = join_path(prefix, req_field);
-                issues.push(format!(
-                    "field '{path}': newly required in reader without a default value"
-                ));
-            }
-        }
-    }
-
-    // 4. If reader forbids additionalProperties (false), every writer property must still exist in reader.
-    if reader.get("additionalProperties") == Some(&Value::Bool(false)) {
-        for w_name in w_props.keys() {
-            if !r_props.contains_key(w_name) {
-                let path = join_path(prefix, w_name);
-                issues.push(format!(
-                    "field '{path}': removed from closed reader schema (additionalProperties=false)"
-                ));
-            }
-        }
-    }
-
-    // 5. Recursively check overlapping properties.
-    for (name, w_def) in &w_props {
-        if let Some(r_def) = r_props.get(name) {
-            let path = join_path(prefix, name);
-            check_json_object_compat(w_def, r_def, &path, issues);
-        }
-    }
-}
-
-fn json_type_compatible(writer_type: &Value, reader_type: &Value) -> bool {
-    if writer_type == reader_type {
-        return true;
-    }
-    // Widening integer -> number is safe.
-    if writer_type == &Value::String("integer".to_owned())
-        && reader_type == &Value::String("number".to_owned())
-    {
-        return true;
-    }
-    // Reader accepting a union array containing writer's type is safe.
-    if let Value::Array(r_types) = reader_type {
-        match writer_type {
-            Value::Array(w_types) => w_types.iter().all(|wt| r_types.contains(wt)),
-            single => r_types.contains(single),
-        }
-    } else {
-        false
     }
 }
 
