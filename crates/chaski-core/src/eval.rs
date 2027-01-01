@@ -425,10 +425,10 @@ mod tests {
         let a = json!({"amount": null});
         let b = json!({});
         for (left, right) in [(&a, &b), (&b, &a)] {
-            assert!(diff_payloads(left, right, &empty, &empty, false).is_empty());
+            assert_eq!(diff_payloads(left, right, &empty, &empty, false).len(), 0);
             assert_eq!(diff_payloads(left, right, &amount, &empty, true).len(), 1);
-            assert!(diff_payloads(left, right, &empty, &amount, true).is_empty());
+            assert_eq!(diff_payloads(left, right, &empty, &amount, true).len(), 0);
         }
-        assert!(diff_payloads(&a, &a, &empty, &empty, true).is_empty());
+        assert_eq!(diff_payloads(&a, &a, &empty, &empty, true).len(), 0);
     }
 }
